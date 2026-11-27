@@ -1,6 +1,6 @@
 use super::{App, Message, style};
 use crate::{
-    model::{Phase, phase},
+    model::{Phase, has_delivery_success, phase},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{PublishCellOutcome, PublishCellState},
 };
@@ -9,7 +9,6 @@ use iced::{
     widget::{button, checkbox, column, container, row, table, text, text_input},
 };
 use serde_json::Value;
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectionState {
@@ -38,9 +37,11 @@ pub fn view(state: &App) -> Element<'_, Message> {
     if state.publish_keyboard_mode {
         let focus = state
             .publish_keyboard_focus
-            .as_deref()
-            .map(|uuid| format!("Keyboard focus: {uuid} — DeviantArt"))
-            .unwrap_or_else(|| "No unlocked pending DeviantArt cell to focus".into());
+            .as_ref()
+            .map(|(uuid, platform)| {
+                format!("Keyboard focus: {uuid} — {}", platform_label(platform))
+            })
+            .unwrap_or_else(|| "No editable platform cell to focus".into());
         content = content.push(text(focus));
     }
     if let Some(error) = &state.publish_lock_error {
@@ -48,24 +49,10 @@ pub fn view(state: &App) -> Element<'_, Message> {
             content.push(text(format!("Publish status unavailable: {error}")).color(style::ERROR));
     }
 
-    let rows: Vec<&Value> = state
-        .publications
-        .as_deref()
-        .map(|rows| {
-            ordered_rows(
-                rows,
-                state.revealed_publication(),
-                state.publish_locks.as_ref(),
-            )
-        })
-        .unwrap_or_default();
-    let selections: Vec<bool> = rows
-        .iter()
-        .filter_map(|publication| match delivery(publication) {
-            Delivery::Pending(da) => Some(da.is_some()),
-            _ => None,
-        })
-        .collect();
+    let rows = ordered_rows(
+        state.publications.as_deref().unwrap_or_default(),
+        state.revealed_publication(),
+    );
     let mut list = column![
         container(
             table(
@@ -74,9 +61,14 @@ pub fn view(state: &App) -> Element<'_, Message> {
                         summary(state, publication)
                     })
                     .width(Length::Fill),
-                    table::column(text("DeviantArt").font(style::BOLD), |publication| {
-                        platform_cell(state, publication)
-                    })
+                    table::column(platform_header(state, &rows, "deviantart"), |publication| {
+                        platform_cell(state, publication, "deviantart")
+                    },)
+                    .width(Length::Fill),
+                    table::column(
+                        platform_header(state, &rows, "subscribestar"),
+                        |publication| platform_cell(state, publication, "subscribestar"),
+                    )
                     .width(Length::Fill),
                 ],
                 rows,
@@ -98,32 +90,64 @@ pub fn view(state: &App) -> Element<'_, Message> {
     }
     // The optional status lines stay inside one header child, so the list keeps its slot.
     column![
-        publish_actions(state, content, &selections),
+        publish_actions(state, content),
         super::tab_scrollable(super::Tab::Publish, list),
     ]
     .spacing(10)
     .into()
 }
 
+fn platform_header(
+    state: &App,
+    rows: &[&Value],
+    platform: &'static str,
+) -> Element<'static, Message> {
+    let selections: Vec<bool> = rows
+        .iter()
+        .filter_map(|row| {
+            let uuid = row["uuid"].as_str()?;
+            if state.selection_locked(Some(uuid)) {
+                return None;
+            }
+            match delivery(row, platform) {
+                Delivery::Pending(app) => Some(app.is_some()),
+                _ => None,
+            }
+        })
+        .collect();
+    let selection = selection_state(&selections);
+    let control = checkbox(selection == SelectionState::All).label(platform_label(platform));
+    column![
+        control.on_toggle_maybe(
+            (!selections.is_empty())
+                .then_some(move |selected| { Message::SelectColumn { platform, selected } })
+        ),
+        text(match selection {
+            SelectionState::None => "None selected",
+            SelectionState::Partial => "Some selected",
+            SelectionState::All => "All selected",
+        })
+        .size(13)
+        .color(style::MUTED),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn platform_label(platform: &str) -> &'static str {
+    match platform {
+        "deviantart" => "DeviantArt",
+        "subscribestar" => "SubscribeStar (selection only)",
+        _ => unreachable!("unknown selection platform"),
+    }
+}
+
 fn publish_actions<'a>(
     state: &'a App,
     mut content: iced::widget::Column<'a, Message>,
-    selections: &[bool],
 ) -> iced::widget::Column<'a, Message> {
-    let selection = selection_state(selections);
-    let all = selection == SelectionState::All && !selections.is_empty();
-    let select_all = checkbox(all).label(match selection {
-        SelectionState::None => "Select all eligible pending DeviantArt cells",
-        SelectionState::Partial => "Some DeviantArt cells selected",
-        SelectionState::All => "All eligible pending DeviantArt cells selected",
-    });
-    content = content.push(if state.selection_locked(None) {
-        select_all
-    } else {
-        select_all.on_toggle(Message::SelectAll)
-    });
     let publish = button("Publish selected");
-    let publish = if publish_disabled(state, selections) {
+    let publish = if state.publish_disabled() {
         publish
     } else {
         publish.on_press(Message::PublishSelected)
@@ -144,31 +168,24 @@ fn publish_actions<'a>(
     content
 }
 
-fn publish_disabled(state: &App, selections: &[bool]) -> bool {
-    state.publish_active
-        || state.selection_locked(None)
-        || !selections.iter().any(|selected| *selected)
-}
-
 pub(super) enum Delivery<'a> {
     Locked,
     Pending(Option<&'a Value>),
     Other,
 }
 
-/// The DeviantArt apparition's delivery state; other states have no publish cell.
-pub(super) fn delivery(publication: &Value) -> Delivery<'_> {
-    let da = publication
+pub(super) fn delivery<'a>(publication: &'a Value, platform: &str) -> Delivery<'a> {
+    let target = publication
         .get("apparitions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find(|apparition| {
-            apparition.get("platformName").and_then(Value::as_str) == Some("deviantart")
+            apparition.get("platformName").and_then(Value::as_str) == Some(platform)
         });
-    match da.and_then(|apparition| apparition.get("state").and_then(Value::as_str)) {
+    match target.and_then(|apparition| apparition.get("state").and_then(Value::as_str)) {
         Some("published_or_scheduled") => Delivery::Locked,
-        Some("unpublished") | None => Delivery::Pending(da),
+        Some("unpublished") | None => Delivery::Pending(target),
         Some(_) => Delivery::Other,
     }
 }
@@ -191,71 +208,88 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
     .into()
 }
 
-fn platform_cell<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
-    let uuid = publication
-        .get("uuid")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let label = format!("{uuid} — DeviantArt");
+fn platform_cell<'a>(
+    state: &'a App,
+    publication: &'a Value,
+    platform: &'static str,
+) -> Element<'a, Message> {
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
+    let label = platform_label(platform);
+    let is_da = platform == "deviantart";
     let mut cell = column![].spacing(6);
-    if state.publish_keyboard_mode && state.publish_keyboard_focus.as_deref() == Some(uuid) {
+    if state.publish_keyboard_mode
+        && state
+            .publish_keyboard_focus
+            .as_ref()
+            .is_some_and(|(id, name)| id == uuid && *name == platform)
+    {
         cell = cell.push(text(format!("Keyboard focus → {label}")).color(style::ACCENT));
     }
-    if state.revealed_publication() == Some(uuid) {
-        cell = cell.push(style::warning(format!("Opened from Calendar — {label}")));
+    if is_da && state.revealed_publication() == Some(uuid) {
+        cell = cell.push(style::warning(format!(
+            "Opened from Calendar — {uuid} — {label}"
+        )));
     }
-    let outcome = state.publish_cell_outcome(uuid);
-    let Delivery::Pending(da) = delivery(publication) else {
-        let locked = outcome_text(outcome.as_ref()).unwrap_or_else(|| "Published (locked)".into());
-        return cell.push(checkbox(true).label(locked)).into();
-    };
-    let checked = da.is_some();
-    let key = format!("{uuid}:deviantart");
-    let selection = checkbox(checked).label(if checked { "Selected" } else { "Select" });
-    cell = cell.push(if state.selection_locked(Some(uuid)) {
-        selection
-    } else {
-        selection.on_toggle(move |selected| Message::SelectCell {
-            key: key.clone(),
-            selected,
-        })
-    });
-    if let Some(outcome) = &outcome {
-        cell = cell.push(text(outcome_text(Some(outcome)).unwrap()));
-    }
-    if let Some(apparition) = da {
-        cell = cell.push(options_view(state, uuid, apparition));
-    }
-    if matches!(phase(publication), Ok(Phase::Described)) {
-        cell = cell.push(button("Return to Describe").on_press_maybe(
-            (!state.options_locked(uuid)).then(|| Message::ReturnToDescribe(uuid.to_owned())),
-        ));
+    cell = cell.push(selection_view(state, publication, uuid, platform));
+    if is_da && let Delivery::Pending(pending) = delivery(publication, platform) {
+        cell = cell.push(deviantart_actions(state, publication, uuid, pending));
     }
     cell.into()
 }
 
-/// Rows still awaiting DeviantArt; a sent one only when opened from Calendar (`target`) or
-/// while an unresolved attempt (`locks`) needs its context for reconciliation.
-pub(super) fn ordered_rows<'a>(
-    rows: &'a [Value],
-    target: Option<&str>,
-    locks: Option<&HashSet<String>>,
-) -> Vec<&'a Value> {
-    super::revealed_rows(
-        rows.iter().filter(|row| {
-            matches!(phase(row), Ok(Phase::Described | Phase::Appeared))
-                && match delivery(row) {
-                    Delivery::Pending(_) => true,
-                    Delivery::Locked => {
-                        row.get("uuid").and_then(Value::as_str).is_some_and(|uuid| {
-                            target == Some(uuid) || locks.is_some_and(|locks| locks.contains(uuid))
-                        })
-                    }
-                    Delivery::Other => false,
-                }
-        }),
-        target,
-    )
+fn selection_view<'a>(
+    state: &'a App,
+    publication: &'a Value,
+    uuid: &'a str,
+    platform: &'static str,
+) -> Element<'a, Message> {
+    let pending = match delivery(publication, platform) {
+        Delivery::Pending(apparition) => apparition,
+        Delivery::Locked => return checkbox(true).label("Published (locked)").into(),
+        Delivery::Other => return checkbox(false).label("Unavailable").into(),
+    };
+    let checked = pending.is_some();
+    let key = format!("{uuid}:{platform}");
+    let selection = checkbox(checked).label(if checked { "Selected" } else { "Select" });
+    selection
+        .on_toggle_maybe(
+            (!state.selection_locked(Some(uuid))).then_some(move |selected| Message::SelectCell {
+                key: key.clone(),
+                selected,
+            }),
+        )
+        .into()
+}
+
+fn deviantart_actions<'a>(
+    state: &'a App,
+    publication: &'a Value,
+    uuid: &'a str,
+    pending: Option<&'a Value>,
+) -> Element<'a, Message> {
+    let mut cell = column![].spacing(6);
+    let outcome = state.publish_cell_outcome(uuid);
+    if let Some(outcome) = outcome_text(outcome.as_ref()) {
+        cell = cell.push(text(outcome));
+    }
+    if matches!(phase(publication), Ok(Phase::Described)) {
+        if let Some(apparition) = pending {
+            cell = cell.push(options_view(state, uuid, apparition));
+        }
+        if !has_delivery_success(publication) {
+            cell = cell.push(
+                button("Return to Describe").on_press_maybe(
+                    (!state.selection_locked(Some(uuid)))
+                        .then(|| Message::ReturnToDescribe(uuid.to_owned())),
+                ),
+            );
+        }
+    }
+    cell.into()
+}
+
+pub(super) fn ordered_rows<'a>(rows: &'a [Value], target: Option<&str>) -> Vec<&'a Value> {
+    super::revealed_rows(rows.iter(), target)
 }
 
 fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, Message> {
@@ -487,29 +521,14 @@ mod tests {
             serde_json::json!({"uuid":"first", "state":"DESCRIBED"}),
             serde_json::json!({"uuid":"target", "state":"APPEARED"}),
         ];
-        let ordered = ordered_rows(&rows, Some("target"), None);
+        let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
     }
 
     #[test]
-    fn sent_rows_are_listed_only_when_opened_from_calendar_or_awaiting_reconciliation() {
-        let da = |state: &str| serde_json::json!([{"platformName":"deviantart","state":state}]);
-        let rows = vec![
-            serde_json::json!({"uuid":"pending","state":"DESCRIBED","apparitions":da("unpublished")}),
-            serde_json::json!({"uuid":"sent","state":"APPEARED","apparitions":da("published_or_scheduled")}),
-            serde_json::json!({"uuid":"deselected","state":"DESCRIBED","apparitions":[]}),
-            serde_json::json!({"uuid":"odd","state":"DESCRIBED","apparitions":da("bogus")}),
-        ];
-        let uuids = |target: Option<&str>, locks: Option<&HashSet<String>>| {
-            ordered_rows(&rows, target, locks)
-                .iter()
-                .map(|row| row["uuid"].as_str().unwrap())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(uuids(None, None), ["pending", "deselected"]);
-        let opened = uuids(Some("sent"), None);
-        assert_eq!((opened[0], opened.len()), ("sent", 3));
-        let locks = HashSet::from(["sent".to_owned()]);
-        assert_eq!(uuids(None, Some(&locks)), ["pending", "sent", "deselected"]);
+    fn every_picked_phase_is_listed_once() {
+        let rows = ["PICKED", "SCHEDULED", "DESCRIBED", "APPEARED"]
+            .map(|state| serde_json::json!({"state":state}));
+        assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
     }
 }

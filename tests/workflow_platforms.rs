@@ -1,38 +1,81 @@
 mod common;
-use common::{Fixture, id, row};
+use common::{Fixture, id, row, with_blank_metadata};
 use publicator::{
     config::Config,
     error::Error,
-    workflow::{PlatformOptions, REGISTERED_PLATFORMS, save_options, select},
+    workflow::{PlatformOptions, save_options, select},
 };
 use serde_json::json;
 
 #[test]
-fn registry_and_select_all_add_only_deviantart_in_one_mutation() {
+fn both_platforms_can_be_selected_before_metadata_or_date_approval() {
     let f = Fixture::new();
-    f.write(json!([row(1, "DESCRIBED"), row(2, "SCHEDULED")]));
-    assert_eq!(REGISTERED_PLATFORMS, &["deviantart"]);
-    select(&f.store, None, None, true).unwrap();
-    select(&f.store, Some(&id(1)), Some("deviantart"), true).unwrap();
-    let saved = f.read();
-    assert_eq!(
-        saved[0]["apparitions"],
-        json!([
-            {"platformName":"deviantart","state":"unpublished"}
-        ])
-    );
-    assert_eq!(saved[1]["apparitions"], json!([]));
+    let rows = json!([
+        with_blank_metadata(row(1, "PICKED")),
+        with_blank_metadata(row(2, "SCHEDULED"))
+    ]);
+    f.write(rows.clone());
+    for number in [1, 2] {
+        for platform in ["deviantart", "subscribestar"] {
+            select(&f.store, Some(&id(number)), platform, true).unwrap();
+        }
+    }
+    let mut expected = rows;
+    for row in expected.as_array_mut().unwrap() {
+        row["apparitions"] = json!([
+            {"platformName":"deviantart","state":"unpublished"},
+            {"platformName":"subscribestar","state":"unpublished"}
+        ]);
+    }
+    assert_eq!(f.read(), expected);
+    select(&f.store, Some(&id(1)), "deviantart", false).unwrap();
+    expected[0]["apparitions"].as_array_mut().unwrap().remove(0);
+    assert_eq!(f.read(), expected);
 }
 
 #[test]
-fn deselect_all_leaves_historical_pending_cells_untouched() {
+fn column_selection_preserves_other_platforms_including_history() {
     let f = Fixture::new();
     let mut p = row(1, "DESCRIBED");
-    p["apparitions"] = json!([{"platformName":"pixiv","state":"unpublished"}]);
-    f.write(json!([p]));
-    let before = f.read();
-    select(&f.store, None, None, false).unwrap();
-    assert_eq!(f.read(), before);
+    p["apparitions"] = json!([
+        {"platformName":"pixiv","state":"unpublished"},
+        {"platformName":"historical-platform","state":"published_or_scheduled","url":"https://example.test/archive"},
+        {"platformName":"subscribestar","state":"unpublished"}
+    ]);
+    let mut second = row(2, "SCHEDULED");
+    second["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
+    let before = json!([p, second]);
+    f.write(before.clone());
+    select(&f.store, None, "subscribestar", true).unwrap();
+    let mut expected = before;
+    let subscription = expected[0]["apparitions"][2].clone();
+    expected[1]["apparitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(subscription);
+    assert_eq!(f.read(), expected);
+    select(&f.store, None, "subscribestar", false).unwrap();
+    expected[0]["apparitions"].as_array_mut().unwrap().pop();
+    expected[1]["apparitions"].as_array_mut().unwrap().pop();
+    assert_eq!(f.read(), expected);
+}
+
+#[test]
+fn subscribestar_selection_after_delivery_changes_only_its_apparition() {
+    let f = Fixture::new();
+    let mut delivered = row(1, "APPEARED");
+    delivered["apparitions"] = json!([{
+        "platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/delivered"
+    }]);
+    f.write(json!([delivered.clone()]));
+    select(&f.store, Some(&id(1)), "subscribestar", true).unwrap();
+    delivered["apparitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"platformName":"subscribestar","state":"unpublished"}));
+    assert_eq!(f.read(), json!([delivered]));
+    select(&f.store, None, "deviantart", false).unwrap();
+    assert_eq!(f.read(), json!([delivered]));
 }
 
 #[test]
@@ -43,8 +86,8 @@ fn selection_reopens_appeared_and_successful_cell_is_immutable() {
         {"platformName":"deviantart","state":"published_or_scheduled"}
     ]);
     f.write(json!([p]));
-    assert!(select(&f.store, Some(&id(1)), Some("deviantart"), false).is_err());
-    select(&f.store, Some(&id(1)), Some("deviantart"), true).unwrap();
+    assert!(select(&f.store, Some(&id(1)), "deviantart", false).is_err());
+    select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
     assert_eq!(f.read()[0]["state"], "APPEARED");
     assert_eq!(f.read()[0]["apparitions"].as_array().unwrap().len(), 1);
 }
@@ -61,7 +104,7 @@ fn new_pending_target_reopens_appeared() {
     });
     p["apparitions"] = json!([historical.clone()]);
     f.write(json!([p]));
-    select(&f.store, Some(&id(1)), Some("deviantart"), true).unwrap();
+    select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
     let saved = f.read();
     assert_eq!(saved[0]["state"], "DESCRIBED");
     assert_eq!(
@@ -88,17 +131,17 @@ fn deselect_all_removes_only_the_pending_target_and_restores_appeared() {
         {"platformName":"deviantart","state":"unpublished"}
     ]);
     f.write(json!([p]));
-    select(&f.store, None, None, false).unwrap();
+    select(&f.store, None, "deviantart", false).unwrap();
     let saved = f.read();
     assert_eq!(saved[0]["state"], "APPEARED");
     assert_eq!(saved[0]["apparitions"], json!([historical]));
 }
 
 #[test]
-fn only_registered_platform_can_be_selected() {
+fn a_platform_outside_the_selection_columns_cannot_be_selected() {
     let f = Fixture::new();
     f.write(json!([row(1, "DESCRIBED")]));
-    assert!(select(&f.store, Some(&id(1)), Some("pixiv"), true).is_err());
+    assert!(select(&f.store, Some(&id(1)), "pixiv", true).is_err());
     assert_eq!(f.read()[0]["apparitions"], json!([]));
 }
 
@@ -119,8 +162,8 @@ fn profile_defaults_apply_once_to_new_deviantart_target_not_custom() {
     let mut custom = row(2, "DESCRIBED");
     custom["scheduleProfile"] = json!("Custom");
     f.write(json!([with_profile, custom]));
-    select(&f.store, Some(&id(1)), Some("deviantart"), true).unwrap();
-    select(&f.store, Some(&id(2)), Some("deviantart"), true).unwrap();
+    select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
+    select(&f.store, Some(&id(2)), "deviantart", true).unwrap();
     let saved = f.read();
     assert_eq!(saved[0]["apparitions"][0]["tiers"], json!(["Gold"]));
     assert_eq!(saved[0]["apparitions"][0]["priceIfNotFree"], json!(3.5));
@@ -247,7 +290,7 @@ fn absent_apparitions_behave_like_an_empty_collection() {
         matches!(options, Err(Error::InvalidState(_))),
         "{options:?}"
     );
-    select(&f.store, Some(&id(1)), Some("deviantart"), false).unwrap();
+    select(&f.store, Some(&id(1)), "deviantart", false).unwrap();
     let deselected = f.read();
     assert!(
         deselected[0]
@@ -256,15 +299,15 @@ fn absent_apparitions_behave_like_an_empty_collection() {
     );
     assert_eq!(deselected[0]["state"], "DESCRIBED");
     f.write(absent());
-    select(&f.store, Some(&id(1)), Some("deviantart"), true).unwrap();
+    select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
     assert_eq!(f.read()[0]["apparitions"], pending);
     f.write(absent());
-    select(&f.store, None, None, true).unwrap();
+    select(&f.store, None, "deviantart", true).unwrap();
     let saved = f.read();
     assert_eq!(saved[0]["apparitions"], pending);
     assert_eq!(saved[1]["apparitions"], pending);
     let mut malformed = row(1, "DESCRIBED");
     malformed["apparitions"] = json!({});
     f.write(json!([malformed]));
-    assert!(select(&f.store, None, None, true).is_err());
+    assert!(select(&f.store, None, "deviantart", true).is_err());
 }

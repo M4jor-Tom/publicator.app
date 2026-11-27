@@ -57,6 +57,7 @@ PROMPT_TEXT = (0xF7, 0xF7, 0xF7)  # a prompt panel's text lines
 RAIL = (0x32, 0x32, 0x32)  # scrollbar rail; also an unchecked checkbox
 THUMB = (0x4C, 0x4C, 0x4C)
 TABLE = (0x55, 0x55, 0x55)  # the Publish table's border
+LOCKED_CHECK = (0x3F, 0x3F, 0x3F)  # Iced background for a disabled checked box
 PARIS = zoneinfo.ZoneInfo("Europe/Paris")
 KIRITIMATI = zoneinfo.ZoneInfo("Pacific/Kiritimati")
 
@@ -843,13 +844,11 @@ def phase_names(app, states, keep=lambda row: True):
 
 
 TAB_STATES = {"Schedule": ("PICKED", "SCHEDULED"), "Describe": ("SCHEDULED",),
-              "Publish": ("DESCRIBED", "APPEARED")}
+              "Publish": ("PICKED", "SCHEDULED", "DESCRIBED", "APPEARED")}
 
 
 def listed_names(app, tab):
-    """The artwork a workflow tab lists, in store order; Publish skips sent DeviantArt cells."""
-    return phase_names(app, TAB_STATES[tab], lambda row: tab != "Publish"
-                       or (da(row) or {}).get("state", "unpublished") == "unpublished")
+    return phase_names(app, TAB_STATES[tab])
 
 
 SMOKE = {"empty": "Schedule", "history": "Publish", "mixed": "Describe", "publish": "Publish"}
@@ -1560,10 +1559,103 @@ def publish_controls(img):
     return buttons(img, (0, top, img.w, region[1]), 40)
 
 
-def row_cells(img, row):
-    """The DeviantArt column's checkboxes for a table row: Select, then tiers and galleries."""
+def row_cells(img, row, platform=1):
+    """Table checkboxes in one platform column; selection comes before any options."""
     x, y, w, h = row
-    return checkboxes(img, (x + w // 2, y, x + w - 20, y + h))  # not the scrollbar
+    left = x + w * platform // 3
+    # Checkbox and option controls are all left-aligned inside the column.
+    region = (left, y, min(left + 75, x + w * (platform + 1) // 3 - 20), y + h)
+    found = checkboxes(img, region)
+    found.extend((box, True) for box in img.boxes(LOCKED_CHECK, region, 10, 10)
+                 if box[2] <= 20 and box[3] <= 20)
+    return sorted(found, key=lambda item: item[0][1])
+
+
+@story
+def publish_platform_selection_is_not_submission(ctx):
+    app = ctx.launch("publish-selection", size=(1440, 1030))
+    before = app.rows()
+    names = [row["files"][0]["basename"] for row in before]
+    palette = Palette.files(app.fixture.glob("art/*.png"))
+    first = before[0]["uuid"]
+
+    def matrix(img):
+        region, _ = list_view(img)
+        blocks = palette.blocks(img, region)
+        if [name for name, _ in blocks] != names:
+            return None
+        # Probe the selection controls near the top of each thumbnail, not the options below.
+        rows = [(region[0], y - 12, region[2] - region[0], 60) for _, (_, y, _, _) in blocks]
+        cells = [[row_cells(img, row, platform) for platform in (1, 2)] for row in rows]
+        if all(column for row in cells for column in row):
+            return [[column[0][1] for column in row] for row in cells]
+
+    def expect(expected, what):
+        return app.look(lambda img: matrix(img) == expected and img, what, timeout=90)
+
+    def header(img, platform):
+        (x, y, w, h) = publish_row(img, palette, names[0])
+        top = list_view(img)[0][1]
+        boxes = row_cells(img, (x, top, w, y - top), platform)
+        return boxes[0] if boxes else None
+
+    def focus_first(platform):
+        def focused(img):
+            x, y, w, h = publish_row(img, palette, names[0])
+            return img.stems(ACCENT, (x + w * platform // 3, y,
+                                      x + w * (platform + 1) // 3, y + min(h, 60)))
+        app.look(focused, f"first row keyboard focus in column {platform}")
+
+    def click_header(platform, checked):
+        def ready(img):
+            found = header(img, platform)
+            return found and found[1] == checked and found[0]
+        app.click(center(app.look(ready, f"column {platform} header (checked={checked})")))
+
+    navigate(app, "Publish")
+    img = expect([[False, True], [False, False], [True, False], [True, False]],
+                 "all four rows and both selection columns")
+    img.save(ctx.root / "platform-selection.png")
+    (x, y, w, h), _ = header(img, 2)
+    # The header text extends past "SubscribeStar" to show the selection-only qualifier.
+    check(img.stems((0xEE, 0xEE, 0xEE), (x + 155, y - 5, x + 300, y + h + 5)),
+          "SubscribeStar header is missing its selection-only qualifier")
+    app.key("F6")
+    focus_first(1)
+    app.key("space")
+    wait_until(lambda: da(app.row(first)), "early DeviantArt selection from keyboard")
+    expect([[True, True], [False, False], [True, False], [True, False]], "saved DeviantArt cell")
+    app.key("Tab")
+    focus_first(2)
+    app.key("space")
+    wait_until(lambda: not any(a["platformName"] == "subscribestar"
+                               for a in app.row(first)["apparitions"]), "SubscribeStar clear from keyboard")
+    after_keyboard = [[True, False], [False, False], [True, False], [True, False]]
+    expect(after_keyboard, "saved SubscribeStar cell")
+    app.key("Escape")
+    press_footer(app, 0)  # Refresh
+    expect(after_keyboard, "keyboard changes after refresh")
+    # Restore a mixed SubscribeStar column, then toggle each header independently.
+    app.key("F6")
+    focus_first(1)
+    app.key("Tab")
+    focus_first(2)
+    app.key("space")
+    app.key("Escape")
+    expect([[True, True], [False, False], [True, False], [True, False]], "both columns mixed")
+    click_header(1, False)
+    expect([[True, True], [True, False], [True, False], [True, False]], "DeviantArt column selected")
+    click_header(1, True)
+    expect([[False, True], [False, False], [False, False], [True, False]], "DeviantArt cleared except delivery")
+    click_header(2, False)
+    img = expect([[False, True], [False, True], [False, True], [True, True]], "SubscribeStar column selected")
+    check(not publish_controls(img), "selection-only targets enabled Publish selected")
+    delivered = app.rows()[-1]
+    check(delivered["state"] == "APPEARED" and da(delivered) == da(before[-1]), "delivery changed")
+    click_header(2, True)
+    expect([[False, False], [False, False], [False, False], [True, False]], "SubscribeStar column cleared")
+    check(not app.lines("worker-calls.jsonl"), "selection or reload reached the fake worker")
+    close_and_wait(app)
 
 
 @story
@@ -1579,7 +1671,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
 
     def selected(img, uuid_):
         """The row's Select box is ticked: the app's reloaded rows, never an optimistic state."""
-        return row_cells(img, publish_row(img, palette, name_of[uuid_]))[0][1]
+        cells = row_cells(img, publish_row(img, palette, name_of[uuid_]))
+        return cells[0][1] if cells else None
 
     navigate(app, "Publish")
     img, region, _ = previews(app, palette, "Publish")
@@ -1588,7 +1681,7 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     save = app.look(lambda img: buttons(img, row(img, first), 40), "Save options")
     app.click(center(save[0]))
     wait_until(lambda: app.row(first)["apparitions"][0].get("tiers") == ["Fixture Premium"], "options saved")
-    # Keyboard: F6 focuses the first pending cell, Tab the next, Space toggles its selection.
+    # Keyboard: F6 focuses the first pending cell, two Tabs move to the next row's DeviantArt cell.
     app.key("F6")
     app.look(lambda img: img.stems(ACCENT, row(img, first)), "keyboard focus on the first row")
     # The viewer owns the keyboard; even an active Publish keyboard mode stays put.
@@ -1602,10 +1695,11 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
              "Publish keyboard focus unchanged after closing the viewer")
     check(app.digest() == digest, "viewer keyboard input changed Publish selection")
     app.key("Tab")
+    app.key("Tab")
     app.look(lambda img: img.stems(ACCENT, row(img, second)), "keyboard focus on the second row")
     app.key("space")
     wait_until(lambda: not da(app.row(second)), "keyboard deselection persisted")
-    app.look(lambda img: not selected(img, second), "the keyboard deselection shown")
+    app.look(lambda img: selected(img, second) is False, "the keyboard deselection shown")
     app.key("space")
     wait_until(lambda: da(app.row(second)), "keyboard reselection persisted")
     app.look(lambda img: selected(img, second), "the keyboard reselection shown")
@@ -1616,7 +1710,7 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     # sends only what is still selected.
     app.edit_rows(lambda saved: deselect(saved, second))
     press_publish(app)
-    app.look(lambda img: not selected(img, second), "the refused run to show the drifted selection")
+    app.look(lambda img: selected(img, second) is False, "the refused run to show the drifted selection")
     check(not app.lines("worker-calls.jsonl"), "a drifted run reached the worker")
     publish = press_publish(app)
     wait_until(lambda: len(app.lines("worker-calls.jsonl")) >= 1 and not publishing(app), "first run")

@@ -662,17 +662,7 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
         if uuids.is_some_and(|ids| !ids.iter().any(|id| id == uuid)) {
             continue;
         }
-        let executable = matches!(phase(row)?, Phase::Described | Phase::Appeared)
-            && row
-                .get("apparitions")
-                .and_then(Value::as_array)
-                .is_some_and(|apps| {
-                    apps.iter().any(|a| {
-                        a.get("platformName").and_then(Value::as_str) == Some("deviantart")
-                            && a.get("state").and_then(Value::as_str) == Some("unpublished")
-                    })
-                });
-        if executable {
+        if pending_deviantart(row)? {
             selected.push(row);
         }
     }
@@ -688,6 +678,19 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
     }
     Ok(selected)
 }
+pub(crate) fn pending_deviantart(row: &Value) -> Result<bool> {
+    Ok(matches!(phase(row)?, Phase::Described | Phase::Appeared)
+        && row
+            .get("apparitions")
+            .and_then(Value::as_array)
+            .is_some_and(|apps| {
+                apps.iter().any(|a| {
+                    a.get("platformName").and_then(Value::as_str) == Some("deviantart")
+                        && a.get("state").and_then(Value::as_str) == Some("unpublished")
+                })
+            }))
+}
+
 fn make_job(
     a: &publish_journal::ApprovedSnapshot,
     attempt_id: String,

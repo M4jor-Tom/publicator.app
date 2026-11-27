@@ -118,6 +118,16 @@ impl Application {
             })
         })
     }
+    /// The Publish action can only roll back a fresh DESCRIBED row, never an earlier phase.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn return_to_describe(&self, uuid: &str) -> Result<()> {
+        self.unattempted(uuid, "rollback", || {
+            self.mutate(Some(uuid), |store| {
+                workflow::return_to_metadata(store, uuid)
+            })
+        })
+    }
+
     /// Runs `f` under the publisher lock unless an unresolved attempt names `uuid`.
     fn unattempted<R>(&self, uuid: &str, action: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
         let data_dir = &self.store.paths().data_dir;

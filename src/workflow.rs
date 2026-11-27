@@ -6,13 +6,14 @@ use crate::{
         Phase, RECORDED_SHA512_KEYS, deliveries_complete, has_delivery_success, phase,
         validate_metadata,
     },
+    publish_journal::{PublishJournal, publisher_lock},
     scheduling::{profiles, repack, resolve_wall_clock},
     store::Store,
 };
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
-pub const REGISTERED_PLATFORMS: &[&str] = &["deviantart"];
+pub const SELECTION_PLATFORMS: [&str; 2] = ["deviantart", "subscribestar"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformOptions {
@@ -330,65 +331,93 @@ pub fn approve_date(store: &Store, uuid: &str, now: i64) -> Result<()> {
     })
 }
 
-pub fn select(
-    store: &Store,
-    uuid: Option<&str>,
-    platform: Option<&str>,
-    selected: bool,
-) -> Result<()> {
-    if let Some(platform) = platform
-        && !REGISTERED_PLATFORMS.contains(&platform)
-    {
+/// `uuid: None` changes one whole column, skipping protected rows and cells.
+pub fn select(store: &Store, uuid: Option<&str>, platform: &str, selected: bool) -> Result<()> {
+    if !SELECTION_PLATFORMS.contains(&platform) {
         return Err(Error::Validation(format!(
-            "unregistered platform: {platform}"
+            "unknown selection platform: {platform}"
         )));
     }
-    if uuid.is_some() != platform.is_some() {
-        return Err(Error::Validation(
-            "uuid and platform must be provided together".into(),
+    let data_dir = &store.paths().data_dir;
+    let _lock = publisher_lock(data_dir)?;
+    let blocked: std::collections::HashSet<_> = PublishJournal::new(data_dir)?
+        .blocked_attempts_locked(store)?
+        .into_iter()
+        .map(|attempt| attempt.uuid)
+        .collect();
+    if uuid.is_some_and(|uuid| blocked.contains(uuid)) {
+        return Err(Error::ReconciliationRequired(
+            "unresolved publish attempt blocks platform selection".into(),
         ));
     }
     store.mutate(|rows| {
-        let selected_rows: Vec<&mut Value> = if let Some(uuid) = uuid {
-            vec![find_mut(rows, uuid)?]
+        if let Some(uuid) = uuid {
+            select_platform(
+                find_mut(rows, uuid)?,
+                platform,
+                selected,
+                true,
+                store.config(),
+            )?;
         } else {
-            rows.iter_mut().collect()
-        };
-        for pub_ in selected_rows {
-            select_publication(pub_, platform, selected, uuid.is_some(), store.config())?;
+            for row in rows {
+                if !row["uuid"]
+                    .as_str()
+                    .is_some_and(|uuid| blocked.contains(uuid))
+                {
+                    select_platform(row, platform, selected, false, store.config())?;
+                }
+            }
         }
         Ok(())
     })
 }
 
-fn select_publication(
-    pub_: &mut Value,
-    platform: Option<&str>,
+fn select_platform(
+    row: &mut Value,
+    name: &str,
     selected: bool,
     explicit: bool,
     config: &Config,
 ) -> Result<()> {
-    let is_target = matches!(phase(pub_)?, Phase::Described | Phase::Appeared);
-    if !is_target {
-        if explicit {
-            return Err(Error::InvalidState(
-                "platform selection requires DESCRIBED or APPEARED publication".into(),
-            ));
-        }
+    let existing = selected_index(row, name);
+    if selected == existing.is_some() {
         return Ok(());
     }
-    let names: Vec<&str> = platform
-        .map(|name| vec![name])
-        .unwrap_or_else(|| REGISTERED_PLATFORMS.to_vec());
-    for name in names {
-        select_platform(pub_, name, selected, explicit, config)?;
+    if let Some(index) = existing {
+        if row["apparitions"][index]["state"] == "published_or_scheduled" {
+            return if explicit {
+                Err(Error::InvalidState("successful selection is locked".into()))
+            } else {
+                Ok(())
+            };
+        }
+        apparitions_mut(row)?.remove(index);
+    } else {
+        let app = new_apparition(name, row["scheduleProfile"].as_str(), config)?;
+        apparitions_mut(row)?.push(app);
     }
-    if pub_
-        .get("apparitions")
-        .and_then(Value::as_array)
-        .is_some_and(|apps| !apps.is_empty())
+    if name == "deviantart" {
+        update_selection_phase(row)?;
+    }
+    Ok(())
+}
+
+fn selected_index(row: &Value, name: &str) -> Option<usize> {
+    row["apparitions"]
+        .as_array()?
+        .iter()
+        .position(|app| app["platformName"].as_str() == Some(name))
+}
+
+// Preserve the legacy phase transition for late DeviantArt edits only.
+fn update_selection_phase(row: &mut Value) -> Result<()> {
+    if matches!(phase(row)?, Phase::Described | Phase::Appeared)
+        && row["apparitions"]
+            .as_array()
+            .is_some_and(|apps| !apps.is_empty())
     {
-        pub_["state"] = if deliveries_complete(pub_) {
+        row["state"] = if deliveries_complete(row) {
             json!("APPEARED")
         } else {
             json!("DESCRIBED")
@@ -397,57 +426,7 @@ fn select_publication(
     Ok(())
 }
 
-fn select_platform(
-    pub_: &mut Value,
-    name: &str,
-    selected: bool,
-    explicit: bool,
-    config: &Config,
-) -> Result<()> {
-    let Metadata { title, description } = Metadata::of(pub_);
-    let profile_name = pub_
-        .get("scheduleProfile")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let apps = apparitions_mut(pub_)?;
-    let existing = apps
-        .iter()
-        .position(|app| app.get("platformName").and_then(Value::as_str) == Some(name));
-    match (selected, existing) {
-        (_, Some(index))
-            if apps[index].get("state").and_then(Value::as_str)
-                == Some("published_or_scheduled") =>
-        {
-            if explicit && !selected {
-                return Err(Error::InvalidState("successful selection is locked".into()));
-            }
-        }
-        (true, None) => {
-            apps.push(new_apparition(
-                name,
-                &title,
-                &description,
-                profile_name.as_deref(),
-                config,
-            )?);
-            pub_["state"] = json!("DESCRIBED");
-        }
-        (false, Some(index)) => {
-            apps.remove(index);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn new_apparition(
-    name: &str,
-    title: &str,
-    description: &str,
-    profile_name: Option<&str>,
-    config: &Config,
-) -> Result<Value> {
-    validate_metadata(title, description)?;
+fn new_apparition(name: &str, profile_name: Option<&str>, config: &Config) -> Result<Value> {
     let mut app = json!({"platformName": name, "state": "unpublished"});
     if name == "deviantart"
         && let Some(profile) = profiles(config)?

@@ -30,6 +30,19 @@ Feature: Persist publication state in publications.json
       Then its durable receipt survives restart and blocks automatic resend until reconciled under the publisher lock
       And retry considers only fresh registered pending targets and skips saved successes
 
+  Rule: Platform selection does not require publication approval
+
+    Scenario: Save a cell independently
+      When DeviantArt or SubscribeStar is selected or cleared
+      Then only that platform's pending apparition is added or removed, even with incomplete metadata or an unapproved date
+      And PICKED and SCHEDULED rows keep their phase; SubscribeStar never changes phase, including after a successful DeviantArt delivery
+      And successful deliveries and their URLs are preserved
+
+    Scenario: A delivery or unresolved attempt was recorded since the list loaded
+      When a cell or column is changed under the publisher lock
+      Then current receipts and the fresh store protect unresolved rows and successful cells
+      And a column action skips protected cells and saves changes to the other rows in one validated mutation
+
   Rule: Deleting a publication does not delete its artwork or its receipts
 
     Scenario: Delete one undelivered entry
