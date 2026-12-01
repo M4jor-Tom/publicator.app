@@ -3,6 +3,7 @@ use crate::{
     error::{Error, Result},
     images::PreparedImage,
 };
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde_json::{Value, json};
 use std::{
@@ -302,12 +303,32 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
         Duration::from_secs(value.parse().ok()?)
     } else {
-        httpdate::parse_http_date(value)
-            .ok()?
-            .duration_since(now)
-            .ok()?
+        parse_http_date(value)?.duration_since(now).ok()?
     };
     (!delay.is_zero() && delay <= MAX_RETRY_AFTER).then_some(delay)
+}
+
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    // IMF-fixdate and both legacy formats. Chrono's %y keeps the 1970–2069 pivot.
+    [
+        "%a, %d %b %Y %T GMT",
+        "%A, %d-%b-%y %T GMT",
+        "%a %b %e %T %Y",
+        "%a %b %d %T %Y", // Also retain support for zero-padded asctime days.
+    ]
+    .into_iter()
+    .find_map(|format| {
+        let date = NaiveDateTime::parse_from_str(value, format).ok()?;
+        // Round-trip to reject relaxed widths, whitespace and casing; reject leap seconds.
+        if !(1970..=9999).contains(&date.year())
+            || date.nanosecond() != 0
+            || date.format(format).to_string() != value
+        {
+            return None;
+        }
+        let seconds = u64::try_from(date.and_utc().timestamp()).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    })
 }
 
 fn request_error(error: reqwest::Error) -> Error {
@@ -423,30 +444,40 @@ fn unsupported_schema(message: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn fixture_now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_747) // 1994-11-06 08:49:07 UTC
+    }
+
     #[test]
     fn retry_after_accepts_up_to_one_day_in_either_format() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let one_day = Duration::from_secs(86_400);
-        for (delay, expected) in [
-            (one_day, Some(one_day)),
-            (one_day + Duration::from_secs(1), None),
+        let now = fixture_now();
+        for value in [
+            "86400",
+            "Mon, 07 Nov 1994 08:49:07 GMT",
+            "Monday, 07-Nov-94 08:49:07 GMT",
+            "Mon Nov  7 08:49:07 1994",
         ] {
-            assert_eq!(retry_delay(&delay.as_secs().to_string(), now), expected);
-            assert_eq!(
-                retry_delay(&httpdate::fmt_http_date(now + delay), now),
-                expected
-            );
+            assert_eq!(retry_delay(value, now), Some(Duration::from_secs(86_400)));
+        }
+        for value in [
+            "86401",
+            "Mon, 07 Nov 1994 08:49:08 GMT",
+            "Monday, 07-Nov-94 08:49:08 GMT",
+            "Mon Nov  7 08:49:08 1994",
+        ] {
+            assert_eq!(retry_delay(value, now), None, "{value}");
         }
     }
 
     #[test]
     fn retry_after_accepts_seconds_and_http_dates_but_not_zero_past_or_invalid_values() {
-        let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:07 GMT").unwrap();
+        let now = fixture_now();
         for value in [
             " 30 ",
             "Sun, 06 Nov 1994 08:49:37 GMT",
             "Sunday, 06-Nov-94 08:49:37 GMT",
             "Sun Nov  6 08:49:37 1994",
+            "Sun Nov 06 08:49:37 1994",
         ] {
             assert_eq!(
                 retry_delay(value, now),
@@ -464,6 +495,10 @@ mod tests {
             "18446744073709551616",
             "Sun, 06 Nov 1994 08:49:07 GMT",
             "Sun, 06 Nov 1994 08:49:06 GMT",
+            "Sun,  06 Nov 1994 08:49:37 GMT",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:60 GMT",
+            "Sun, 06 Nov 1994 08:49:37 +0000",
         ] {
             assert_eq!(retry_delay(value, now), None, "{value}");
         }
