@@ -294,6 +294,9 @@ impl Cooldown {
     }
 }
 
+// Allow daily quota resets without letting a distant date pin the shared client.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
@@ -304,7 +307,7 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
             .duration_since(now)
             .ok()?
     };
-    (!delay.is_zero()).then_some(delay)
+    (!delay.is_zero() && delay <= MAX_RETRY_AFTER).then_some(delay)
 }
 
 fn request_error(error: reqwest::Error) -> Error {
@@ -419,6 +422,22 @@ fn unsupported_schema(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_up_to_one_day_in_either_format() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let one_day = Duration::from_secs(86_400);
+        for (delay, expected) in [
+            (one_day, Some(one_day)),
+            (one_day + Duration::from_secs(1), None),
+        ] {
+            assert_eq!(retry_delay(&delay.as_secs().to_string(), now), expected);
+            assert_eq!(
+                retry_delay(&httpdate::fmt_http_date(now + delay), now),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn retry_after_accepts_seconds_and_http_dates_but_not_zero_past_or_invalid_values() {

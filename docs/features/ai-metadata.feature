@@ -58,8 +58,8 @@ Feature: Generate and approve artwork metadata
       When any OpenRouter response returns HTTP 429 headers
       Then new OpenRouter completions, schema and fallback attempts, and uncached catalogue requests share one pause on that client
       And in-flight requests may finish and save normally; Ollama is not paused
-      And a usable Retry-After delay or HTTP-date sets the pause without a backoff cap
-      But a missing or unusable value backs off for 1, 2, 4, then at most 8 seconds until work dispatched after the latest pause succeeds
+      And a Retry-After delay or HTTP-date up to 24 hours sets the pause without the 8-second backoff cap
+      But a missing or unusable value, including any wait longer than 24 hours, backs off for 1, 2, 4, then at most 8 seconds until work dispatched after the latest pause succeeds
       And a concurrent 429 can extend, but never shorten, the pause
       And the exact throttled request retries without changing model or schema mode
 

@@ -652,13 +652,14 @@ async fn unusable_retry_after_backs_off_to_a_cap_and_success_resets_it() {
         Some("not-a-date"),
         Some("0"),
         Some("18446744073709551615"),
-        None,
+        Some("86401"), // Representable, but just past the supported Retry-After window.
         None,
     ] {
-        let reply = header.map_or_else(
-            || Reply::new("/chat/completions", 429, "busy"),
-            |value| throttled("/chat/completions", value),
-        );
+        let reply = Reply::new("/chat/completions", 429, "busy");
+        let reply = match header {
+            Some(value) => reply.with_header("Retry-After", value),
+            None => reply,
+        };
         let (reply, signal) = reply.confirm_skipped_body();
         replies.push(reply);
         signals.push(signal);
