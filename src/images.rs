@@ -488,27 +488,49 @@ pub fn validate_upload(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Returns upload content `validate_upload` accepts: a staged PNG conversion when the content is
-/// WebP or the name says `.webp` (the worker rejects that suffix), any other decodable source as
-/// is (its format check is the one `validate_upload` applies). The conversion reads the whole
-/// sequence on purpose: an animated WebP yields no single PNG and stays rejected, rather than
-/// uploading a still of an animation.
-pub fn prepare_upload(source: &Path, attempt_dir: &Path) -> Result<PathBuf> {
+/// Extension and `magick` options when WebP content or a `.webp` name needs converting: JPEG for
+/// an opaque still, else PNG. `None` uploads the source as is.
+fn upload_conversion(source: &Path) -> Result<Option<(&'static str, &'static [&'static str])>> {
     let webp_name = source
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
     if !webp_name && actual_mime(source)? != "image/webp" {
-        return Ok(source.to_owned());
+        return Ok(None);
     }
+    // One "True" per frame, so a sequence takes the PNG path and stays rejected as before.
+    let output = run_tool(
+        Command::new("identify")
+            .args(["-format", "%[opaque]"])
+            .arg(source),
+    )?;
+    Ok(Some(if output.stdout == b"True" {
+        ("jpg", &["-quality", "92"])
+    } else {
+        ("png", &[])
+    }))
+}
+
+/// Returns upload content `validate_upload` accepts: a staged conversion when the content is
+/// WebP or the name says `.webp` (the worker rejects that suffix), any other decodable source as
+/// is (its format check is the one `validate_upload` applies). An opaque still becomes a JPEG,
+/// because DeviantArt refused some opaque art as PNG ("Unacceptable content", seen live
+/// 2026-12-02) yet accepted the same pixels as JPEG; anything with transparency stays a PNG so
+/// alpha survives. The conversion reads the whole sequence on purpose: an animated WebP yields no
+/// single image and stays rejected, rather than uploading a still of an animation.
+pub fn prepare_upload(source: &Path, attempt_dir: &Path) -> Result<PathBuf> {
+    let Some((extension, quality)) = upload_conversion(source)? else {
+        return Ok(source.to_owned());
+    };
     fs::create_dir_all(attempt_dir)?;
-    let target = attempt_dir.join("upload.png");
+    let target = attempt_dir.join(format!("upload.{extension}"));
     let mut temp = Builder::new()
         .prefix(".upload-")
-        .suffix(".png")
+        .suffix(&format!(".{extension}"))
         .tempfile_in(attempt_dir)?;
     let status = Command::new("magick")
         .arg(source)
+        .args(quality)
         .arg(temp.path())
         .status()?;
     if !status.success() {

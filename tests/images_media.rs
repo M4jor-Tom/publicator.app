@@ -182,12 +182,12 @@ fn webp_staging_repeats_in_one_attempt_and_stays_independent_per_record() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["upload.png"], "no temporary file is left behind");
+    assert_eq!(names, ["upload.jpg"], "no temporary file is left behind");
 
     let other = stage(&blue, &f.path("attempt-blue")).unwrap();
     let red_or_blue = format!("%m {}", rgb("0,0"));
-    assert_eq!(identify(&first, &red_or_blue), "PNG 100");
-    assert_eq!(identify(&other, &red_or_blue), "PNG 001");
+    assert_eq!(identify(&first, &red_or_blue), "JPEG 100");
+    assert_eq!(identify(&other, &red_or_blue), "JPEG 001");
 }
 
 #[test]

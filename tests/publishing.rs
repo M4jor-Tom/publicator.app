@@ -270,8 +270,8 @@ done"#,
     let report = publish(&f, worker).await.unwrap();
     assert_eq!(report.published, 1);
     let lines = std::fs::read_to_string(log).unwrap();
-    assert!(lines.lines().last().unwrap().ends_with(".png"));
-    assert_eq!(lines.lines().next(), Some("PNG"));
+    assert!(lines.lines().last().unwrap().ends_with(".jpg"));
+    assert_eq!(lines.lines().next(), Some("JPEG"));
 }
 #[tokio::test]
 async fn unsupported_artwork_fails_preflight_before_worker_start() {

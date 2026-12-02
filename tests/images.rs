@@ -331,15 +331,11 @@ fn mixed_case_webp_upload_converts_inside_attempt_directory() {
     let p = f.image("source.WeBp", 20, 10);
     let out = prepare_upload(&p, &f.path("attempt")).unwrap();
     assert_eq!(out.parent(), Some(f.path("attempt").as_path()));
-    assert_eq!(out.extension().and_then(|e| e.to_str()), Some("png"));
+    assert_eq!(out.extension().and_then(|e| e.to_str()), Some("jpg"));
     assert_eq!(
-        std::process::Command::new("identify")
-            .args(["-format", "%m"])
-            .arg(out)
-            .output()
-            .unwrap()
-            .stdout,
-        b"PNG"
+        identify(&out, "%m"),
+        "JPEG",
+        "an opaque still uploads as JPEG"
     );
 }
 
@@ -368,8 +364,8 @@ fn upload_converts_webp_by_content_not_filename() {
     let png_named_webp = f.path("real.webp");
     fs::copy(f.image("real.png", 4, 4), &png_named_webp).unwrap();
     let inverse = prepare_upload(&png_named_webp, &f.path("inverse")).unwrap();
-    assert_eq!(inverse.extension().and_then(|e| e.to_str()), Some("png"));
-    assert_eq!(identify(&inverse, "%m %wx%h"), "PNG 4x4");
+    assert_eq!(inverse.extension().and_then(|e| e.to_str()), Some("jpg"));
+    assert_eq!(identify(&inverse, "%m %wx%h"), "JPEG 4x4");
     validate_upload(&inverse).unwrap();
 }
 

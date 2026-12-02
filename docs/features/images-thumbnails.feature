@@ -63,5 +63,6 @@ Feature: Discover artwork and prepare previews and uploads
     Scenario: Prepare a still WebP for DeviantArt
       Given WebP content or a .webp suffix
       When preparing the staged upload under .publicator/
-      Then it is converted to a validated PNG with alpha preserved
+      Then an opaque still is converted to a validated JPEG, since DeviantArt refuses some opaque art as PNG
+      And a still with transparency is converted to a validated PNG with alpha preserved
       And no upload containing WebP bytes is handed to the worker
