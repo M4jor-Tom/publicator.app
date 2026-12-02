@@ -488,9 +488,9 @@ pub fn validate_upload(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Extension and `magick` options when WebP content or a `.webp` name needs converting: JPEG for
-/// an opaque still, else PNG. `None` uploads the source as is.
-fn upload_conversion(source: &Path) -> Result<Option<(&'static str, &'static [&'static str])>> {
+/// Target extension when WebP content or a `.webp` name needs converting: JPEG for an opaque
+/// still, else PNG. `None` uploads the source as is.
+fn upload_conversion(source: &Path) -> Result<Option<&'static str>> {
     let webp_name = source
         .extension()
         .and_then(|e| e.to_str())
@@ -505,9 +505,9 @@ fn upload_conversion(source: &Path) -> Result<Option<(&'static str, &'static [&'
             .arg(source),
     )?;
     Ok(Some(if output.stdout == b"True" {
-        ("jpg", &["-quality", "92"])
+        "jpg"
     } else {
-        ("png", &[])
+        "png"
     }))
 }
 
@@ -519,7 +519,7 @@ fn upload_conversion(source: &Path) -> Result<Option<(&'static str, &'static [&'
 /// alpha survives. The conversion reads the whole sequence on purpose: an animated WebP yields no
 /// single image and stays rejected, rather than uploading a still of an animation.
 pub fn prepare_upload(source: &Path, attempt_dir: &Path) -> Result<PathBuf> {
-    let Some((extension, quality)) = upload_conversion(source)? else {
+    let Some(extension) = upload_conversion(source)? else {
         return Ok(source.to_owned());
     };
     fs::create_dir_all(attempt_dir)?;
@@ -530,7 +530,7 @@ pub fn prepare_upload(source: &Path, attempt_dir: &Path) -> Result<PathBuf> {
         .tempfile_in(attempt_dir)?;
     let status = Command::new("magick")
         .arg(source)
-        .args(quality)
+        .args(["-quality", "92"]) // JPEG quality; for PNG only zlib level 9, still lossless
         .arg(temp.path())
         .status()?;
     if !status.success() {

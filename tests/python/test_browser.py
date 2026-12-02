@@ -301,9 +301,9 @@ class FormPage(CheckboxPage):
     OFFERED = ["Art", "Artwork"]  # each combo's listbox options
 
     def __init__(self, answer=reply(), sticks_after=1, chips=0, chip_click="removes", galleries=(), tiers=(),
-                 sticky=True, upload=None):
+                 sticky=True, upload=upload_reply()):
         super().__init__(sticks_after)
-        self.answer, self.upload = answer, upload or upload_reply()
+        self.answer, self.upload = answer, upload
         self.chips, self.chip_click = chips, chip_click
         self.selected, self.sticky, self.open_combo = {"tiers": list(tiers), "galleries": list(galleries)}, sticky, None
         self.typed, self.asked, self.picks, self.commits = [], [], [], 0
@@ -362,7 +362,7 @@ class FormPage(CheckboxPage):
         info.value = self.answer
 
 
-def submit(monkeypatch, page, pick_schedule=lambda page, schedule, before_save: before_save(), **changes):
+def submit(monkeypatch, page, pick_schedule=lambda page, schedule: SimpleNamespace(click=lambda: None), **changes):
     monkeypatch.setattr(browser, "_pick_schedule", pick_schedule)
     return browser.BrowserSession.submit(SimpleNamespace(page=page), {**JOB, **changes})
 

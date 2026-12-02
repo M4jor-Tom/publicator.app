@@ -1,4 +1,6 @@
+import calendar
 import logging
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -113,10 +115,11 @@ def _tag_input(page):
     return page.locator('input[aria-errormessage$="-error"]').last
 
 
-def _pick_schedule(page, s, before_save=lambda: None):
+def _pick_schedule(page, s):
     # "Schedule Draft" dialog (seen live 2026-12-01): ids are React-generated, so anchor on roles, the
     # calendar's data-day cells (exact ISO date, no label parsing) and 15-minute "8:00 PM" time options.
-    # Its Save already schedules the draft on DeviantArt, so it is the first outward commit.
+    # Returns its Save button unclicked: Save already schedules the draft, so the caller owns that commit.
+    from playwright.sync_api import expect
     y, m, d, hour, minute = s["year"], s["month"], s["day"], s["hour"], s["minute"]
     caret = page.locator('button[aria-haspopup="menu"]').last
     caret.scroll_into_view_if_needed(); caret.click(); page.wait_for_timeout(800)
@@ -131,19 +134,14 @@ def _pick_schedule(page, s, before_save=lambda: None):
         page.locator('button[aria-label="Go to the Next Month"]').click(); page.wait_for_timeout(200)
     else:
         raise RuntimeError(f"calendar did not expose the full requested date {y}-{m:02}-{d:02}")
-    day.click(); page.wait_for_timeout(300)
-    import calendar
-    import re
-    if (shown := trigger.inner_text().strip()) != f"{calendar.month_name[m]} {d}, {y}":
-        raise RuntimeError(f"calendar shows {shown!r}, not {y}-{m:02}-{d:02}")
+    day.click()
+    expect(trigger).to_have_text(f"{calendar.month_name[m]} {d}, {y}")
     time = f"{hour % 12 or 12}:{minute:02} {'AM' if hour < 12 else 'PM'}"
-    page.get_by_label("Select time").click(); page.wait_for_timeout(300)
+    time_input = dialog.get_by_label("Select time")
+    time_input.click()
     page.locator('[role="option"]').filter(has_text=re.compile(rf"^\s*{re.escape(time)}\s*$")).click()
-    page.wait_for_timeout(300)
-    if (shown := page.get_by_label("Select time").input_value()) != time:
-        raise RuntimeError(f"time picker shows {shown!r}, not {time!r}")
-    before_save()
-    dialog.locator("button", has_text=re.compile(r"^\s*Save\s*$")).click(); page.wait_for_timeout(1500)
+    expect(time_input).to_have_value(time)
+    return dialog.locator("button", has_text=re.compile(r"^\s*Save\s*$"))
 
 
 def _pick_combo(page, combo, labels, what):
@@ -177,12 +175,8 @@ def _pick_combo(page, combo, labels, what):
         raise RuntimeError(f"{what} did not stay selected: {missing}")
 
 
-def _upload_reply(response):
-    return response.request.method == "POST" and response.url.split("?")[0] == UPLOAD_URL
-
-
-def _commit_reply(response):
-    return response.request.method == "POST" and response.url.split("?")[0] == COMMIT_URL
+def _post_to(url):
+    return lambda response: response.request.method == "POST" and response.url.split("?")[0] == url
 
 
 # [exact label, checked] per option: aggregate combobox text would let a selected "Artwork" satisfy "Art".
@@ -207,7 +201,7 @@ def _submit_entry(page, job, before_commit):
     page.get_by_role("link", name="Submit").first.click(); page.wait_for_load_state("domcontentloaded", timeout=30000)
     with page.expect_file_chooser(timeout=15000) as fc:
         page.get_by_text("Upload Your Art", exact=True).click()
-    with page.expect_response(_upload_reply, timeout=UPLOAD_REPLY_MS) as upload:
+    with page.expect_response(_post_to(UPLOAD_URL), timeout=UPLOAD_REPLY_MS) as upload:
         fc.value.set_files(job["image_path"])
     if (body := upload.value.json()).get("status") != "success":
         raise RuntimeError(f"DeviantArt refused the upload: {body.get('errorDescription') or body}")
@@ -227,9 +221,11 @@ def _submit_entry(page, job, before_commit):
     if job["galleries"]:
         combo = page.locator('xpath=//*[normalize-space(text())="Gallery"]/following::*[@role="combobox"][1]')
         _pick_combo(page, combo, job["galleries"], "galleries")
-    _pick_schedule(page, job["schedule"], before_commit)
+    save = _pick_schedule(page, job["schedule"])
+    before_commit()  # Save already schedules the draft: everything after it is outward
+    save.click(); page.wait_for_timeout(1500)
     set_checkbox(page, "matureContent", True)
-    with page.expect_response(_commit_reply, timeout=COMMIT_EVIDENCE_MS) as reply:
+    with page.expect_response(_post_to(COMMIT_URL), timeout=COMMIT_EVIDENCE_MS) as reply:
         page.get_by_text("Schedule", exact=True).last.click()
     body = reply.value.json()
     if body.get("status") != "success":
@@ -255,7 +251,6 @@ STEPS = [
 
 
 def check_steps(skill, steps):
-    import re
     lines = Path(skill).read_text(encoding="utf-8").splitlines()
     in_steps, actual = False, []
     for line in lines:

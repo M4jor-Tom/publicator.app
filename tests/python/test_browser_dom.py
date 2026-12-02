@@ -105,7 +105,7 @@ def test_submit_fails_without_commit_when_a_checkbox_will_not_stick(open_form, t
 
 def pick(page, timezone, year, month, day, hour):
     page.goto("https://www.deviantart.com/submit")
-    browser._pick_schedule(page, {"timezone": timezone, "year": year, "month": month, "day": day, "hour": hour, "minute": 0})
+    browser._pick_schedule(page, {"timezone": timezone, "year": year, "month": month, "day": day, "hour": hour, "minute": 0}).click()
 
 
 def test_combo_selection_ignores_same_label_outside_open_listbox(open_form, tmp_path):
