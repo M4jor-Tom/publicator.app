@@ -42,6 +42,8 @@
         export PYTHONPATH=${runtimeAssets}/python
         export PLAYWRIGHT_BROWSERS_PATH=${browsers}
         export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+        # A host LD_LIBRARY_PATH (e.g. a newer system alsa-lib) breaks the pinned Firefox's glibc.
+        unset LD_LIBRARY_PATH
         exec ${python}/bin/python -m publicator_da.worker "$@"
       '';
       rustSkill = "${runtimeAssets}/skill/SKILL.md";
@@ -146,7 +148,12 @@
           name = "login";
           runtimeInputs = [ pkgs.firefox ];
           text = ''
-            profile="$PWD/.deviantart-login"
+            data_dir="$PWD"
+            if [ "$#" -gt 0 ]; then
+              [ "$#" -eq 2 ] && [ "$1" = --data-dir ] || { echo "usage: login [--data-dir DIR]" >&2; exit 2; }
+              data_dir="$2"
+            fi
+            profile="$data_dir/.deviantart-login"
             mkdir -p "$profile"
             echo "Opening Firefox — sign in to DeviantArt, then close the window."
             echo "(If the page never loads, allow firefox through opensnitch.)"
