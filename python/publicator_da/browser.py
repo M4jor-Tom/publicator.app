@@ -8,6 +8,10 @@ log = logging.getLogger(__name__)
 # deviation/update reply to that click. No reply, or one without status "success", reports unknown.
 COMMIT_EVIDENCE_MS = 30000
 COMMIT_URL = "https://www.deviantart.com/_napi/shared_api/deviation/update"
+# The upload reply carries DeviantArt's refusal (e.g. "Unacceptable content", seen live 2026-12-02);
+# without reading it, a refused upload only shows up as the form never appearing.
+UPLOAD_REPLY_MS = 120000
+UPLOAD_URL = "https://www.deviantart.com/_puppy/dashared/deviation/submit/upload/deviation"
 
 
 def validate_profiles(data_root: Path, source: Path, work: Path) -> tuple[Path, Path]:
@@ -173,6 +177,10 @@ def _pick_combo(page, combo, labels, what):
         raise RuntimeError(f"{what} did not stay selected: {missing}")
 
 
+def _upload_reply(response):
+    return response.request.method == "POST" and response.url.split("?")[0] == UPLOAD_URL
+
+
 def _commit_reply(response):
     return response.request.method == "POST" and response.url.split("?")[0] == COMMIT_URL
 
@@ -199,7 +207,10 @@ def _submit_entry(page, job, before_commit):
     page.get_by_role("link", name="Submit").first.click(); page.wait_for_load_state("domcontentloaded", timeout=30000)
     with page.expect_file_chooser(timeout=15000) as fc:
         page.get_by_text("Upload Your Art", exact=True).click()
-    fc.value.set_files(job["image_path"])
+    with page.expect_response(_upload_reply, timeout=UPLOAD_REPLY_MS) as upload:
+        fc.value.set_files(job["image_path"])
+    if (body := upload.value.json()).get("status") != "success":
+        raise RuntimeError(f"DeviantArt refused the upload: {body.get('errorDescription') or body}")
     page.locator('input[name="title"]').fill(job["title"])
     page.locator('[contenteditable="true"]').first.fill(job["description"])
     set_checkbox(page, "matureContent", True); set_checkbox(page, "isAiGenerated", True)

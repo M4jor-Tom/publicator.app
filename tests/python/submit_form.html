@@ -47,6 +47,8 @@ function make(tag, text, attributes = {}) {
 F.decoys.forEach(text => $("decoys").append(make("span", text)));
 $("form").hidden = location.pathname !== "/submit";
 $("upload").onclick = () => $("file").click();
+// Like the live studio: choosing a file POSTs it, and the reply says whether DeviantArt took it.
+$("file").onchange = () => fetch("/_puppy/dashared/deviation/submit/upload/deviation", {method: "POST", body: $("file").files[0]});
 for (const name of F.stuck) document.querySelector(`[name="${name}"]`).onclick = event => event.preventDefault();
 
 const tagInput = document.querySelector("#tags input");

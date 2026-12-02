@@ -230,6 +230,10 @@ def test_steps_parser_detects_skill_drift(tmp_path):
 DEVIATION = "https://www.deviantart.com/artist/art/Title-1"
 
 
+def upload_reply(body={"status": "success", "deviationId": 1}):
+    return reply(url=browser.UPLOAD_URL, body=body)
+
+
 def reply(url=browser.COMMIT_URL, method="POST", body={"status": "success", "url": DEVIATION}):
     return SimpleNamespace(url=url, request=SimpleNamespace(method=method), json=lambda: body)
 
@@ -297,9 +301,9 @@ class FormPage(CheckboxPage):
     OFFERED = ["Art", "Artwork"]  # each combo's listbox options
 
     def __init__(self, answer=reply(), sticks_after=1, chips=0, chip_click="removes", galleries=(), tiers=(),
-                 sticky=True):
+                 sticky=True, upload=None):
         super().__init__(sticks_after)
-        self.answer = answer
+        self.answer, self.upload = answer, upload or upload_reply()
         self.chips, self.chip_click = chips, chip_click
         self.selected, self.sticky, self.open_combo = {"tiers": list(tiers), "galleries": list(galleries)}, sticky, None
         self.typed, self.asked, self.picks, self.commits = [], [], [], 0
@@ -347,6 +351,10 @@ class FormPage(CheckboxPage):
     def expect_response(self, accepted, timeout):
         info = SimpleNamespace()
         yield info
+        if timeout == browser.UPLOAD_REPLY_MS:
+            assert accepted(self.upload)
+            info.value = self.upload
+            return
         if isinstance(self.answer, Exception):
             raise self.answer
         if not (self.commits and timeout == browser.COMMIT_EVIDENCE_MS and self.answer and accepted(self.answer)):
@@ -374,6 +382,15 @@ def test_only_a_confirmed_commit_reply_is_scheduled(monkeypatch, answer, outcome
     event = submit(monkeypatch, page)
     assert (event["type"], event.get("url"), page.commits) == (outcome, url, 1)
     assert ("error" in event) == (outcome == "unknown")
+
+
+def test_refused_upload_fails_with_deviantarts_reason_before_any_commit(monkeypatch):
+    refusal = {"error": "invalid_request", "errorCode": 18, "status": "error",
+               "errorDescription": "Failed to create the deviation: Unacceptable content."}
+    page = FormPage(upload=upload_reply(refusal))
+    event = submit(monkeypatch, page)
+    assert (event["type"], page.commits) == ("failed", 0)
+    assert event["error"] == "DeviantArt refused the upload: Failed to create the deviation: Unacceptable content."
 
 
 def test_exception_before_commit_is_failed_and_never_clicks_schedule(monkeypatch):
