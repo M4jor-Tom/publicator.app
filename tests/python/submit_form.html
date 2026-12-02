@@ -20,14 +20,15 @@
   <div>Gallery</div>
   <div role="combobox" id="gallery" aria-controls="options"></div>
   <div role="listbox" id="options" hidden></div>
-  <div id="schedule" hidden>
-    <div id="schedule-draft-date-picker">
-      <div role="button" id="date">Pick a date</div>
-      <div id="calendar"></div>
+  <div id="schedule" role="dialog" hidden>
+    <div role="button" aria-haspopup="dialog" id="date">Pick a date</div>
+    <div id="calendar" hidden>
       <button type="button" aria-label="Go to the Next Month">&gt;</button>
+      <table role="grid"><tbody id="days"></tbody></table>
     </div>
-    <select id="schedule-draft-time-picker"></select>
-    <button type="button" id="confirm">Confirm Schedule</button>
+    <div role="combobox"><input id="time" aria-label="Select time" value="12:00 PM"></div>
+    <div role="listbox" id="times" hidden></div>
+    <button type="button" id="save">Save</button>
   </div>
   <p id="error" hidden>Fix the highlighted fields</p>
   <button type="button" id="commit">Submit Now</button>
@@ -93,20 +94,26 @@ document.querySelector('[aria-haspopup="menu"]').onclick = () => {
   menu.append(item);
   document.body.append(menu);
 };
-const ordinal = day => day + (day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd"
-  : day % 10 === 3 && day !== 13 ? "rd" : "th");
-const dayLabel = day => "Choose " + day.toLocaleDateString("en-US", {weekday: "long"}) + ", "
-  + day.toLocaleDateString("en-US", {month: "long"}) + " " + ordinal(day.getDate()) + ", " + day.getFullYear();
+const iso = day => [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+const clock = (hour, minute) => (hour % 12 || 12) + ":" + String(minute).padStart(2, "0") + " " + (hour < 12 ? "AM" : "PM");
 function renderCalendar() {
-  // Six weeks, including the neighbouring months' days, like a real month grid.
+  // Six weeks of data-day cells; neighbouring months' cells stay empty, like the live day picker.
+  $("calendar").hidden = false;
   const offset = view.getDay();
-  $("calendar").replaceChildren(make("div", view.toLocaleDateString("en-US", {month: "long", year: "numeric"})),
-    ...Array.from({length: 42}, (_, index) => {
-      const day = new Date(view.getFullYear(), view.getMonth(), 1 - offset + index);
-      const button = make("button", String(day.getDate()), {type: "button", "aria-label": dayLabel(day)});
-      button.onclick = () => pickDay(day);
-      return button;
-    }));
+  $("days").replaceChildren(...Array.from({length: 6}, (_, week) => {
+    const row = make("tr", "");
+    for (let index = 0; index < 7; index++) {
+      const day = new Date(view.getFullYear(), view.getMonth(), 1 - offset + week * 7 + index);
+      const cell = make("td", "", {role: "gridcell", "data-day": iso(day)});
+      if (day.getMonth() === view.getMonth()) {
+        const button = make("button", String(day.getDate()), {type: "button"});
+        button.onclick = () => pickDay(day);
+        cell.append(button);
+      }
+      row.append(cell);
+    }
+    return row;
+  }));
 }
 $("date").onclick = renderCalendar;
 document.querySelector('[aria-label="Go to the Next Month"]').onclick = () => {
@@ -114,17 +121,25 @@ document.querySelector('[aria-label="Go to the Next Month"]').onclick = () => {
   renderCalendar();
 };
 function pickDay(day) {
-  // Offer only wall-clock hours that exist on that day in the page's time zone.
   picked = day;
-  $("date").textContent = day.toDateString();
-  const hours = [...Array(24).keys()].filter(hour =>
-    new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getHours() === hour);
-  $("schedule-draft-time-picker").replaceChildren(...hours.map(hour =>
-    make("option", (hour % 12 || 12) + ":00 " + (hour < 12 ? "AM" : "PM"), {value: hour})));
+  $("calendar").hidden = true;
+  $("date").textContent = day.toLocaleDateString("en-US", {month: "long", day: "numeric", year: "numeric"});
 }
-$("confirm").onclick = () => {
-  const hour = Number($("schedule-draft-time-picker").value);
-  const at = new Date(picked.getFullYear(), picked.getMonth(), picked.getDate(), hour);
+$("time").onclick = () => {
+  // Offer only quarter hours whose wall-clock time exists on the picked day in the page's time zone.
+  const times = [...Array(96).keys()].map(q => [Math.floor(q / 4), q % 4 * 15]).filter(([hour, minute]) =>
+    new Date(picked.getFullYear(), picked.getMonth(), picked.getDate(), hour, minute).getHours() === hour);
+  $("times").hidden = false;
+  $("times").replaceChildren(...times.map(([hour, minute]) => {
+    const option = make("div", clock(hour, minute), {role: "option"});
+    option.onclick = () => { $("time").value = option.textContent; $("times").hidden = true; };
+    return option;
+  }));
+};
+$("save").onclick = () => {
+  const [, h12, minute, half] = $("time").value.match(/^(\d+):(\d+) (AM|PM)$/);
+  const hour = Number(h12) % 12 + (half === "PM" ? 12 : 0);
+  const at = new Date(picked.getFullYear(), picked.getMonth(), picked.getDate(), hour, Number(minute));
   scheduled = {date: [picked.getFullYear(), picked.getMonth() + 1, picked.getDate()], hour,
                epoch: at.getTime() / 1000, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone};
   sessionStorage.scheduled = JSON.stringify(scheduled);

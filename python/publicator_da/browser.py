@@ -109,34 +109,37 @@ def _tag_input(page):
     return page.locator('input[aria-errormessage$="-error"]').last
 
 
-def _pick_schedule(page, s):
-    y, m, d, hour = s["year"], s["month"], s["day"], s["hour"]
+def _pick_schedule(page, s, before_save=lambda: None):
+    # "Schedule Draft" dialog (seen live 2026-12-01): ids are React-generated, so anchor on roles, the
+    # calendar's data-day cells (exact ISO date, no label parsing) and 15-minute "8:00 PM" time options.
+    # Its Save already schedules the draft on DeviantArt, so it is the first outward commit.
+    y, m, d, hour, minute = s["year"], s["month"], s["day"], s["hour"], s["minute"]
     caret = page.locator('button[aria-haspopup="menu"]').last
     caret.scroll_into_view_if_needed(); caret.click(); page.wait_for_timeout(800)
     page.locator('[role="menuitem"][label="Schedule"]').first.click(force=True)
-    page.locator('#schedule-draft-date-picker [role="button"]').click(); page.wait_for_timeout(500)
-    import calendar
-    import re
-    month = re.escape(calendar.month_name[m])
-    date_label = re.compile(rf"(?<![A-Za-z]){month}\s+0?{d}(?:st|nd|rd|th)?[,]?\s+{y}(?!\d)")
-    selected = None
+    dialog = page.locator('[role="dialog"]:has(input[aria-label="Select time"])')
+    trigger = dialog.locator('[role="button"][aria-haspopup="dialog"]')
+    trigger.click(); page.wait_for_timeout(500)
+    day = page.locator(f'td[role="gridcell"][data-day="{y}-{m:02}-{d:02}"] button')
     for _ in range(24):
-        buttons = page.locator('#schedule-draft-date-picker button[aria-label]')
-        labels = buttons.evaluate_all(
-            "buttons => buttons.map(button => button.getAttribute('aria-label') || '')"
-        )
-        matches = [index for index, label in enumerate(labels) if date_label.search(label)]
-        if len(matches) > 1:
-            raise RuntimeError(f"calendar exposes an ambiguous full requested date {y}-{m:02}-{d:02}")
-        if matches:
-            selected = buttons.nth(matches[0])
+        if day.count():
             break
         page.locator('button[aria-label="Go to the Next Month"]').click(); page.wait_for_timeout(200)
-    if selected is None:
+    else:
         raise RuntimeError(f"calendar did not expose the full requested date {y}-{m:02}-{d:02}")
-    selected.click()
-    page.select_option('#schedule-draft-time-picker', value=str(hour)); page.wait_for_timeout(300)
-    page.get_by_text("Confirm Schedule", exact=True).click(); page.wait_for_timeout(1500)
+    day.click(); page.wait_for_timeout(300)
+    import calendar
+    import re
+    if (shown := trigger.inner_text().strip()) != f"{calendar.month_name[m]} {d}, {y}":
+        raise RuntimeError(f"calendar shows {shown!r}, not {y}-{m:02}-{d:02}")
+    time = f"{hour % 12 or 12}:{minute:02} {'AM' if hour < 12 else 'PM'}"
+    page.get_by_label("Select time").click(); page.wait_for_timeout(300)
+    page.locator('[role="option"]').filter(has_text=re.compile(rf"^\s*{re.escape(time)}\s*$")).click()
+    page.wait_for_timeout(300)
+    if (shown := page.get_by_label("Select time").input_value()) != time:
+        raise RuntimeError(f"time picker shows {shown!r}, not {time!r}")
+    before_save()
+    dialog.locator("button", has_text=re.compile(r"^\s*Save\s*$")).click(); page.wait_for_timeout(1500)
 
 
 def _pick_combo(page, combo, labels, what):
@@ -197,7 +200,7 @@ def _submit_entry(page, job, before_commit):
     with page.expect_file_chooser(timeout=15000) as fc:
         page.get_by_text("Upload Your Art", exact=True).click()
     fc.value.set_files(job["image_path"])
-    page.get_by_label("Title", exact=False).first.fill(job["title"])
+    page.locator('input[name="title"]').fill(job["title"])
     page.locator('[contenteditable="true"]').first.fill(job["description"])
     set_checkbox(page, "matureContent", True); set_checkbox(page, "isAiGenerated", True)
     tags = _tag_input(page); tags.click()
@@ -213,9 +216,8 @@ def _submit_entry(page, job, before_commit):
     if job["galleries"]:
         combo = page.locator('xpath=//*[normalize-space(text())="Gallery"]/following::*[@role="combobox"][1]')
         _pick_combo(page, combo, job["galleries"], "galleries")
-    _pick_schedule(page, job["schedule"])
+    _pick_schedule(page, job["schedule"], before_commit)
     set_checkbox(page, "matureContent", True)
-    before_commit()
     with page.expect_response(_commit_reply, timeout=COMMIT_EVIDENCE_MS) as reply:
         page.get_by_text("Schedule", exact=True).last.click()
     body = reply.value.json()

@@ -8,118 +8,6 @@ import pytest
 from publicator_da import browser
 
 
-class CalendarLocator:
-    def __init__(self, page, labels=None, index=0):
-        self.page = page
-        self.labels = labels if labels is not None else []
-        self.index = index
-
-    @property
-    def first(self):
-        return self.nth(0)
-
-    @property
-    def last(self):
-        return self.nth(len(self.labels) - 1)
-
-    def nth(self, index):
-        return CalendarLocator(self.page, self.labels, index)
-
-    def count(self):
-        return len(self.labels)
-
-    def get_attribute(self, name):
-        if self.page.stale_index == self.index:
-            raise RuntimeError("calendar button detached")
-        return self.labels[self.index] if name == "aria-label" else None
-
-    def evaluate_all(self, expression):
-        self.page.label_snapshots += 1
-        return list(self.labels)
-
-    def click(self, *args, **kwargs):
-        if self.labels:
-            if self.labels[self.index] == "Confirm Schedule":
-                self.page.confirmed = True
-            else:
-                self.page.selected = self.labels[self.index]
-            return
-        if self.page.selector == 'button[aria-label="Go to the Next Month"]':
-            self.page.next_months += 1
-        elif self.page.selector == "#schedule-draft-date-picker [role=button]":
-            self.page.date_picker_opened = True
-        elif self.page.selector == 'button[aria-haspopup="menu"]':
-            self.page.menu_opened = True
-        elif self.page.selector == '[role=menuitem][label="Schedule"]':
-            self.page.schedule_menu_opened = True
-
-    def scroll_into_view_if_needed(self):
-        pass
-
-
-class CalendarPage:
-    def __init__(self, labels):
-        self.labels = labels
-        self.selector = None
-        self.selected = None
-        self.stale_index = None
-        self.label_snapshots = 0
-        self.next_months = 0
-        self.date_picker_opened = False
-        self.menu_opened = False
-        self.schedule_menu_opened = False
-        self.confirmed = False
-
-    def locator(self, selector):
-        self.selector = selector
-        if selector == "#schedule-draft-date-picker button[aria-label]":
-            labels = self.labels
-        else:
-            labels = []
-        return CalendarLocator(self, labels)
-
-    def select_option(self, *args, **kwargs):
-        pass
-
-    def wait_for_timeout(self, milliseconds):
-        pass
-
-    def get_by_text(self, text, **kwargs):
-        if text == "Confirm Schedule":
-            return CalendarLocator(self, ["Confirm Schedule"])
-        return CalendarLocator(self)
-
-def test_schedule_chooses_the_requested_full_year_and_exact_day():
-    page = CalendarPage([
-        "Wednesday, January 1, 2025",
-        "Thursday, January 1, 2026",
-        "Saturday, January 10, 2026",
-    ])
-    browser._pick_schedule(page, {"year": 2026, "month": 1, "day": 1, "hour": 20})
-    assert page.selected == "Thursday, January 1, 2026"
-    assert page.confirmed
-
-
-def test_schedule_snapshots_calendar_labels_instead_of_waiting_on_each_button():
-    labels = ["Tuesday, November 10, 2026", *([""] * 32)]
-    page = CalendarPage(labels)
-    page.stale_index = 32
-
-    browser._pick_schedule(page, {"year": 2026, "month": 11, "day": 10, "hour": 20})
-
-    assert page.selected == labels[0]
-    assert page.label_snapshots == 1
-    assert page.confirmed
-
-
-def test_schedule_refuses_unqualified_calendar_dates():
-    page = CalendarPage(["January 15", "January 15"])
-    with pytest.raises(RuntimeError, match="full requested date"):
-        browser._pick_schedule(page, {"year": 2026, "month": 1, "day": 15, "hour": 20})
-    assert page.selected is None
-    assert not page.confirmed
-
-
 def test_profile_trees_must_be_disjoint(tmp_path):
     source = tmp_path / ".deviantart-login"
     work = tmp_path / ".deviantart-session"
@@ -466,7 +354,7 @@ class FormPage(CheckboxPage):
         info.value = self.answer
 
 
-def submit(monkeypatch, page, pick_schedule=lambda *args: None, **changes):
+def submit(monkeypatch, page, pick_schedule=lambda page, schedule, before_save: before_save(), **changes):
     monkeypatch.setattr(browser, "_pick_schedule", pick_schedule)
     return browser.BrowserSession.submit(SimpleNamespace(page=page), {**JOB, **changes})
 

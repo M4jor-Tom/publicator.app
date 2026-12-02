@@ -103,7 +103,7 @@ def test_submit_fails_without_commit_when_a_checkbox_will_not_stick(open_form, t
 
 def pick(page, timezone, year, month, day, hour):
     page.goto("https://www.deviantart.com/submit")
-    browser._pick_schedule(page, {"timezone": timezone, "year": year, "month": month, "day": day, "hour": hour})
+    browser._pick_schedule(page, {"timezone": timezone, "year": year, "month": month, "day": day, "hour": hour, "minute": 0})
 
 
 def test_combo_selection_ignores_same_label_outside_open_listbox(open_form, tmp_path):
@@ -131,6 +131,6 @@ def test_schedule_picker_reads_back_the_intended_instant(open_form, timezone, st
 
 def test_schedule_picker_refuses_a_nonexistent_hour(open_form):
     page = open_form(start=[2026, 3])
-    with pytest.raises(sync_api.TimeoutError, match="select_option"):
+    with pytest.raises(sync_api.TimeoutError, match='role=."option."'):
         pick(page, "Europe/Paris", 2026, 3, 29, 2)
     assert "scheduled" not in storage(page)
