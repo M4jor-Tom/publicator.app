@@ -37,13 +37,17 @@
         cp ${src}/python/publicator_da/*.py $out/python/publicator_da/
         cp ${src}/.claude/skills/publish-deviantart/SKILL.md $out/skill/SKILL.md
       '';
+      # Every pinned-browser launcher: a host LD_LIBRARY_PATH (e.g. a newer system alsa-lib)
+      # breaks the pinned browsers against their own glibc.
+      playwrightEnv = ''
+        export PLAYWRIGHT_BROWSERS_PATH=${browsers}
+        export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+        unset LD_LIBRARY_PATH
+      '';
       # The Rust publisher starts this isolated Python Playwright protocol worker.
       rustWorker = pkgs.writeShellScriptBin "publicator-da-worker" ''
         export PYTHONPATH=${runtimeAssets}/python
-        export PLAYWRIGHT_BROWSERS_PATH=${browsers}
-        export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
-        # A host LD_LIBRARY_PATH (e.g. a newer system alsa-lib) breaks the pinned Firefox's glibc.
-        unset LD_LIBRARY_PATH
+        ${playwrightEnv}
         exec ${python}/bin/python -m publicator_da.worker "$@"
       '';
       rustSkill = "${runtimeAssets}/skill/SKILL.md";
@@ -148,12 +152,9 @@
           name = "login";
           runtimeInputs = [ pkgs.firefox ];
           text = ''
-            data_dir="$PWD"
-            if [ "$#" -gt 0 ]; then
-              [ "$#" -eq 2 ] && [ "$1" = --data-dir ] || { echo "usage: login [--data-dir DIR]" >&2; exit 2; }
-              data_dir="$2"
-            fi
-            profile="$data_dir/.deviantart-login"
+            [ "$#" -eq 0 ] || { [ "$#" -eq 2 ] && [ "$1" = --data-dir ]; } || { echo "usage: login [--data-dir DIR]" >&2; exit 2; }
+            profile="''${2:-$PWD}/.deviantart-login"
+            unset LD_LIBRARY_PATH  # see playwrightEnv
             mkdir -p "$profile"
             echo "Opening Firefox — sign in to DeviantArt, then close the window."
             echo "(If the page never loads, allow firefox through opensnitch.)"
@@ -214,8 +215,7 @@
             runtimeInputs = [ python browsers ];
             text = ''
               export PYTHONPATH=${runtimeAssets}/python
-              export PLAYWRIGHT_BROWSERS_PATH=${browsers}
-              export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+              ${playwrightEnv}
               exec ${python}/bin/python -m publicator_da.pw_daemon "$@"
             '';
           }}/bin/pw-daemon";
@@ -241,10 +241,10 @@
           pkgs.xprop pkgs.xdpyinfo pkgs.wmctrl pkgs.openbox pkgs.nodejs pkgs.playwright-test
         ];
         shellHook = ''
-          export PLAYWRIGHT_BROWSERS_PATH=${pkgs.playwright-driver.browsers}
-          export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+          ${playwrightEnv}
           export NOVNC_WEB=${pkgs.novnc}/share/webapps/novnc
-          export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath desktopRuntime}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+          # Only pinned libraries: a host path silently skipped the Firefox DOM tests.
+          export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath desktopRuntime}
         '';
       };
     };
