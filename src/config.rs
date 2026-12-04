@@ -3,6 +3,7 @@ use crate::model::Publications;
 use openssl::hash::{Hasher, MessageDigest};
 use pcre2::bytes::{Regex, RegexBuilder};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -59,6 +60,25 @@ pub struct Config {
     pub schedule: toml::Table,
     pub prompts: Option<PromptConfig>,
     pub headless: bool,
+    pub subscribestar: Option<SubscribeStarConfig>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscribeStarConfig {
+    pub base_url: String,
+    pub tiers: Vec<String>,
+    pub tags: Vec<String>,
+    /// Tiers per `[schedule]` profile; an empty list means Public Post.
+    pub profile_tiers: BTreeMap<String, Vec<String>>,
+}
+#[derive(Deserialize)]
+struct RawSubscribeStar {
+    base_url: Option<toml::Value>,
+    #[serde(default)]
+    tiers: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    profile_tiers: BTreeMap<String, Vec<String>>,
 }
 #[derive(Clone, Debug)]
 pub struct PromptConfig {
@@ -96,6 +116,7 @@ impl Config {
             prompts: Option<toml::Table>,
             #[serde(default)]
             browser: Browser,
+            subscribestar: Option<RawSubscribeStar>,
         }
         #[derive(Deserialize, Default)]
         struct Browser {
@@ -137,7 +158,7 @@ impl Config {
         if let Some(ref p) = prompts {
             PromptGrammar::compile(p)?;
         }
-        let config = Self {
+        Self {
             tiers: raw.deviantart.tiers,
             galleries: raw.deviantart.galleries,
             publicable: raw.publicable,
@@ -145,11 +166,70 @@ impl Config {
             schedule: raw.schedule,
             prompts,
             headless: raw.browser.headless,
-        };
-        // The allocator's own validators, so every command rejects a bad [schedule] up front.
-        crate::scheduling::profiles(&config).and(crate::scheduling::timezone(&config))?;
-        Ok(config)
+            subscribestar: None,
+        }
+        .with_subscribestar(raw.subscribestar)
     }
+    fn with_subscribestar(mut self, subscribestar: Option<RawSubscribeStar>) -> Result<Self> {
+        // The allocator's own validators, so every command rejects a bad [schedule] up front.
+        let profiles = crate::scheduling::profiles(&self)?;
+        crate::scheduling::timezone(&self)?;
+        self.subscribestar = subscribestar.map(|ss| ss.validate(&profiles)).transpose()?;
+        Ok(self)
+    }
+}
+impl RawSubscribeStar {
+    fn validate(self, profiles: &[crate::scheduling::Profile]) -> Result<SubscribeStarConfig> {
+        let base_url = self
+            .base_url
+            .as_ref()
+            .and_then(toml::Value::as_str)
+            .filter(|url| valid_apparition_url(url))
+            .ok_or_else(|| {
+                Error::Config(
+                    "publicator.toml [subscribestar].base_url: missing or not an HTTP(S) URL with a host"
+                        .into(),
+                )
+            })?
+            .to_owned();
+        distinct_names("[subscribestar].tiers", &self.tiers)?;
+        distinct_names("[subscribestar].tags", &self.tags)?;
+        for (profile, tiers) in &self.profile_tiers {
+            let key = format!("[subscribestar.profile_tiers] {profile:?}");
+            if !profiles.iter().any(|p| &p.name == profile) {
+                return Err(Error::Config(format!(
+                    "publicator.toml {key}: not a [schedule] profile"
+                )));
+            }
+            if let Some(tier) = tiers.iter().find(|tier| !self.tiers.contains(tier)) {
+                return Err(Error::Config(format!(
+                    "publicator.toml {key}: unconfigured tier {tier:?}"
+                )));
+            }
+            distinct_names(&key, tiers)?;
+        }
+        Ok(SubscribeStarConfig {
+            base_url,
+            tiers: self.tiers,
+            tags: self.tags,
+            profile_tiers: self.profile_tiers,
+        })
+    }
+}
+fn distinct_names(key: &str, names: &[String]) -> Result<()> {
+    for (index, name) in names.iter().enumerate() {
+        if name.trim().is_empty() {
+            return Err(Error::Config(format!(
+                "publicator.toml {key}: empty name {name:?}"
+            )));
+        }
+        if names[..index].contains(name) {
+            return Err(Error::Config(format!(
+                "publicator.toml {key}: duplicate {name:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 /// `[openrouter].key` from the untracked `publicator.local.toml`; kept out of `Config` so it never reaches `Debug` output.
 pub fn openrouter_key(data_dir: &Path) -> Result<Option<String>> {
