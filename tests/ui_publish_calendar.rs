@@ -60,6 +60,7 @@ async fn publish_checkbox_persists_registered_target_through_ui_task() {
         "files":[{"basename":"art.png","sha512sum":"0".repeat(128)}], "apparitions":[]
     });
     let mut app = loaded_default_app(&f, row);
+    let _ = app.update(Message::PublishLocksFinished(Ok(Default::default())));
     let task = app.update(Message::SelectCell {
         key: "00000000-0000-4000-8000-000000000001:deviantart".into(),
         selected: true,
@@ -1003,6 +1004,8 @@ done"#,
     );
     let (mut app, store, init) = publishing_ui_app(&f, &worker);
     common::ui::settle(&mut app, init).await;
+    let (mut stale_app, _, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut stale_app, init).await;
     let messages = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(messages.any(|message| matches!(message,
         Message::PublishFinished(_, completion)
@@ -1039,17 +1042,42 @@ done"#,
     )
     .await;
     assert!(!deselected.any(|message| matches!(message, Message::WorkflowFinished { .. })));
-    let deselect_all = common::ui::send(&mut app, Message::SelectAll(false)).await;
-    assert!(!deselect_all.any(|message| matches!(message, Message::WorkflowFinished { .. })));
-    assert_eq!(
-        std::fs::read(store.paths().json.as_path()).unwrap(),
-        before_invalid
-    );
+    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before_invalid);
     let receipt = f.path(&format!(
         ".publicator/publish/{}/receipt.json",
         attempt.attempt_id
     ));
     let receipt_before = std::fs::read(&receipt).unwrap();
+    let before_column = store.read().unwrap();
+    let refused = common::ui::send(
+        &mut stale_app,
+        Message::SelectCell {
+            key: format!("{}:subscribestar", attempt.uuid),
+            selected: true,
+        },
+    )
+    .await;
+    assert!(refused.any(|message| matches!(message,
+        Message::WorkflowFinished { result: Err(error), .. } if error.contains("unresolved")
+    )));
+    let deselect_all = common::ui::send(
+        &mut stale_app,
+        Message::SelectColumn {
+            platform: "deviantart",
+            selected: false,
+        },
+    )
+    .await;
+    assert!(
+        deselect_all
+            .any(|message| matches!(message, Message::WorkflowFinished { result: Ok(()), .. }))
+    );
+    let after_column = store.read().unwrap();
+    assert_eq!(after_column[0], before_column[0]);
+    assert_eq!(after_column[1]["apparitions"], serde_json::json!([]));
+    assert_eq!(std::fs::read(&receipt).unwrap(), receipt_before);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_resend);
+    let before_invalid = std::fs::read(&store.paths().json).unwrap();
     let invalid = common::ui::send(
         &mut app,
         Message::ReconcileAttempt {
@@ -1091,6 +1119,14 @@ done"#,
             .unwrap()
             .retryable()
     );
+    common::ui::settle(
+        &mut app,
+        iced::Task::done(Message::SelectCell {
+            key: format!("{}:deviantart", common::id(2)),
+            selected: true,
+        }),
+    )
+    .await;
     let retried = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(retried.any(|message| matches!(message,
         Message::PublishFinished(_, completion)
@@ -1100,6 +1136,71 @@ done"#,
         store.read().unwrap()[0]["apparitions"][0]["state"],
         "published_or_scheduled"
     );
+}
+
+#[tokio::test]
+async fn explicit_publish_submits_only_approved_pending_deviantart() {
+    use serde_json::json;
+
+    let f = publishing_fixture();
+    let approved = pending_publication(&f, 1);
+    let mut early = common::with_blank_metadata(pending_publication(&f, 2));
+    early["state"] = json!("PICKED");
+    let mut unchecked = pending_publication(&f, 3);
+    unchecked["apparitions"] = json!([]);
+    let mut subscription = pending_publication(&f, 4);
+    subscription["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
+    let mut delivered = pending_publication(&f, 5);
+    delivered["state"] = json!("APPEARED");
+    delivered["apparitions"][0]["state"] = json!("published_or_scheduled");
+    delivered["apparitions"][0]["url"] = json!("https://example.test/already-delivered");
+    f.write(json!([approved, early, unchecked, subscription, delivered]));
+    let calls = f.path("calls.log");
+    let worker = fake_publisher_worker(
+        &f,
+        &format!(
+            r#"while IFS= read -r line; do
+case "$(printf '%s' "$line" | jq -r .type)" in
+open) echo '{{"protocol":1,"type":"ready"}}' ;;
+submit)
+  echo "$line" >> '{}'
+  printf '%s' "$line" | jq -c '{{protocol:1,type:"scheduled",uuid,attempt_id,url:"https://example.test/new"}}' ;;
+close) exit 0 ;;
+esac
+done"#,
+            calls.display()
+        ),
+    );
+    let (mut app, store, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    let _ = common::ui::send(
+        &mut app,
+        Message::SelectCell {
+            key: format!("{}:subscribestar", common::id(5)),
+            selected: true,
+        },
+    )
+    .await;
+    assert!(!calls.exists());
+    let before = store.read().unwrap();
+    assert_eq!(before[4]["apparitions"][1]["state"], "unpublished");
+    let published = common::ui::send(&mut app, Message::PublishSelected).await;
+    assert!(published.any(|message| matches!(message,
+        Message::PublishFinished(_, completion)
+            if completion.result.as_ref().is_ok_and(|report| report.published == 1))));
+    let jobs: Vec<serde_json::Value> = std::fs::read_to_string(calls)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["uuid"], common::id(1));
+    let after = store.read().unwrap();
+    assert_eq!(
+        after[0]["apparitions"][0]["state"],
+        "published_or_scheduled"
+    );
+    assert_eq!(after[1..], before[1..]);
 }
 
 fn unknown_publisher_worker(f: &common::Fixture) -> PathBuf {

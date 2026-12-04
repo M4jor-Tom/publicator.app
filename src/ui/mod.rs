@@ -12,10 +12,12 @@ use crate::{
     application::{Application as CoreApplication, BatchEvent},
     images::{BasenameIndex, Candidate},
     metadata::{GenerationRequest, LocalStatus, ModelOption, Source, VISION_MODELS},
-    model::{Phase, phase},
+    model::{Phase, has_delivery_success, phase},
     prompts::{PromptArchive, PromptMatch, SearchMatches},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
-    publishing::{PublishCell, PublishCellOutcome, PublishCellState, PublishCompletion},
+    publishing::{
+        PublishCell, PublishCellOutcome, PublishCellState, PublishCompletion, pending_deviantart,
+    },
     workflow::{self, MetadataPatch},
 };
 use iced::{
@@ -313,7 +315,10 @@ pub enum Message {
         key: String,
         selected: bool,
     },
-    SelectAll(bool),
+    SelectColumn {
+        platform: &'static str,
+        selected: bool,
+    },
     PublishKeyboardToggle,
     PublishKeyboardNext {
         reverse: bool,
@@ -457,7 +462,7 @@ pub struct App {
     pending_publish: bool,
     publish_options: HashMap<String, PublishOptionsDraft>,
     publish_keyboard_mode: bool,
-    publish_keyboard_focus: Option<String>,
+    publish_keyboard_focus: Option<(String, &'static str)>,
     publish_locks: Option<HashSet<String>>,
     publish_lock_error: Option<String>,
     publish_attempts: Vec<AttemptStatus>,
@@ -867,7 +872,7 @@ impl App {
             | Message::Edited { .. }
             | Message::SaveFinished { .. } => self.update_metadata(message),
             Message::SelectCell { .. }
-            | Message::SelectAll(..)
+            | Message::SelectColumn { .. }
             | Message::PublishSelected
             | Message::CancelAfterCurrent
             | Message::CloseCancelPublish
@@ -981,7 +986,7 @@ impl App {
             | Message::Edited { .. }
             | Message::SaveFinished { .. }
             | Message::SelectCell { .. }
-            | Message::SelectAll(..)
+            | Message::SelectColumn { .. }
             | Message::PublishSelected
             | Message::CancelAfterCurrent
             | Message::CloseCancelPublish
@@ -1189,14 +1194,8 @@ impl App {
     fn update_selection(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectCell { key, selected } => return self.on_select_cell(key, selected),
-            Message::SelectAll(selected) => {
-                if !selected && self.selection_locked(None) {
-                    self.publish_result = Some(
-                        "Reconcile unresolved attempts before changing platform selections".into(),
-                    );
-                    return Task::none();
-                }
-                return Self::select_publish_task(self.application.clone(), None, None, selected);
+            Message::SelectColumn { platform, selected } => {
+                return self.change_platform_selection(None, platform.to_owned(), selected);
             }
             Message::PublishSelected => return self.on_publish_selected(),
             Message::CancelAfterCurrent | Message::CloseCancelPublish => self
@@ -1688,7 +1687,7 @@ impl App {
         let current = self
             .publish_keyboard_focus
             .as_ref()
-            .and_then(|uuid| cells.iter().position(|cell| cell == uuid));
+            .and_then(|focus| cells.iter().position(|cell| cell == focus));
         let next = match (current, reverse) {
             (Some(index), false) => (index + 1) % cells.len(),
             (Some(index), true) => (index + cells.len() - 1) % cells.len(),
@@ -1703,48 +1702,16 @@ impl App {
         if !self.publish_keyboard_mode || self.active_tab != Tab::Publish {
             return Task::none();
         }
-        let Some(uuid) = self.publish_keyboard_focus.clone() else {
+        let Some((uuid, platform)) = self.publish_keyboard_focus.clone() else {
             return Task::none();
         };
-        if self.options_locked(&uuid) {
-            self.publish_result = Some(format!(
-                "Cannot change {uuid} — DeviantArt while publishing state is locked"
-            ));
-            return Task::none();
-        }
-        let Some(publication) = self.publication(&uuid) else {
-            self.publish_keyboard_focus = None;
+        let Some(row) = self.publication(&uuid) else {
             return Task::none();
         };
-        if !matches!(phase(publication), Ok(Phase::Described | Phase::Appeared)) {
+        let publish::Delivery::Pending(pending) = publish::delivery(row, platform) else {
             return Task::none();
-        }
-        let apparition = publication
-            .get("apparitions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|apparition| {
-                apparition.get("platformName").and_then(Value::as_str) == Some("deviantart")
-            });
-        let selected = match apparition
-            .and_then(|apparition| apparition.get("state"))
-            .and_then(Value::as_str)
-        {
-            None => true,
-            Some("unpublished") => false,
-            Some("published_or_scheduled") => {
-                self.publish_result = Some(format!(
-                    "{uuid} — DeviantArt is already successful and locked"
-                ));
-                return Task::none();
-            }
-            Some(_) => return Task::none(),
         };
-        self.update(Message::SelectCell {
-            key: format!("{uuid}:deviantart"),
-            selected,
-        })
+        self.change_platform_selection(Some(uuid), platform.to_owned(), pending.is_none())
     }
 
     fn on_confirm_local_install(&mut self) -> Task<Message> {
@@ -2030,41 +1997,46 @@ impl App {
         let Some((uuid, platform)) = key.rsplit_once(':') else {
             return Task::none();
         };
-        if platform != "deviantart" {
-            return Task::none();
-        }
-        if !selected && self.selection_locked(Some(uuid)) {
-            self.publish_result =
-                Some("Reconcile the unresolved attempt before deselecting this delivery".into());
-            return Task::none();
-        }
-        Self::select_publish_task(
-            self.application.clone(),
-            Some(uuid.to_owned()),
-            Some(platform.to_owned()),
-            selected,
-        )
+        self.change_platform_selection(Some(uuid.to_owned()), platform.to_owned(), selected)
     }
 
-    fn on_publish_selected(&mut self) -> Task<Message> {
+    fn publish_admission_error(&self) -> Option<&str> {
         if self.publish_active {
-            self.publish_result = Some("Publishing is already active".into());
-            return Task::none();
-        }
-        if self.publish_locks.is_none() || self.publish_lock_error.is_some() {
-            self.publish_result = Some(
+            Some("Publishing is already active")
+        } else if self.busy {
+            Some("Another operation is in progress")
+        } else if self.publish_locks.is_none() || self.publish_lock_error.is_some() {
+            Some(
                 self.publish_lock_error
-                    .clone()
-                    .unwrap_or_else(|| "Checking unresolved publish attempts".into()),
-            );
-            return Task::none();
-        }
-        if self
+                    .as_deref()
+                    .unwrap_or("Checking unresolved publish attempts"),
+            )
+        } else if self
             .publish_locks
             .as_ref()
             .is_some_and(|locks| !locks.is_empty())
         {
-            self.publish_result = Some("Reconcile unresolved attempts before retrying".into());
+            Some("Reconcile unresolved attempts before retrying")
+        } else if !self
+            .publications
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|row| pending_deviantart(row).unwrap_or(false))
+        {
+            Some("No pending registered deliveries selected")
+        } else {
+            None
+        }
+    }
+
+    fn publish_disabled(&self) -> bool {
+        self.publish_admission_error().is_some()
+    }
+
+    fn on_publish_selected(&mut self) -> Task<Message> {
+        if let Some(error) = self.publish_admission_error() {
+            self.publish_result = Some(error.to_owned());
             return Task::none();
         }
         if self.any_dirty() {
@@ -2424,30 +2396,23 @@ impl App {
         self.activate_tab(target, Some(uuid))
     }
 
-    fn select_publish_task(
-        application: Arc<CoreApplication>,
+    fn change_platform_selection(
+        &mut self,
         uuid: Option<String>,
-        platform: Option<String>,
+        platform: String,
         selected: bool,
     ) -> Task<Message> {
+        if self.selection_locked(uuid.as_deref()) {
+            self.publish_result = Some("Platform selection is locked by an active operation, unavailable publish status, or an unresolved attempt".into());
+            return Task::none();
+        }
+        let application = self.application.clone();
+        self.busy = true;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let data_dir = application.store().paths().data_dir.clone();
-                    let _lock = crate::publish_journal::publisher_lock(&data_dir)?;
-                    let journal = crate::publish_journal::PublishJournal::new(&data_dir)?;
-                    if !selected
-                        && journal
-                            .blocked_attempts_locked(application.store())?
-                            .iter()
-                            .any(|attempt| uuid.as_deref().is_none_or(|id| id == attempt.uuid))
-                    {
-                        return Err(crate::error::Error::ReconciliationRequired(
-                            "unresolved publish attempt cannot be deselected".into(),
-                        ));
-                    }
                     application.mutate(uuid.as_deref(), |store| {
-                        workflow::select(store, uuid.as_deref(), platform.as_deref(), selected)
+                        workflow::select(store, uuid.as_deref(), &platform, selected)
                     })
                 })
                 .await
@@ -2462,11 +2427,14 @@ impl App {
     }
 
     fn selection_locked(&self, uuid: Option<&str>) -> bool {
-        self.publish_locks.is_none()
+        self.busy
+            || self.publish_active
+            || self.publish_locks.is_none()
             || self.publish_lock_error.is_some()
-            || self.publish_locks.as_ref().is_some_and(|locks| match uuid {
-                Some(uuid) => locks.contains(uuid),
-                None => !locks.is_empty(),
+            || uuid.is_some_and(|uuid| {
+                self.publish_locks
+                    .as_ref()
+                    .is_some_and(|locks| locks.contains(uuid))
             })
     }
 
@@ -2484,36 +2452,37 @@ impl App {
         }
     }
 
-    fn keyboard_publish_cells(&self) -> Vec<String> {
-        if self.busy || self.publish_active {
-            return Vec::new();
-        }
+    fn keyboard_publish_cells(&self) -> Vec<(String, &'static str)> {
         publish::ordered_rows(
             self.publications.as_deref().unwrap_or_default(),
             self.revealed_publication(),
-            self.publish_locks.as_ref(),
         )
         .into_iter()
-        .filter_map(|publication| {
-            let uuid = publication.get("uuid")?.as_str()?;
-            (matches!(
-                publish::delivery(publication),
-                publish::Delivery::Pending(_)
-            ) && !self.selection_locked(Some(uuid)))
-            .then(|| uuid.to_owned())
+        .flat_map(|publication| {
+            let uuid = publication["uuid"].as_str().unwrap_or_default();
+            workflow::SELECTION_PLATFORMS
+                .into_iter()
+                .filter(move |platform| {
+                    !self.selection_locked(Some(uuid))
+                        && matches!(
+                            publish::delivery(publication, platform),
+                            publish::Delivery::Pending(_)
+                        )
+                })
+                .map(move |platform| (uuid.to_owned(), platform))
         })
         .collect()
     }
 
     fn options_locked(&self, uuid: &str) -> bool {
-        self.busy
-            || self.publish_active
-            || self.publish_locks.is_none()
-            || self.publish_lock_error.is_some()
-            || self
-                .publish_locks
-                .as_ref()
-                .is_some_and(|locks| locks.contains(uuid))
+        self.selection_locked(Some(uuid))
+            || !self.publication(uuid).is_some_and(|row| {
+                matches!(phase(row), Ok(Phase::Described))
+                    && matches!(
+                        publish::delivery(row, "deviantart"),
+                        publish::Delivery::Pending(Some(_))
+                    )
+            })
     }
 
     fn ensure_publish_options(&mut self, uuid: &str) {
@@ -2599,9 +2568,12 @@ impl App {
             .then(|| "Unresolved publish attempt must be reconciled before editing options".into())
     }
 
-    /// Sends a DESCRIBED Publish row back to Describe through the CLI's guarded rollback.
     fn return_to_describe(&mut self, uuid: String) -> Task<Message> {
-        if self.options_locked(&uuid) {
+        if self.selection_locked(Some(&uuid))
+            || !self.publication(&uuid).is_some_and(|row| {
+                matches!(phase(row), Ok(Phase::Described)) && !has_delivery_success(row)
+            })
+        {
             return Task::none();
         }
         if self
@@ -2616,7 +2588,7 @@ impl App {
         self.busy = true;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || application.roll_back(&uuid).map(|_| ()))
+                tokio::task::spawn_blocking(move || application.return_to_describe(&uuid))
                     .await
                     .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
                     .map_err(|error| error.to_string())
@@ -2686,35 +2658,23 @@ impl App {
     }
 
     fn publish_selected_task(&mut self) -> Task<Message> {
+        if let Some(error) = self.publish_admission_error() {
+            self.publish_result = Some(error.to_owned());
+            return Task::none();
+        }
         let cells = self
             .publications
             .as_deref()
             .unwrap_or_default()
             .iter()
+            .filter(|row| pending_deviantart(row).unwrap_or(false))
             .filter_map(|row| {
-                if !matches!(phase(row), Ok(Phase::Described | Phase::Appeared)) {
-                    return None;
-                }
-                let uuid = row.get("uuid").and_then(Value::as_str)?;
-                let pending = row
-                    .get("apparitions")
-                    .and_then(Value::as_array)?
-                    .iter()
-                    .any(|apparition| {
-                        apparition.get("platformName").and_then(Value::as_str) == Some("deviantart")
-                            && apparition.get("state").and_then(Value::as_str)
-                                == Some("unpublished")
-                    });
-                pending.then(|| crate::publishing::PublishCell {
-                    uuid: uuid.to_owned(),
+                Some(PublishCell {
+                    uuid: row["uuid"].as_str()?.to_owned(),
                     platform: "deviantart".into(),
                 })
             })
-            .collect::<Vec<_>>();
-        if cells.is_empty() {
-            self.publish_result = Some("No pending registered deliveries selected".into());
-            return Task::none();
-        }
+            .collect();
         self.publish_cancel
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.publish_active = true;
@@ -3076,9 +3036,7 @@ impl App {
             Tab::Pick => Some(self.candidates.len()),
             Tab::Schedule => Some(schedule::ordered_rows(rows, None).len()),
             Tab::Describe => Some(describe::ordered_rows(rows, &[], None, |_| false).len()),
-            Tab::Publish => {
-                Some(publish::ordered_rows(rows, None, self.publish_locks.as_ref()).len())
-            }
+            Tab::Publish => Some(rows.len()),
             Tab::Calendar => None,
         };
         let mut header = row![text("Publish next").font(style::BOLD)]
@@ -3449,18 +3407,22 @@ mod tests {
 
         let _ = app.update(Message::PublishKeyboardToggle);
         assert!(app.publish_keyboard_mode);
-        assert_eq!(app.publish_keyboard_focus.as_deref(), Some(id(1).as_str()));
+        assert_eq!(app.publish_keyboard_focus, Some((id(1), "deviantart")));
         let _ = app.update(Message::PublishKeyboardNext { reverse: false });
-        assert_eq!(app.publish_keyboard_focus.as_deref(), Some(id(2).as_str()));
+        assert_eq!(app.publish_keyboard_focus, Some((id(1), "subscribestar")));
         let _ = app.update(Message::PublishKeyboardNext { reverse: true });
-        assert_eq!(app.publish_keyboard_focus.as_deref(), Some(id(1).as_str()));
-        let _ = app.update(Message::PublishKeyboardNext { reverse: false });
-        assert_eq!(app.publish_keyboard_focus.as_deref(), Some(id(2).as_str()));
+        assert_eq!(app.publish_keyboard_focus, Some((id(1), "deviantart")));
+        let _ = app.update(Message::PublishKeyboardNext { reverse: true });
+        assert_eq!(app.publish_keyboard_focus, Some((id(3), "subscribestar")));
 
         let task = app.update(Message::PublishKeyboardToggleCell);
         dispatch(&mut app, task).await;
         let saved = app.application.store().read().unwrap();
-        assert_eq!(saved[1]["apparitions"][0]["state"], "unpublished");
+        assert_eq!(saved[1]["apparitions"], json!([]));
+        assert_eq!(
+            saved[2]["apparitions"][1],
+            json!({"platformName":"subscribestar","state":"unpublished"})
+        );
         assert_eq!(saved[0]["apparitions"][0]["state"], "unpublished");
         assert_eq!(
             saved[2]["apparitions"][0]["state"],
@@ -3468,7 +3430,7 @@ mod tests {
         );
         assert_eq!(saved[3]["apparitions"][0]["state"], "unpublished");
 
-        app.publish_locks = Some(HashSet::from([id(1), id(2), id(4)]));
+        app.publish_locks = Some(HashSet::from([id(1), id(2), id(3), id(4)]));
         let before = std::fs::read(&app.application.store().paths().json).unwrap();
         let task = app.update(Message::PublishKeyboardToggleCell);
         assert!(iced_runtime::task::into_stream(task).is_none());
@@ -3480,6 +3442,7 @@ mod tests {
         let _ = app.update(Message::PublishLocksFinished(Ok(HashSet::from([
             id(1),
             id(2),
+            id(3),
             id(4),
         ]))));
         assert!(app.keyboard_publish_cells().is_empty());
@@ -3827,11 +3790,11 @@ mod tests {
     }
 
     #[test]
-    fn select_all_is_unlocked_without_unresolved_attempts_and_locked_with_them() {
+    fn unresolved_rows_lock_their_cells_but_not_unrelated_selection() {
         let (mut app, _root) = app();
         assert!(!app.selection_locked(None));
         app.publish_locks = Some(HashSet::from(["unresolved".into()]));
-        assert!(app.selection_locked(None));
+        assert!(!app.selection_locked(None));
         assert!(app.selection_locked(Some("unresolved")));
         assert!(!app.selection_locked(Some("other")));
     }

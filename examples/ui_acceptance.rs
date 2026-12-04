@@ -94,7 +94,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|calendar|calendar-plans|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|calendar|calendar-plans|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -129,6 +129,18 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
     match scenario {
         "empty" => Vec::new(),
         "history" => vec![row(1, "APPEARED", [80, 140, 210], dir)],
+        "publish-selection" => {
+            let mut picked = row(20, "PICKED", [220, 80, 80], dir);
+            picked["title"] = json!("");
+            picked["description"] = json!("");
+            picked["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
+            vec![
+                picked,
+                row(21, "SCHEDULED", [80, 180, 110], dir),
+                row(22, "DESCRIBED", [100, 100, 220], dir),
+                row(23, "APPEARED", [220, 180, 50], dir),
+            ]
+        }
         "publish" => {
             let mut history = row(22, "APPEARED", [220, 180, 50], dir);
             history["apparitions"] = json!([

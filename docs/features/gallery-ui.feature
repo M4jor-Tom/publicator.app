@@ -95,16 +95,27 @@ Feature: Review artwork in the native gallery
 
   Rule: Publish selection is not submission
 
-    Scenario: A delivery has succeeded or its outcome is unresolved
+    Scenario: Choose platforms before approval or after delivery
       When the user views Publish
-      Then its ordinary rows and count include only pending DeviantArt deliveries; successful sends remain in Calendar
-      And a completed row opened from Calendar or a row awaiting reconciliation is locked
-      And only registered platform cells can execute; retries skip recorded successes
+      Then the list and tab count include every picked artwork once, even after delivery or before approval
+      And DeviantArt and SubscribeStar (selection only) have independent checkboxes operable by keyboard
+      And a selection saves across Refresh without submitting anything
+
+    Scenario: Select or clear an entire platform column
+      When the user changes the header checkbox
+      Then it reflects none, some, or all editable cells selected and changes only those cells in that column
+      And a header with no editable cells is disabled
+      And a successful cell stays checked and locked; both cells of an unresolved attempt stay locked
+
+    Scenario: Explicitly publish eligible DeviantArt selections
+      When the user presses Publish selected
+      Then only approved pending DeviantArt selections are sent, and SubscribeStar remains selection-only
+      And publishing is unavailable with no eligible target or while an unresolved attempt requires reconciliation
 
     Scenario: Return a pending row to Describe
       Given a DESCRIBED row with a pending DeviantArt delivery
       When the user clicks Return to Describe in Publish
-      Then the CLI's roll-back makes it SCHEDULED, so it leaves Publish and shows in Describe with its saved title and description
+      Then rollback makes it SCHEDULED; it stays listed in Publish and shows in Describe with its saved title and description
       And the button is disabled while another operation or a publish run is active, or an unresolved attempt locks the row
       And unsaved options refuse it until saved; delivered and APPEARED rows have no such button
 
