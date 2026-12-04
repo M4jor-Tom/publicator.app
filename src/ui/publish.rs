@@ -122,11 +122,19 @@ fn platform_header(
             (!selections.is_empty())
                 .then_some(move |selected| { Message::SelectColumn { platform, selected } })
         ),
-        text(match selection {
-            SelectionState::None => "None selected",
-            SelectionState::Partial => "Some selected",
-            SelectionState::All => "All selected",
-        })
+        text(format!(
+            "{}{}",
+            if platform == "subscribestar" {
+                "Selection only · "
+            } else {
+                ""
+            },
+            match selection {
+                SelectionState::None => "None selected",
+                SelectionState::Partial => "Some selected",
+                SelectionState::All => "All selected",
+            }
+        ))
         .size(13)
         .color(style::MUTED),
     ]
@@ -137,7 +145,7 @@ fn platform_header(
 fn platform_label(platform: &str) -> &'static str {
     match platform {
         "deviantart" => "DeviantArt",
-        "subscribestar" => "SubscribeStar (selection only)",
+        "subscribestar" => "SubscribeStar",
         _ => unreachable!("unknown selection platform"),
     }
 }

@@ -1616,9 +1616,13 @@ def publish_platform_selection_is_not_submission(ctx):
     img = expect([[False, True], [False, False], [True, False], [True, False]],
                  "all four rows and both selection columns")
     img.save(ctx.root / "platform-selection.png")
+    (dx, dy, _, _), _ = header(img, 1)
     (x, y, w, h), _ = header(img, 2)
-    # The header text extends past "SubscribeStar" to show the selection-only qualifier.
-    check(img.stems((0xEE, 0xEE, 0xEE), (x + 155, y - 5, x + 300, y + h + 5)),
+    check(dy == y, "the column header checkboxes are not on one row")
+    # Only SubscribeStar's caption extends past "Some selected" with its selection-only qualifier.
+    def caption_tail(left, top):
+        return img.stems(MUTED, (left + 130, top + h, left + 260, top + h + 24))
+    check(caption_tail(x, y) and not caption_tail(dx, dy),
           "SubscribeStar header is missing its selection-only qualifier")
     app.key("F6")
     focus_first(1)
