@@ -903,6 +903,24 @@ fn validate_rejects_invalid_schedule_semantics() {
 }
 
 #[test]
+fn validate_rejects_an_invalid_subscribestar_section() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("publications.json"), "[]").unwrap();
+    fs::write(
+        root.path().join("publicator.toml"),
+        "[subscribestar]\ntiers = [\"T\"]\n",
+    )
+    .unwrap();
+    let output = cli(
+        root.path(),
+        &["validate", "--data-dir", root.path().to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("[subscribestar].base_url"), "{stderr}");
+}
+
+#[test]
 fn sigint_during_publish_stops_the_worker_group_and_keeps_the_attempt_blocked() {
     let f = publish_fixture();
     let root = f.root.path();

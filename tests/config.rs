@@ -1,5 +1,7 @@
 mod common;
-use publicator::config::{Config, Paths, PromptConfig, PromptGrammar, validate_publications};
+use publicator::config::{
+    Config, Paths, PromptConfig, PromptGrammar, SubscribeStarConfig, validate_publications,
+};
 use publicator::model::{Publications, validate_metadata};
 use serde_json::json;
 use std::fs;
@@ -14,6 +16,7 @@ fn missing_config_uses_defaults_and_bad_toml_names_the_file() {
     assert!(config.tags.is_none());
     assert_eq!(config.schedule.len(), 0);
     assert!(config.prompts.is_none());
+    assert!(config.subscribestar.is_none());
     fs::write(dir.path().join("publicator.toml"), "[broken\n").unwrap();
     assert!(
         Config::load(dir.path())
@@ -437,4 +440,117 @@ fn openrouter_key_comes_from_the_local_toml_without_echoing_it_on_error() {
     let error = openrouter_key(dir.path()).unwrap_err().to_string();
     assert!(error.contains("publicator.local.toml"), "{error}");
     assert!(!error.contains("sk-or-secret"), "{error}");
+}
+
+const SUBSCRIBESTAR_PROFILES: &str = r#"
+[[schedule.profiles]]
+name = "free_tuesday"
+day = "tuesday"
+[[schedule.profiles]]
+name = "exclusive_thursday"
+day = "thursday"
+"#;
+
+fn load_subscribestar(section: &str) -> publicator::error::Result<Config> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("publicator.toml"),
+        format!("{section}{SUBSCRIBESTAR_PROFILES}"),
+    )
+    .unwrap();
+    Config::load(dir.path())
+}
+
+#[test]
+fn subscribestar_is_absent_without_its_table() {
+    let config = load_subscribestar("[deviantart]\ntiers = [\"T\"]\n").unwrap();
+    assert!(config.subscribestar.is_none());
+    assert_eq!(config.tiers, ["T"]);
+}
+
+#[test]
+fn subscribestar_loads_base_url_tiers_tags_and_profile_tiers() {
+    let config = load_subscribestar(
+        r#"[subscribestar]
+base_url = "https://www.subscribestar.com"
+tiers = ["Exclusive Content", "Patreon Time Traveler"]
+tags = ["Fantasy", "Fantasyart"]
+[subscribestar.profile_tiers]
+free_tuesday = []
+exclusive_thursday = ["Exclusive Content"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.subscribestar,
+        Some(SubscribeStarConfig {
+            base_url: "https://www.subscribestar.com".into(),
+            tiers: vec!["Exclusive Content".into(), "Patreon Time Traveler".into()],
+            tags: vec!["Fantasy".into(), "Fantasyart".into()],
+            profile_tiers: [
+                ("free_tuesday".to_owned(), vec![]),
+                (
+                    "exclusive_thursday".to_owned(),
+                    vec!["Exclusive Content".to_owned()]
+                ),
+            ]
+            .into(),
+        })
+    );
+}
+
+#[test]
+fn subscribestar_rejects_bad_settings_naming_the_key() {
+    let url = "base_url = \"https://www.subscribestar.com\"\n";
+    for (section, needles) in [
+        (
+            "[subscribestar]\n".to_owned(),
+            vec!["[subscribestar].base_url"],
+        ),
+        (
+            "[subscribestar]\nbase_url = \"ftp://host\"\n".to_owned(),
+            vec!["[subscribestar].base_url"],
+        ),
+        (
+            "[subscribestar]\nbase_url = 7\n".to_owned(),
+            vec!["publicator.toml [subscribestar].base_url"],
+        ),
+        (
+            format!("[subscribestar]\n{url}tiers = [\"\"]\n"),
+            vec!["[subscribestar].tiers"],
+        ),
+        (
+            format!("[subscribestar]\n{url}tags = [\"a\", \"a\"]\n"),
+            vec!["[subscribestar].tags", "\"a\""],
+        ),
+        (
+            format!("[subscribestar]\n{url}tiers = \"x\"\n"),
+            vec!["publicator.toml", "tiers"],
+        ),
+        (
+            format!("[subscribestar]\n{url}[subscribestar.profile_tiers]\nnope = []\n"),
+            vec!["[subscribestar.profile_tiers]", "nope"],
+        ),
+        (
+            format!(
+                "[subscribestar]\n{url}tiers = [\"A\"]\n[subscribestar.profile_tiers]\nfree_tuesday = [\"B\"]\n"
+            ),
+            vec!["free_tuesday", "\"B\""],
+        ),
+        (
+            format!(
+                "[subscribestar]\n{url}tiers = [\"A\"]\n[subscribestar.profile_tiers]\nfree_tuesday = [\"A\", \"A\"]\n"
+            ),
+            vec!["free_tuesday", "duplicate \"A\""],
+        ),
+    ] {
+        let error = load_subscribestar(&section).unwrap_err();
+        assert!(
+            matches!(error, publicator::error::Error::Config(_)),
+            "{section}"
+        );
+        for needle in needles {
+            assert!(error.to_string().contains(needle), "{needle} in {error}");
+        }
+    }
 }
