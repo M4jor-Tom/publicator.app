@@ -28,6 +28,12 @@ tests = ["tests/python/test_factory_models.py", "tests/python/test_factory_harne
 run = "factory/bin/route --pi-model opus"
 verify = "nix develop -c pytest tests/python/test_factory_models.py tests/python/test_factory_harnesses.py -q"
 
+[factory-queue]
+code = ["factory/bin/job", ".harnesses/skills/factory/SKILL.md"]
+tests = ["tests/python/test_factory_queue.py"]
+run = "factory/bin/job queue"
+verify = "nix develop -c pytest tests/python/test_factory_queue.py -q"
+
 [gallery-ui]
 code = ["src/ui/mod.rs", "src/ui/pick.rs", "src/ui/schedule.rs", "src/ui/describe.rs", "src/ui/publish.rs", "src/ui/drafts.rs", "src/application.rs", "src/workflow.rs"]
 tests = ["tests/ui_workflow.rs", "tests/ui_describe.rs", "tests/ui_drafts.rs", "tests/ui_publish_calendar.rs", "scripts/native-ui-replay.py", "examples/ui_acceptance.rs"]

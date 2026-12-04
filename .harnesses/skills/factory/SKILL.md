@@ -182,11 +182,13 @@ then moves the job to `merged`; stop any agents still running for it.
 
 1. Run `factory/bin/job queue`. Each line is `action  issue  job  stage  note`:
    `resume` (pick it up from its stage), `new` (no job yet), `hold` (no free
-   slot), `wait` (needs the author or you) or `skip`. The script enforces
-   `concurrency`: every job in a running stage holds a slot, and only as many
-   `new` and replied `needs-info` lines as there are free slots come out as
-   `new` or `resume`; the rest are `hold`. `job create` and the
-   `needs-info → intake` move refuse when no slot is free.
+   slot), `wait` (needs the author or you, or is blocked by an open issue)
+   or `skip`. The script enforces `concurrency`: every job in a running
+   stage holds a slot, and only as many `new` and replied `needs-info` lines
+   as there are free slots come out as `new` or `resume`; the rest are
+   `hold`. A blocked issue takes no slot.
+   `job create` and the `needs-info → intake` move refuse when no slot is
+   free, and `job create` also refuses an issue with an open blocker.
 2. Start only eligible `resume` and `new` rows. On every scan, including
    refreshes, exclude parked IDs from eligibility and never redispatch a job
    you're already running. Don't judge issues yourself: every new issue goes
