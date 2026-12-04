@@ -211,7 +211,7 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
         state.row_art(uuid, 90.0),
         text(title).font(style::BOLD),
         text(super::schedule::date_label(state, publication)).font(style::BOLD),
-        text(status_line(state, publication)).color(style::MUTED),
+        text(status_line(state, publication)),
     ]
     .spacing(4)
     .into()
