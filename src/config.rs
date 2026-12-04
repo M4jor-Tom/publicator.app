@@ -158,7 +158,7 @@ impl Config {
         if let Some(ref p) = prompts {
             PromptGrammar::compile(p)?;
         }
-        let mut config = Self {
+        Self {
             tiers: raw.deviantart.tiers,
             galleries: raw.deviantart.galleries,
             publicable: raw.publicable,
@@ -167,15 +167,15 @@ impl Config {
             prompts,
             headless: raw.browser.headless,
             subscribestar: None,
-        };
+        }
+        .with_subscribestar(raw.subscribestar)
+    }
+    fn with_subscribestar(mut self, subscribestar: Option<RawSubscribeStar>) -> Result<Self> {
         // The allocator's own validators, so every command rejects a bad [schedule] up front.
-        let profiles = crate::scheduling::profiles(&config)?;
-        crate::scheduling::timezone(&config)?;
-        config.subscribestar = raw
-            .subscribestar
-            .map(|ss| ss.validate(&profiles))
-            .transpose()?;
-        Ok(config)
+        let profiles = crate::scheduling::profiles(&self)?;
+        crate::scheduling::timezone(&self)?;
+        self.subscribestar = subscribestar.map(|ss| ss.validate(&profiles)).transpose()?;
+        Ok(self)
     }
 }
 impl RawSubscribeStar {
