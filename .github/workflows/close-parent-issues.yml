@@ -1,0 +1,35 @@
+name: Close parent issues
+
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  issues: write
+
+jobs:
+  close-parents:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Close each parent whose sub-issues are all closed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+        # Closes made with github.token start no new run, so climb the chain here.
+        run: |
+          set -euo pipefail
+          prefix="$GITHUB_API_URL/repos/$GH_REPO/issues/"
+          child=$ISSUE
+          while :; do
+            url=$(gh api "repos/$GH_REPO/issues/$child" --jq '.parent_issue_url // ""')
+            parent=${url#"$prefix"}
+            [[ $url == "$prefix"* && $parent =~ ^[0-9]+$ ]] || exit 0
+            state=$(gh api "repos/$GH_REPO/issues/$parent" --jq .state)
+            [ "$state" = open ] || exit 0
+            unfinished=$(gh api --paginate "repos/$GH_REPO/issues/$parent/sub_issues" --jq '.[] | select(.state != "closed") | .number')
+            [ -z "$unfinished" ] || exit 0
+            gh issue close "$parent" --reason completed --comment "All sub-issues are closed; the last was #$child."
+            child=$parent
+          done
