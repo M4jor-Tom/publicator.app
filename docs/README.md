@@ -14,6 +14,7 @@ Read the owning feature before changing code. Each Gherkin spec describes behavi
 - [Prompt mapping](features/prompt-mapping.feature) — content-addressed Git archive mapping.
 - [DeviantArt publishing](features/deviantart-publish.feature) — Rust orchestration and retained Python Playwright boundary.
 - [Factory model routing](features/factory-model-routing.feature) — shared tiers and Pi model selection.
+- [Factory queue](features/factory-queue.feature) — issues blocked by an open issue wait without a slot.
 
 ## Architecture decisions
 
