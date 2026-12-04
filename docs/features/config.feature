@@ -19,6 +19,18 @@ Feature: Data-directory configuration
       When the user publishes from the UI or CLI without an override
       Then the browser runs headless
 
+    Scenario: Leave SubscribeStar unconfigured
+      Given publicator.toml has no [subscribestar] table
+      When the configuration is loaded
+      Then no SubscribeStar settings are exposed
+      And DeviantArt allow-lists, schedule and publishing behave as before
+
+    Scenario: Configure SubscribeStar
+      Given [subscribestar] sets base_url, tiers, tags and a [subscribestar.profile_tiers] table keyed by [schedule] profile names
+      When the configuration is loaded
+      Then base_url, tiers and tags are exposed in their configured order
+      And each profile_tiers entry lists its tiers, where [] means Public Post
+
   Rule: Invalid input fails before mutation or provider work
 
     Scenario Outline: Reject bad settings before using the store
@@ -35,6 +47,11 @@ Feature: Data-directory configuration
         | empty or duplicate schedule profiles         |
         | a profile with an unconfigured tier/gallery  |
         | a declared prompt grammar without version    |
+        | a missing or non-HTTP(S) subscribestar URL   |
+        | empty or duplicate subscribestar tiers/tags  |
+        | profile_tiers with an unknown profile        |
+        | profile_tiers with an unconfigured tier      |
+        | profile_tiers repeating a tier               |
 
     Scenario: Optional prompt lookup is not configured
       Given no prompt archive is configured
