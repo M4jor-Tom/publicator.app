@@ -133,7 +133,7 @@ fn worker_url_reaches_the_store_only_when_valid_and_never_blocks_the_schedule() 
 }
 
 #[test]
-fn applied_delivery_appears_only_once_every_target_succeeded() {
+fn applied_delivery_leaves_the_row_described_even_once_every_target_succeeded() {
     let f = publish_fixture();
     f.store
         .mutate(|rows| {
@@ -146,7 +146,7 @@ fn applied_delivery_appears_only_once_every_target_succeeded() {
     j.begin(&job, &snap).unwrap();
     j.terminal(&scheduled(&job)).unwrap();
     j.apply_scheduled(&f.store, &job.attempt_id).unwrap();
-    assert_eq!(f.read()[0]["state"], "APPEARED");
+    assert_eq!(f.read()[0]["state"], "DESCRIBED");
 }
 
 #[test]

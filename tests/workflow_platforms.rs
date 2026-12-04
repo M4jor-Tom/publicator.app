@@ -63,7 +63,7 @@ fn column_selection_preserves_other_platforms_including_history() {
 #[test]
 fn subscribestar_selection_after_delivery_changes_only_its_apparition() {
     let f = Fixture::new();
-    let mut delivered = row(1, "APPEARED");
+    let mut delivered = row(1, "DESCRIBED");
     delivered["apparitions"] = json!([{
         "platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/delivered"
     }]);
@@ -79,23 +79,23 @@ fn subscribestar_selection_after_delivery_changes_only_its_apparition() {
 }
 
 #[test]
-fn selection_reopens_appeared_and_successful_cell_is_immutable() {
+fn selection_keeps_a_delivered_row_described_and_its_successful_cell_immutable() {
     let f = Fixture::new();
-    let mut p = row(1, "APPEARED");
+    let mut p = row(1, "DESCRIBED");
     p["apparitions"] = json!([
         {"platformName":"deviantart","state":"published_or_scheduled"}
     ]);
     f.write(json!([p]));
     assert!(select(&f.store, Some(&id(1)), "deviantart", false).is_err());
     select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
-    assert_eq!(f.read()[0]["state"], "APPEARED");
+    assert_eq!(f.read()[0]["state"], "DESCRIBED");
     assert_eq!(f.read()[0]["apparitions"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn new_pending_target_reopens_appeared() {
+fn new_pending_target_on_a_delivered_row_keeps_it_described() {
     let f = Fixture::new();
-    let mut p = row(1, "APPEARED");
+    let mut p = row(1, "DESCRIBED");
     let historical = json!({
         "platformName":"pixiv",
         "state":"published_or_scheduled",
@@ -117,7 +117,7 @@ fn new_pending_target_reopens_appeared() {
 }
 
 #[test]
-fn deselect_all_removes_only_the_pending_target_and_restores_appeared() {
+fn deselect_all_removes_only_the_pending_target_and_keeps_described() {
     let f = Fixture::new();
     let mut p = row(1, "DESCRIBED");
     let historical = json!({
@@ -133,7 +133,7 @@ fn deselect_all_removes_only_the_pending_target_and_restores_appeared() {
     f.write(json!([p]));
     select(&f.store, None, "deviantart", false).unwrap();
     let saved = f.read();
-    assert_eq!(saved[0]["state"], "APPEARED");
+    assert_eq!(saved[0]["state"], "DESCRIBED");
     assert_eq!(saved[0]["apparitions"], json!([historical]));
 }
 

@@ -118,7 +118,7 @@ fn repack_counts_each_historical_publication_once_and_preserves_manual_pins() {
         config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=1");
     let first = epoch("2026-01-06T20:00:00Z");
     let mut rows: Publications = vec![
-        json!({"state":"APPEARED", "submissionTimestamp":first, "apparitions":[{}, {}, {}]}),
+        json!({"state":"DESCRIBED", "submissionTimestamp":first, "apparitions":[{}, {}, {}]}),
         json!({"state":"PICKED", "scheduleIsManual":true, "apparitionTimestampIfDifferentThanSubmission":first}),
         json!({"state":"PICKED", "scheduleProfile":"default", "scheduleIsManual":false}),
     ];

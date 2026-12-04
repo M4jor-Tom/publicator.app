@@ -245,7 +245,10 @@ fn delivered_publication_history_cannot_be_deleted() {
     let mut partial = row(1, "DESCRIBED");
     partial["apparitions"] =
         json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
-    f.write(json!([partial, row(2, "APPEARED")]));
+    let mut historical = row(2, "DESCRIBED");
+    historical["apparitions"] =
+        json!([{"platformName": "pixiv", "state": "published_or_scheduled"}]);
+    f.write(json!([partial, historical]));
     let before = std::fs::read(&f.store.paths().json).unwrap();
     for n in [1, 2] {
         assert!(matches!(

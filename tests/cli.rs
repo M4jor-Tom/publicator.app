@@ -42,7 +42,7 @@ fn llmfit(root: &std::path::Path) -> std::path::PathBuf {
 
 fn publication_batch(root: &std::path::Path) {
     use common::{id, row};
-    let mut historical = row(1, "APPEARED");
+    let mut historical = row(1, "DESCRIBED");
     historical["apparitions"] = json!([{"platformName":"historical-site","state":"unpublished"}]);
     let mut unrelated = row(2, "PICKED");
     unrelated["apparitions"] =
@@ -1228,8 +1228,15 @@ fn dummy_data_initializes_a_fresh_valid_root_and_refuses_to_reinitialize_it() {
     assert_eq!(fs::read(data.join("publications.json")).unwrap(), saved);
 }
 
+/// A DESCRIBED row whose DeviantArt delivery already succeeded.
+fn delivered(n: u64) -> serde_json::Value {
+    let mut row = common::row(n, "DESCRIBED");
+    row["apparitions"] = json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
+    row
+}
+
 #[test]
-fn roll_back_steps_back_one_state_and_refuses_picked_and_appeared() {
+fn roll_back_steps_back_one_state_and_refuses_picked_and_delivered() {
     let root = tempdir().unwrap();
     let data_dir = root.path().to_str().unwrap();
     let json = root.path().join("publications.json");
@@ -1237,7 +1244,7 @@ fn roll_back_steps_back_one_state_and_refuses_picked_and_appeared() {
         &json,
         serde_json::to_vec(&serde_json::json!([
             common::row(1, "DESCRIBED"),
-            common::row(2, "APPEARED")
+            delivered(2)
         ]))
         .unwrap(),
     )
@@ -1274,7 +1281,12 @@ fn roll_back_steps_back_one_state_and_refuses_picked_and_appeared() {
     let picked = roll_back(1);
     assert!(!picked.status.success());
     assert!(String::from_utf8_lossy(&picked.stderr).contains("delete-publication"));
-    assert!(!roll_back(2).status.success());
+    let delivered = roll_back(2);
+    assert!(!delivered.status.success());
+    assert!(
+        String::from_utf8_lossy(&delivered.stderr)
+            .contains("delivered publications cannot be rolled back")
+    );
     assert_eq!(fs::read(&json).unwrap(), before);
 }
 
@@ -1284,11 +1296,7 @@ fn delete_publication_removes_only_the_named_undelivered_entry() {
     let data_dir = root.path().to_str().unwrap();
     fs::write(
         root.path().join("publications.json"),
-        serde_json::to_vec(&serde_json::json!([
-            common::row(1, "PICKED"),
-            common::row(2, "APPEARED")
-        ]))
-        .unwrap(),
+        serde_json::to_vec(&serde_json::json!([common::row(1, "PICKED"), delivered(2)])).unwrap(),
     )
     .unwrap();
     let deleted = cli(
@@ -1322,6 +1330,9 @@ fn delete_publication_removes_only_the_named_undelivered_entry() {
             ],
         );
         assert!(!refused.status.success(), "{uuid}");
+        if uuid == common::id(2) {
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("delivered"));
+        }
     }
     let rows: serde_json::Value =
         serde_json::from_slice(&fs::read(root.path().join("publications.json")).unwrap()).unwrap();

@@ -88,7 +88,7 @@ fn discovery_skips_a_duplicate_hash_under_a_new_basename() {
     let same_content = f.path("picked/copy.png");
     fs::copy(&old, &same_content).unwrap();
     let fresh = f.image("picked/fresh.png", 13, 12);
-    let mut published = row(1, "APPEARED");
+    let mut published = row(1, "DESCRIBED");
     published["files"][0]["basename"] = json!("old.png");
     published["files"][0]["sha512sum"] = json!(file_sha512(&old).unwrap());
     f.write(json!([published]));
@@ -109,7 +109,7 @@ fn discovery_skips_a_duplicate_hash_under_a_new_basename() {
 fn discovery_rejects_every_hash_key_and_case_without_basename_help() {
     let f = configured(&["picked"]);
     fs::create_dir_all(f.path("picked")).unwrap();
-    let mut published = row(1, "APPEARED");
+    let mut published = row(1, "DESCRIBED");
     published["files"] = json!([]);
     published["previewFilesIfNotFree"] = json!([]);
     let mut index = 0;
@@ -161,7 +161,7 @@ fn discovery_skips_changed_bytes_under_a_referenced_basename() {
     let referenced = f.image("art/changed.png", 12, 12);
     let old_hash = file_sha512(&referenced).unwrap();
     let other = f.image("art/other.png", 13, 12);
-    let mut published = row(1, "APPEARED");
+    let mut published = row(1, "DESCRIBED");
     published["files"][0]["basename"] = json!("changed.png");
     published["files"][0]["sha512sum"] = json!(old_hash);
     f.write(json!([published]));
@@ -189,7 +189,7 @@ fn referenced_basename_blocks_delete_even_when_art_bytes_changed() {
         path: p.clone(),
         sha512: file_sha512(&p).unwrap(),
     };
-    let mut published = row(1, "APPEARED");
+    let mut published = row(1, "DESCRIBED");
     published["files"][0]["basename"] = json!("changed.png");
     // Placeholder digest: the referenced basename alone must block the delete.
     published["files"][0]["sha512sum"] = json!("f".repeat(128));

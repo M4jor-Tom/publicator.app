@@ -844,7 +844,7 @@ def phase_names(app, states, keep=lambda row: True):
 
 
 TAB_STATES = {"Schedule": ("PICKED", "SCHEDULED"), "Describe": ("SCHEDULED",),
-              "Publish": ("PICKED", "SCHEDULED", "DESCRIBED", "APPEARED")}
+              "Publish": ("PICKED", "SCHEDULED", "DESCRIBED")}
 
 
 def listed_names(app, tab):
@@ -1655,7 +1655,7 @@ def publish_platform_selection_is_not_submission(ctx):
     img = expect([[False, True], [False, True], [False, True], [True, True]], "SubscribeStar column selected")
     check(not publish_controls(img), "selection-only targets enabled Publish selected")
     delivered = app.rows()[-1]
-    check(delivered["state"] == "APPEARED" and da(delivered) == da(before[-1]), "delivery changed")
+    check(delivered["state"] == "DESCRIBED" and da(delivered) == da(before[-1]), "delivery changed")
     click_header(2, True)
     expect([[False, False], [False, False], [False, False], [True, False]], "SubscribeStar column cleared")
     check(not app.lines("worker-calls.jsonl"), "selection or reload reached the fake worker")

@@ -8,7 +8,7 @@
             "required": ["files", "submissionTimestamp", "description", "title", "state", "uuid"],
             "properties": {
                 "uuid": { "type": "string", "minLength": 36, "maxLength": 36},
-                "state": { "type": "string", "enum": ["PICKED", "SCHEDULED", "DESCRIBED", "APPEARED"] },
+                "state": { "type": "string", "enum": ["PICKED", "SCHEDULED", "DESCRIBED"] },
                 "title": { "type": "string" },
                 "submissionTimestamp": { "type": "integer" },
                 "description": { "type": "string" },

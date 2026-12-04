@@ -1,7 +1,7 @@
 use crate::{
     artwork::{self, Artwork},
     error::{Error, Result},
-    model::{Phase, deliveries_complete, phase, recorded_sha512, validate_metadata},
+    model::{Phase, phase, recorded_sha512, validate_metadata},
     publish_protocol::{PublishJob, WorkerEvent},
     store::{Flock, Store, write_atomic},
 };
@@ -154,7 +154,7 @@ fn snapshot_row(store: &Store, row: &Value) -> Result<ApprovedSnapshot> {
 
 fn approval(store: &Store, row: &Value) -> Result<(ApprovedSnapshot, Artwork)> {
     let uuid = string(row, "uuid")?;
-    if !matches!(phase(row)?, Phase::Described | Phase::Appeared) {
+    if !matches!(phase(row)?, Phase::Described) {
         return Err(Error::InvalidState(
             "publishing requires DESCRIBED publication".into(),
         ));
@@ -763,14 +763,6 @@ fn apply_delivery(
                 }
             }
         }
-        row["state"] = Value::String(
-            if deliveries_complete(row) {
-                "APPEARED"
-            } else {
-                "DESCRIBED"
-            }
-            .into(),
-        );
         Ok(())
     })
 }
@@ -875,7 +867,7 @@ fn strings(row: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 fn row_matches_snapshot(row: &Value, approved: &ApprovedSnapshot) -> Result<bool> {
-    let phase_valid = matches!(phase(row)?, Phase::Described | Phase::Appeared);
+    let phase_valid = phase(row)? == Phase::Described;
     let apps = row
         .get("apparitions")
         .and_then(Value::as_array)

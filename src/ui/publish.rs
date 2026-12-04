@@ -527,7 +527,7 @@ mod tests {
     fn revealed_publish_publication_is_first_in_the_scroll_list() {
         let rows = vec![
             serde_json::json!({"uuid":"first", "state":"DESCRIBED"}),
-            serde_json::json!({"uuid":"target", "state":"APPEARED"}),
+            serde_json::json!({"uuid":"target", "state":"DESCRIBED"}),
         ];
         let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
@@ -535,8 +535,8 @@ mod tests {
 
     #[test]
     fn every_picked_phase_is_listed_once() {
-        let rows = ["PICKED", "SCHEDULED", "DESCRIBED", "APPEARED"]
-            .map(|state| serde_json::json!({"state":state}));
+        let rows =
+            ["PICKED", "SCHEDULED", "DESCRIBED"].map(|state| serde_json::json!({"state":state}));
         assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
     }
 }

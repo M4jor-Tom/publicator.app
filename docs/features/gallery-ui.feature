@@ -117,7 +117,7 @@ Feature: Review artwork in the native gallery
       When the user clicks Return to Describe in Publish
       Then rollback makes it SCHEDULED; it stays listed in Publish and shows in Describe with its saved title and description
       And the button is disabled while another operation or a publish run is active, or an unresolved attempt locks the row
-      And unsaved options refuse it until saved; delivered and APPEARED rows have no such button
+      And unsaved options refuse it until saved; delivered rows have no such button
 
     Scenario: Close, refresh or submit again during publishing
       When a close is requested, including after draft discard, save or status refresh

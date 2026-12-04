@@ -372,7 +372,7 @@ fn prompt_search_and_discovery_both_protect_a_referenced_basename_with_changed_b
     let art = dir.path().join("art");
     let referenced = art.join(format!("prompt.txt_{digest}.png"));
     common::solid_image(&referenced, "red", 8, 8);
-    let mut published = common::row(1, "APPEARED");
+    let mut published = common::row(1, "DESCRIBED");
     published["files"][0] = serde_json::json!({
         "basename": format!("prompt.txt_{digest}.png"),
         "sha512sum": file_sha512(&referenced).unwrap(),

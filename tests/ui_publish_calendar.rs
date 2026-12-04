@@ -718,7 +718,6 @@ async fn successful_cell_options_are_locked_and_unconfigured_values_do_not_write
 
     store
         .mutate(|rows| {
-            rows[0]["state"] = serde_json::json!("APPEARED");
             rows[0]["apparitions"][0]["state"] = serde_json::json!("published_or_scheduled");
             Ok(())
         })
@@ -1151,7 +1150,6 @@ async fn explicit_publish_submits_only_approved_pending_deviantart() {
     let mut subscription = pending_publication(&f, 4);
     subscription["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
     let mut delivered = pending_publication(&f, 5);
-    delivered["state"] = json!("APPEARED");
     delivered["apparitions"][0]["state"] = json!("published_or_scheduled");
     delivered["apparitions"][0]["url"] = json!("https://example.test/already-delivered");
     f.write(json!([approved, early, unchecked, subscription, delivered]));
@@ -1367,7 +1365,7 @@ async fn verified_scheduled_reconciliation_accepts_optional_actual_http_url() {
 #[test]
 fn calendar_projection_keeps_every_apparition_and_includes_current_configured_zone_month() {
     let rows = vec![serde_json::json!({
-        "uuid": common::id(1), "state":"APPEARED", "title":"Shared title",
+        "uuid": common::id(1), "state":"DESCRIBED", "title":"Shared title",
         "description":"Description", "submissionTimestamp":common::epoch("2024-02-01T01:30:00Z"),
         "files":[{"basename":"art.png"}],
         "apparitions":[
@@ -1455,7 +1453,7 @@ fn capture_url_without_opening(url: &str) -> Result<(), String> {
 async fn actual_url_message_dispatches_valid_http_url_and_refuses_invalid_full_url() {
     let f = common::Fixture::new();
     let store = Arc::new(f.store.clone());
-    let mut row = common::row(1, "APPEARED");
+    let mut row = common::row(1, "DESCRIBED");
     row["apparitions"] = serde_json::json!([{
         "platformName":"deviantart", "state":"published_or_scheduled",
         "url":"https://example.test/actual?x=1"
@@ -1521,10 +1519,10 @@ async fn configured_prompt_archive_resolves_pick_and_calendar_off_thread_and_mis
     }
     let exact_basename = exact_path.file_name().unwrap().to_str().unwrap().to_owned();
     f.write(serde_json::json!([
-        {"uuid":common::id(1),"state":"APPEARED","title":"Historical title","description":"Description","submissionTimestamp":1700000000,
+        {"uuid":common::id(1),"state":"DESCRIBED","title":"Historical title","description":"Description","submissionTimestamp":1700000000,
          "files":[{"basename":exact_basename,"sha512sum":publicator::images::file_sha512(&exact_path).unwrap()}],
          "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/actual"},{"platformName":"historic","state":"unpublished"}]},
-        {"uuid":common::id(2),"state":"APPEARED","title":"Missing art title","description":"Description","submissionTimestamp":1700000000,
+        {"uuid":common::id(2),"state":"DESCRIBED","title":"Missing art title","description":"Description","submissionTimestamp":1700000000,
          "files":[{"basename":"missing.png","sha512sum":"0".repeat(128)}],
          "apparitions":[{"platformName":"old-platform","state":"unpublished"}]}
     ]));
@@ -1641,7 +1639,7 @@ async fn calendar_rows_sharing_a_basename_get_their_own_artwork_and_preview() {
 async fn calendar_row_without_recorded_hash_shows_an_error_not_an_unverified_preview() {
     let f = common::Fixture::new();
     common::solid_image(&f.path("art.png"), "white", 4, 3);
-    let mut publication = common::row(1, "APPEARED");
+    let mut publication = common::row(1, "DESCRIBED");
     publication["files"][0] = serde_json::json!({"basename": "art.png"});
     publication["apparitions"] =
         serde_json::json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
@@ -1691,16 +1689,16 @@ async fn publication_jump_flushes_draft_then_reveals_target_phase_and_scroll_act
 #[tokio::test]
 async fn publication_jump_maps_all_phases_to_the_next_action() {
     let (mut app, store, _root) = options_app();
-    for (phase, expected) in [
-        ("PICKED", Tab::Schedule),
-        ("SCHEDULED", Tab::Describe),
-        ("DESCRIBED", Tab::Publish),
-        ("APPEARED", Tab::Publish),
+    for (phase, delivered, expected) in [
+        ("PICKED", false, Tab::Schedule),
+        ("SCHEDULED", false, Tab::Describe),
+        ("DESCRIBED", false, Tab::Publish),
+        ("DESCRIBED", true, Tab::Publish),
     ] {
         store
             .mutate(|rows| {
                 rows[0]["state"] = serde_json::json!(phase);
-                if phase == "APPEARED" {
+                if delivered {
                     rows[0]["apparitions"][0]["state"] =
                         serde_json::json!("published_or_scheduled");
                 }

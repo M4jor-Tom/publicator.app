@@ -36,7 +36,7 @@ fn automatic(profile: Option<&str>) -> Value {
 /// dates, manual pins and an automatic row whose profile was removed.
 fn reservation(kind: usize, ts: i64) -> Value {
     match kind % 4 {
-        0 => json!({"state": "APPEARED", "submissionTimestamp": ts,
+        0 => json!({"state": "DESCRIBED", "submissionTimestamp": ts,
             "apparitions": [{"platformName": "deviantart", "state": "published_or_scheduled"}]}),
         1 => json!({"state": "SCHEDULED", "apparitionTimestampIfDifferentThanSubmission": ts}),
         2 => json!({"state": "PICKED", "scheduleIsManual": true,
