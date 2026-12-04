@@ -211,9 +211,64 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
         state.row_art(uuid, 90.0),
         text(title).font(style::BOLD),
         text(super::schedule::date_label(state, publication)).font(style::BOLD),
+        text(status_line(state, publication)).color(style::MUTED),
     ]
     .spacing(4)
     .into()
+}
+
+/// One line of per-platform delivery: DA, then SubscribeStar, then others in record order.
+pub fn status_line(state: &App, publication: &Value) -> String {
+    let mut apparitions: Vec<&Value> = publication
+        .get("apparitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    if apparitions.is_empty() {
+        return "No platform selected".into();
+    }
+    apparitions.sort_by_key(
+        |app| match app.get("platformName").and_then(Value::as_str) {
+            Some("deviantart") => 0,
+            Some("subscribestar") => 1,
+            _ => 2,
+        },
+    );
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
+    apparitions
+        .into_iter()
+        .map(|app| platform_status(state, uuid, app))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn platform_status(state: &App, uuid: &str, apparition: &Value) -> String {
+    let name = apparition
+        .get("platformName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let status = if name == "deviantart" {
+        match state
+            .publish_cell_outcome(uuid)
+            .map(|outcome| outcome.state)
+        {
+            Some(PublishCellState::Success) => "sent",
+            Some(PublishCellState::SafeFailed) => "failed",
+            Some(PublishCellState::Unknown) => "unknown",
+            _ => "ready",
+        }
+    } else if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled") {
+        "sent"
+    } else {
+        "ready"
+    };
+    let label = match name {
+        "deviantart" => "DA",
+        "subscribestar" => "SubscribeStar",
+        other => other,
+    };
+    format!("{label}: {status}")
 }
 
 fn platform_cell<'a>(

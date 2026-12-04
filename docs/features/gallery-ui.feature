@@ -101,6 +101,12 @@ Feature: Review artwork in the native gallery
       And DeviantArt and SubscribeStar (selection only) have independent checkboxes operable by keyboard
       And a selection saves across Refresh without submitting anything
 
+    Scenario: See each platform's delivery status
+      When the user views a Publish row
+      Then one line under its date lists each platform it has an apparition for, DA first, then SubscribeStar, then others as stored
+      And each reads "<platform>: <status>" with status sent, ready, failed or unknown, joined by " · "
+      And a row with no apparitions reads "No platform selected"
+
     Scenario: Select or clear an entire platform column
       When the user changes the header checkbox
       Then it reflects none, some, or all editable cells selected and changes only those cells in that column

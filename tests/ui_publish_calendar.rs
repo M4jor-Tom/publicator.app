@@ -17,7 +17,7 @@ use publicator::{
         App, Message, Tab, UiOptions,
         drafts::Field,
         prompt,
-        publish::{SelectionState, selection_state},
+        publish::{SelectionState, selection_state, status_line},
     },
 };
 use std::{
@@ -48,6 +48,35 @@ fn loaded_default_app(f: &common::Fixture, row: serde_json::Value) -> App {
 fn selection_is_partial_when_only_one_pending_cell_is_checked() {
     assert_eq!(selection_state(&[true, false]), SelectionState::Partial);
     assert_eq!(selection_state(&[]), SelectionState::None);
+}
+
+#[test]
+fn status_line_lists_each_platform_da_first_and_tolerates_unknown_platforms() {
+    let f = common::Fixture::new();
+    let mut delivered = common::row(1, "DESCRIBED");
+    delivered["apparitions"] = serde_json::json!([
+        {"platformName":"subscribestar","state":"unpublished"},
+        {"platformName":"deviantart","state":"published_or_scheduled"}
+    ]);
+    let mut historical = common::row(2, "DESCRIBED");
+    historical["apparitions"] = serde_json::json!([
+        {"platformName":"historical-platform","state":"published_or_scheduled"},
+        {"platformName":"pixiv","state":"unpublished"}
+    ]);
+    let rows = vec![delivered, historical, common::row(3, "PICKED")];
+    f.write(serde_json::json!(rows));
+    let (mut app, _) = offline_ui(&f);
+    let _ = app.update(Message::LoadFinished(0, Ok(rows.clone().into())));
+    let statuses: Vec<_> = rows.iter().map(|row| status_line(&app, row)).collect();
+    assert_eq!(
+        statuses,
+        [
+            "DA: sent · SubscribeStar: ready",
+            "historical-platform: sent · pixiv: ready",
+            "No platform selected"
+        ]
+    );
+    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
 }
 
 #[tokio::test]
@@ -897,6 +926,16 @@ done"#,
     let pending = app.publish_cell_outcome(&common::id(3)).unwrap();
     assert_eq!(pending.state, PublishCellState::Unattempted);
     assert!(pending.retryable());
+    let saved = store.read().unwrap();
+    let statuses: Vec<_> = saved.iter().map(|row| status_line(&app, row)).collect();
+    assert_eq!(
+        statuses,
+        [
+            "DA: sent · historical-platform: ready",
+            "DA: failed",
+            "DA: ready"
+        ]
+    );
     assert_eq!(
         store.read().unwrap()[0]["apparitions"][1]["state"],
         "unpublished"
@@ -1026,6 +1065,7 @@ done"#,
             .unwrap()
             .retryable()
     );
+    assert_eq!(status_line(&app, &store.read().unwrap()[0]), "DA: unknown");
     let before_resend = std::fs::read_to_string(&calls).unwrap();
     let blocked = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(!blocked.any(|message| matches!(message, Message::PublishFinished(..))));
