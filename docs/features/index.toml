@@ -40,6 +40,12 @@ tests = ["tests/images.rs", "tests/images_media.rs", "tests/images_fs.rs", "test
 run = "nix run .#ui -- --data-dir DIR"
 verify = "nix develop -c cargo test --locked --test images --test images_media --test images_fs --test prompt_search --test publishing"
 
+[parent-issues]
+code = [".github/workflows/close-parent-issues.yml"]
+tests = ["tests/python/test_close_parent_issues.py"]
+run = "gh run list --workflow close-parent-issues.yml"
+verify = "nix develop -c pytest tests/python/test_close_parent_issues.py -q"
+
 [prompt-mapping]
 code = ["src/prompts.rs", "src/config.rs", "src/ui/prompt.rs", "src/bin/publicator.rs"]
 tests = ["tests/prompts.rs", "tests/prompt_search.rs", "tests/ui_workflow.rs"]

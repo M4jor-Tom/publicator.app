@@ -61,6 +61,8 @@ build in it is cold. The `.githooks` skip `factory/*` branches, because the gate
 runs the same checks; push them without waiting for a quality-gate verdict.
 Job commits and PR titles are Conventional Commits, `<type>[(scope)][!]: <description>`
 (`feat`, `fix`, `refactor`, `test`, `docs`, …); the squash merge keeps the PR title.
+`.github/workflows/close-parent-issues.yml` closes a parent issue when its last
+sub-issue closes, so factory PRs still close only their own issue.
 
 **Seeing the UI.** There is no dev server or browser, and job ports are unused:
 the UI is a native Iced window. Run the `ui_acceptance` fixtures (fake services
