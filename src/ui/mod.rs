@@ -449,6 +449,7 @@ pub struct App {
     local_status_request: u64,
     publish_result: Option<String>,
     publish_diagnostic: Option<String>,
+    publish_skips: Vec<String>,
     publish_cancel: Arc<std::sync::atomic::AtomicBool>,
     publish_active: bool,
     publish_run: u64,
@@ -554,6 +555,7 @@ impl App {
             local_status_request: 0,
             publish_result: None,
             publish_diagnostic: None,
+            publish_skips: Vec::new(),
             publish_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             publish_active: false,
             publish_run: 0,
@@ -643,6 +645,10 @@ impl App {
     }
     pub fn publish_attempts(&self) -> &[AttemptStatus] {
         &self.publish_attempts
+    }
+    /// The `<file> — skipped: <reasons>` lines of the last Publish selected press.
+    pub fn publish_skips(&self) -> &[String] {
+        &self.publish_skips
     }
     pub fn prompt_match(&self, path: &Path) -> Option<&PromptMatch> {
         self.prompt_matches.get(path)
@@ -1023,6 +1029,7 @@ impl App {
             // the invalidated archive once the reload lands) and unsaved custom date inputs.
             self.prompt_matches.clear();
             self.custom_dates.clear();
+            self.publish_skips.clear();
             self.generation_states.retain(|_, state| state.busy());
             if !matches!(self.batch, Some(BatchProgress::Running { .. })) {
                 self.batch = None;
@@ -1993,7 +2000,7 @@ impl App {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .any(pending_deviantart)
+            .any(publish::checked_deviantart)
         {
             Some("No pending registered deliveries selected")
         } else {
@@ -2006,6 +2013,7 @@ impl App {
     }
 
     fn on_publish_selected(&mut self) -> Task<Message> {
+        self.publish_skips.clear();
         if let Some(error) = self.publish_admission_error() {
             self.publish_result = Some(error.to_owned());
             return Task::none();
@@ -2601,10 +2609,9 @@ impl App {
             self.publish_result = Some(error.to_owned());
             return Task::none();
         }
-        let cells = self
-            .publications
-            .as_deref()
-            .unwrap_or_default()
+        let rows = self.publications.as_deref().unwrap_or_default();
+        self.publish_skips = rows.iter().filter_map(publish::skip_line).collect();
+        let cells: Vec<_> = rows
             .iter()
             .filter(|row| pending_deviantart(row))
             .filter_map(|row| {
@@ -2614,6 +2621,12 @@ impl App {
                 })
             })
             .collect();
+        if cells.is_empty() {
+            // Nothing checked is ready: the skip lines alone answer the press.
+            self.publish_result = None;
+            self.publish_diagnostic = None;
+            return Task::none();
+        }
         self.publish_cancel
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.publish_active = true;

@@ -1162,23 +1162,24 @@ async fn explicit_publish_submits_only_sendable_pending_deviantart() {
     let mut delivered = pending_publication(&f, 5);
     delivered["apparitions"][0]["state"] = json!("published_or_scheduled");
     delivered["apparitions"][0]["url"] = json!("https://example.test/already-delivered");
-    f.write(json!([approved, early, unchecked, subscription, delivered]));
+    let mut undated = pending_publication(&f, 6);
+    undated
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    let mut overlong = pending_publication(&f, 7);
+    overlong["title"] = json!("x".repeat(51));
+    f.write(json!([
+        approved,
+        early,
+        unchecked,
+        subscription,
+        delivered,
+        undated,
+        overlong
+    ]));
     let calls = f.path("calls.log");
-    let worker = fake_publisher_worker(
-        &f,
-        &format!(
-            r#"while IFS= read -r line; do
-case "$(printf '%s' "$line" | jq -r .type)" in
-open) echo '{{"protocol":1,"type":"ready"}}' ;;
-submit)
-  echo "$line" >> '{}'
-  printf '%s' "$line" | jq -c '{{protocol:1,type:"scheduled",uuid,attempt_id,url:"https://example.test/new"}}' ;;
-close) exit 0 ;;
-esac
-done"#,
-            calls.display()
-        ),
-    );
+    let worker = recording_publisher_worker(&f, &calls);
     let (mut app, store, init) = publishing_ui_app(&f, &worker);
     common::ui::settle(&mut app, init).await;
     let _ = common::ui::send(
@@ -1203,12 +1204,72 @@ done"#,
         .collect();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0]["uuid"], common::id(1));
+    // `send` settled PublishFinished and its reload; the skip lines outlive both.
+    assert_eq!(
+        app.publish_skips(),
+        [
+            "2.png — skipped: no title, no description",
+            "6.png — skipped: no publication date",
+            "7.png — skipped: title over 50 characters",
+        ]
+    );
     let after = store.read().unwrap();
     assert_eq!(
         after[0]["apparitions"][0]["state"],
         "published_or_scheduled"
     );
     assert_eq!(after[1..], before[1..]);
+}
+
+#[tokio::test]
+async fn publish_with_nothing_ready_lists_skips_without_starting_the_worker() {
+    use serde_json::json;
+
+    let f = publishing_fixture();
+    let mut overlong = pending_publication(&f, 1);
+    overlong["title"] = json!("x".repeat(51));
+    let mut early = common::with_blank_metadata(pending_publication(&f, 2));
+    early
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    f.write(json!([overlong, early]));
+    let calls = f.path("calls.log");
+    let worker = recording_publisher_worker(&f, &calls);
+    let (mut app, _store, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    // An admission refusal ("No pending registered deliveries selected") would leave no lines.
+    let pressed = common::ui::send(&mut app, Message::PublishSelected).await;
+    assert_eq!(
+        app.publish_skips(),
+        [
+            "1.png — skipped: title over 50 characters",
+            "2.png — skipped: no publication date, no title, no description",
+        ]
+    );
+    assert!(!pressed.any(|message| matches!(message, Message::PublishFinished(..))));
+    assert!(!calls.exists());
+    common::ui::send(&mut app, Message::Refresh).await;
+    assert!(app.publish_skips().is_empty());
+}
+
+/// A worker that schedules every submit and appends its job line to `calls`.
+fn recording_publisher_worker(f: &common::Fixture, calls: &Path) -> PathBuf {
+    fake_publisher_worker(
+        f,
+        &format!(
+            r#"while IFS= read -r line; do
+case "$(printf '%s' "$line" | jq -r .type)" in
+open) echo '{{"protocol":1,"type":"ready"}}' ;;
+submit)
+  echo "$line" >> '{}'
+  printf '%s' "$line" | jq -c '{{protocol:1,type:"scheduled",uuid,attempt_id,url:"https://example.test/new"}}' ;;
+close) exit 0 ;;
+esac
+done"#,
+            calls.display()
+        ),
+    )
 }
 
 fn unknown_publisher_worker(f: &common::Fixture) -> PathBuf {

@@ -1,7 +1,8 @@
 use super::{App, Message, style};
 use crate::{
+    model::has_planned_date,
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
-    publishing::{PublishCellOutcome, PublishCellState},
+    publishing::{PublishCellOutcome, PublishCellState, pending_deviantart},
 };
 use iced::{
     Element, Length,
@@ -168,11 +169,63 @@ fn publish_actions<'a>(
     if let Some(result) = &state.publish_result {
         content = content.push(text(result));
     }
+    for skip in &state.publish_skips {
+        content = content.push(text(skip));
+    }
     if let Some(diagnostic) = &state.publish_diagnostic {
         content = content
             .push(text(format!("Worker diagnostic (stderr): {diagnostic}")).color(style::ERROR));
     }
     content
+}
+
+/// Whether the row's DeviantArt target is checked and not yet delivered.
+pub(super) fn checked_deviantart(publication: &Value) -> bool {
+    publication
+        .get("apparitions")
+        .and_then(Value::as_array)
+        .is_some_and(|apps| {
+            apps.iter().any(|a| {
+                a.get("platformName").and_then(Value::as_str) == Some("deviantart")
+                    && a.get("state").and_then(Value::as_str) == Some("unpublished")
+            })
+        })
+}
+
+/// `<file> — skipped: <reasons>` for a checked DeviantArt row that Publish selected does not send.
+pub(super) fn skip_line(publication: &Value) -> Option<String> {
+    if !checked_deviantart(publication) || pending_deviantart(publication) {
+        return None;
+    }
+    let blank = |key| {
+        publication
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+    };
+    let mut reasons = Vec::new();
+    if !has_planned_date(publication) {
+        reasons.push("no publication date");
+    }
+    if blank("title") {
+        reasons.push("no title");
+    }
+    if blank("description") {
+        reasons.push("no description");
+    }
+    if publication["title"]
+        .as_str()
+        .is_some_and(|title| title.chars().count() > 50)
+    {
+        reasons.push("title over 50 characters");
+    }
+    let name = publication
+        .pointer("/files/0/basename")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| publication.get("uuid").and_then(Value::as_str))
+        .unwrap_or_default();
+    Some(format!("{name} — skipped: {}", reasons.join(", ")))
 }
 
 pub(super) enum Delivery<'a> {
