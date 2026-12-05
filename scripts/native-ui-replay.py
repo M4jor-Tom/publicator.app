@@ -66,9 +66,14 @@ class Failure(Exception):
     pass
 
 
+def is_delivered(row):
+    """Mirrors model::has_delivery_success: any apparition is published_or_scheduled."""
+    return any(app.get("state") == "published_or_scheduled" for app in row.get("apparitions", []))
+
+
 def needs_generation(row):
-    """Mirrors model::needs_generation: SCHEDULED with a blank title or description."""
-    return row["state"] == "SCHEDULED" and not (row.get("title", "").strip() and row.get("description", "").strip())
+    """Mirrors model::needs_generation: undelivered with a blank title or description."""
+    return not is_delivered(row) and not (row.get("title", "").strip() and row.get("description", "").strip())
 
 
 def check(condition, message):
@@ -839,16 +844,17 @@ def close_and_wait(app, timeout=WAIT):
     check(code == 0, f"app exited with {code}")
 
 
-def phase_names(app, states, keep=lambda row: True):
-    return [row["files"][0]["basename"] for row in app.rows() if row["state"] in states and keep(row)]
+def basenames(app, keep=lambda row: True):
+    return [row["files"][0]["basename"] for row in app.rows() if keep(row)]
 
 
-TAB_STATES = {"Schedule": ("PICKED", "SCHEDULED"), "Describe": ("SCHEDULED",),
-              "Publish": ("PICKED", "SCHEDULED", "DESCRIBED")}
+# Schedule and Describe list undelivered publications; Publish lists every one.
+TAB_ROWS = {"Schedule": lambda row: not is_delivered(row), "Describe": lambda row: not is_delivered(row),
+            "Publish": lambda row: True}
 
 
 def listed_names(app, tab):
-    return phase_names(app, TAB_STATES[tab])
+    return basenames(app, TAB_ROWS[tab])
 
 
 SMOKE = {"empty": "Schedule", "history": "Publish", "mixed": "Describe", "publish": "Publish"}
@@ -964,12 +970,12 @@ def pick_search_limit_subset_selection_and_delete(ctx):
     search(app)
     jump(app, 0.0)
     img, region, blocks = previews(app, palette, "Pick")
-    # Selection: the card showing image A is the candidate A that becomes PICKED.
+    # Selection: the card showing image A is the candidate A that becomes a publication.
     name, box = blocks[0]
     card = card_of(img, region, name, palette)
     pick_button, delete_button = wide_buttons(img, card)[:2]
     app.click(center(pick_button))
-    wait_until(lambda: name in phase_names(app, ("PICKED",)), f"{name} to be picked")
+    wait_until(lambda: name in basenames(app), f"{name} to be picked")
     app.look(lambda img: tabs(img)[0][1], "Pick to stay open after a pick")
     jump(app, 0.0)
     img, region, blocks = previews(app, palette, "Pick")
@@ -1029,8 +1035,8 @@ def schedule_custom_preset_refresh_and_persistence(ctx):
     check(app.digest() == before, "rendering and scrolling Schedule wrote publications.json")
     jump(app, 0.0)
     img, region, blocks = previews(app, palette, "Schedule")
-    rows = [row for row in app.rows() if row["state"] in ("PICKED", "SCHEDULED")]
-    # Custom wall time in the configured zone (Europe/Paris), on the first picked card.
+    rows = [row for row in app.rows() if not is_delivered(row)]
+    # Custom wall time in the configured zone (Europe/Paris), on the first listed card.
     card = card_of(img, region, expected[0], palette)
     date, time_ = inputs(img, area(card))[:2]
     type_into(app, date, "2031-02-03")
@@ -1166,7 +1172,7 @@ def describe_unicode_debounce_save_failure_retry_and_restart(ctx):
     # Explicit save: Save draft persists before the debounce would.
     card, title, editor = fields()
     type_into(app, title, "Explicit save")
-    app.click(center(wide_buttons(app.shot(), card)[3]))
+    app.click(center(wide_buttons(app.shot(), card)[1]))  # Save draft
     wait_until(lambda: app.row(target["uuid"])["title"] == "Explicit save", "explicit save", 5)
     # Failure keeps the dirty field; Retry save lands it once the store is writable again.
     stored = app.digest()
@@ -1318,18 +1324,18 @@ def describe_batch_progress_per_card_and_summary(ctx):
     check(crop(running, summary) != idle, "no batch summary while running")
 
     second, third = (app.row(uuid) for uuid in batch[1:])
-    check(second["state"] == "DESCRIBED" and needs_generation(third),
+    check(not needs_generation(second) and needs_generation(third),
           "an earlier record not persisted while the batch runs")
     (app.fixture / "local-chat-release").write_text("release")
-    wait_until(lambda: app.row(batch[2])["state"] == "DESCRIBED", "the last record")
+    wait_until(lambda: not needs_generation(app.row(batch[2])), "the last record")
 
     def settled(img):
-        """No card generating, and both described records still listed, labelled Generated,
-        as read-only cards (no inputs) once the last reload lands."""
+        """No card generating, and both generated records still listed, labelled Generated,
+        on editable cards (with inputs) once the last reload lands."""
         region, _ = list_view(img)
         done = [card_of(img, region, name, palette) for name in names[1:]]
         return (not generating(img, region) and all(done)
-                and all(img.stems(TODAY, area(card)) and not inputs(img, area(card)) for card in done)
+                and all(img.stems(TODAY, area(card)) and inputs(img, area(card)) for card in done)
                 and img)
 
     finished = app.look(settled, "no card generating and Generated cards kept until Refresh")
@@ -1374,7 +1380,7 @@ DESCRIPTION_END = "The copper lantern is still burning."
 
 def seed_describe_rows(rows):
     """A long description, a short one, explicit line breaks, and a fourth visual identity."""
-    scheduled = [row for row in rows if row["state"] == "SCHEDULED"]
+    listed = [row for row in rows if not is_delivered(row)]  # Describe's first cards
     descriptions = [
         "Copper light reflects across the quiet harbour. The sky is filled with low grey clouds. "
         "A narrow path follows the water towards a boat tied in the distance.\n" +
@@ -1384,11 +1390,11 @@ def seed_describe_rows(rows):
         "An empty jetty.\nA line of pale rocks leads to the sea.",
         "Light on the hills just before dawn.",
     ]
-    for row, title, description in zip(scheduled, (
+    for row, title, description in zip(listed, (
         "Copper Harbour", "Blue Boat", "Empty Jetty", "Morning Hills",
     ), descriptions):
         row["title"], row["description"] = title, description
-    scheduled[4]["description"] = ""  # a publication thumbnail with no text
+    listed[4]["description"] = ""  # a publication thumbnail with no text
 
 
 def complete_editable_rows(img, palette):
@@ -1398,7 +1404,7 @@ def complete_editable_rows(img, palette):
     return [card for card in stacked(img) or []
             if card[1] > region[1] and card[1] + card[3] < region[3]
             and any(within(box, area(card)) for _, box in blocks)
-            and len(inputs(img, area(card))) == 1 and len(buttons(img, area(card))) == 6]
+            and len(inputs(img, area(card))) == 1 and len(buttons(img, area(card))) == 4]
 
 
 def check_compact_rows(app, palette, root):
@@ -1416,7 +1422,7 @@ def check_compact_rows(app, palette, root):
     img.save(root / "rows-1536x864.png")
 
     # Open, save, collapse and reopen the exact same multiline value without shortening it.
-    target = next(row for row in app.rows() if row["state"] == "SCHEDULED")
+    target = next(row for row in app.rows() if not is_delivered(row))
     name = target["files"][0]["basename"]
     uuid = target["uuid"]
 
@@ -1435,7 +1441,7 @@ def check_compact_rows(app, palette, root):
     prefix = "A spring evening. "
     app.type(prefix)
     card, _ = app.look(expanded, "the edited row")
-    app.click(center(buttons(app.last, area(card))[4]))  # Save draft
+    app.click(center(buttons(app.last, area(card))[2]))  # Save draft
     wait_until(lambda: app.row(uuid)["description"] == prefix + target["description"],
                "complete long Rows draft saved")
     card, _ = app.look(expanded, "the saved row")
@@ -1511,7 +1517,7 @@ def describe_rows_layout_and_batch_order(ctx):
     app.look(batch_first, "the batch's cards first, in batch order, the held one generating").save(
         ctx.root / "rows-running.png")
     (app.fixture / "local-chat-release").write_text("release")
-    wait_until(lambda: app.row(batch[2])["state"] == "DESCRIBED", "the last record")
+    wait_until(lambda: not needs_generation(app.row(batch[2])), "the last record")
     describe_grid(app)
     navigate(app, "Publish")
     navigate(app, "Describe")
@@ -1655,7 +1661,7 @@ def publish_platform_selection_is_not_submission(ctx):
     img = expect([[False, True], [False, True], [False, True], [True, True]], "SubscribeStar column selected")
     check(not publish_controls(img), "selection-only targets enabled Publish selected")
     delivered = app.rows()[-1]
-    check(delivered["state"] == "DESCRIBED" and da(delivered) == da(before[-1]), "delivery changed")
+    check(da(delivered) == da(before[-1]), "delivery changed")
     click_header(2, True)
     expect([[False, False], [False, False], [False, False], [True, False]], "SubscribeStar column cleared")
     check(not app.lines("worker-calls.jsonl"), "selection or reload reached the fake worker")
@@ -1908,7 +1914,7 @@ def expand(app, count, day, index, rgb):
 @story
 def calendar_zone_prompts_overflow_url_and_jumps(ctx):
     """Configured-zone day buckets, exact/nearest/unknown prompts, a long prompt kept inside its
-    growing day, the actual URL opened, and a phase jump that shows its target."""
+    growing day, the actual URL opened, and a jump that shows its target."""
     app = ctx.launch("calendar", size=(1100, 1500))  # a day with its long prompt open fits
     manifest = {e["title"]: e for e in json.loads((app.fixture / "calendar-fixture-manifest.json").read_text())}
     now = datetime.datetime.now(KIRITIMATI)
@@ -1947,8 +1953,8 @@ def calendar_zone_prompts_overflow_url_and_jumps(ctx):
         check(probe(img, days[0]), f"no {kind} prompt state inside day 1")
         app.click(center(chips(img, days[0])[kinds.index(kind)]))
         app.look(lambda img: not artwork(img, manifest[first[kinds.index(kind)]]["rgb"]), f"the {kind} event to close")
-    # Phase jump: open the DESCRIBED target; Publish shows it first, on screen and marked.
-    target = manifest["Calendar jump target DESCRIBED"]
+    # Jump: open the complete, dated pending target; Publish shows it first, on screen and marked.
+    target = manifest["Calendar jump target pending"]
     day = datetime.datetime.fromtimestamp(target["timestamp"], KIRITIMATI).day
     img, days = expand(app, count, day, day_events(app, day, now).index(target["title"]), target["rgb"])
     app.click(center(buttons(img, area(days[day - 1]), 40)[-1]))  # Open publication
@@ -1999,7 +2005,8 @@ def calendar_plans_and_delivery_frames(ctx):
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
     img.save(ctx.root / "expanded-plan.png")
     app.click(center(actions[0]))
-    app.look(lambda img: tabs(img)[1][1], "Schedule to open from the plan")
+    # Dated with complete metadata, the plan lacks nothing: Publish opens.
+    app.look(lambda img: tabs(img)[3][1], "Publish to open from the plan")
     check(app.json_path.read_bytes() == before, "navigating from the plan changed publications.json")
     close_and_wait(app)
     check(app.json_path.read_bytes() == before, "closing the fixture changed publications.json")
@@ -2161,8 +2168,8 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
     # Keep the description taller than one viewport so the end needs another keypress.
     app.resize(1100, 930)
     jump(app, 0)
-    scheduled = [row for row in app.rows() if row["state"] == "SCHEDULED"]
-    name, blank = (scheduled[i]["files"][0]["basename"] for i in (0, 4))
+    listed = [row for row in app.rows() if not is_delivered(row)]
+    name, blank = (listed[i]["files"][0]["basename"] for i in (0, 4))
     _, _, blocks = previews(app, palette, "Describe top")
     digest = app.digest()
     read_viewer_description(app, palette, dict(blocks)[name], name, ctx.root)
@@ -2201,7 +2208,7 @@ def every_visible_card_loads_its_own_image(ctx):
             for fraction in (1.0, 0.45, 0.0, 0.8):
                 what = f"{tab} at {size} {fraction:.0%}"
                 jump(app, fraction)
-                expected = listed_names(app, tab) if tab in TAB_STATES else None
+                expected = listed_names(app, tab) if tab in TAB_ROWS else None
                 img, region, blocks = previews(app, palette, what, order=expected)
                 if expected is not None:
                     assert_order(blocks, expected, tab)

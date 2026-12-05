@@ -2,7 +2,7 @@ use crate::{
     application::Application,
     error::{Error, Result},
     images::prepare_upload,
-    model::{Phase, phase},
+    model::{has_planned_date, metadata_complete},
     publish_journal::{self, PublishJournal},
     publish_protocol::{PublishJob, ScheduleParts, SessionOpen, WorkerCommand, WorkerEvent},
     scheduling,
@@ -662,7 +662,7 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
         if uuids.is_some_and(|ids| !ids.iter().any(|id| id == uuid)) {
             continue;
         }
-        if pending_deviantart(row)? {
+        if pending_deviantart(row) {
             selected.push(row);
         }
     }
@@ -678,8 +678,10 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
     }
     Ok(selected)
 }
-pub(crate) fn pending_deviantart(row: &Value) -> Result<bool> {
-    Ok(phase(row)? == Phase::Described
+/// A pending DeviantArt target that is sendable: complete metadata and a planned date.
+pub(crate) fn pending_deviantart(row: &Value) -> bool {
+    metadata_complete(row)
+        && has_planned_date(row)
         && row
             .get("apparitions")
             .and_then(Value::as_array)
@@ -688,7 +690,7 @@ pub(crate) fn pending_deviantart(row: &Value) -> Result<bool> {
                     a.get("platformName").and_then(Value::as_str) == Some("deviantart")
                         && a.get("state").and_then(Value::as_str) == Some("unpublished")
                 })
-            }))
+            })
 }
 
 fn make_job(
@@ -933,7 +935,6 @@ pub(crate) mod timeout_tests {
             let hash = crate::images::file_sha512(&image).unwrap();
             rows.push(json!({
                 "uuid": format!("00000000-0000-4000-8000-{n:012}"),
-                "state": "DESCRIBED",
                 "title": "Title",
                 "description": description,
                 "submissionTimestamp": 1_700_002_800,

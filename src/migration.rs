@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, validate_publications},
     error::{Error, Result},
-    model::{Publications, deliveries_complete, has_delivery_success},
+    model::Publications,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -14,32 +14,6 @@ const OLD_MARKER: &str = "[[PUBLICATOR:TODO_GENERATE]]";
 fn is_http_url(value: &str) -> bool {
     url::Url::parse(value)
         .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
-fn inferred_state(row: &Value) -> String {
-    if let Some(state) = row.get("state").and_then(Value::as_str)
-        && matches!(state, "PICKED" | "SCHEDULED" | "DESCRIBED")
-    {
-        return state.to_owned();
-    }
-    if deliveries_complete(row) {
-        return "DESCRIBED".into();
-    }
-    let complete = ["title", "description"].iter().all(|key| {
-        row.get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    });
-    let dated = row.get(OLD_DATE).is_some();
-    // A partial delivery has left the editable stages, as publishing records it.
-    if complete && (dated || has_delivery_success(row)) {
-        "DESCRIBED"
-    } else if dated {
-        "SCHEDULED"
-    } else {
-        "PICKED"
-    }
-    .into()
 }
 
 /// Convert legacy publication documents without mutating the caller's snapshot.
@@ -130,10 +104,7 @@ fn migrate_row(row: &mut Value, recovered: &HashMap<String, String>) -> Result<(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let new_draft = matches!(
-        row.get("state").and_then(Value::as_str),
-        Some("PICKED" | "SCHEDULED")
-    ) && row.get("title").is_some()
+    let new_draft = row.get("title").is_some()
         && !apps
             .iter()
             .any(|app| app.get(OLD_TITLE).is_some() || app.get(OLD_DATE).is_some());
@@ -158,10 +129,6 @@ fn migrate_row(row: &mut Value, recovered: &HashMap<String, String>) -> Result<(
         .entry("description")
         .or_insert_with(|| Value::String(String::new()));
     blank_old_markers(object);
-    let state = inferred_state(row);
-    row.as_object_mut()
-        .unwrap()
-        .insert("state".into(), Value::String(state));
     Ok(())
 }
 

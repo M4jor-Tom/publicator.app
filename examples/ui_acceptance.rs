@@ -105,27 +105,46 @@ fn image(path: &Path, color: [u8; 3]) {
         .expect("write disposable image fixture");
 }
 
-fn row(uuid: u64, state: &str, color: [u8; 3], dir: &Path) -> Value {
+/// A row with complete metadata, an automatic date suggestion and no platform; `blank`,
+/// `pinned` and `pending` adjust it.
+fn row(uuid: u64, color: [u8; 3], dir: &Path) -> Value {
     let name = format!("{uuid}.png");
     let path = dir.join(&name);
     image(&path, color);
     json!({
         "uuid": format!("00000000-0000-4000-8000-{uuid:012}"),
-        "state": state,
-        "title": if state == "SCHEDULED" { "" } else { "Fixture title" },
-        "description": if state == "SCHEDULED" { "" } else { "Fixture description" },
+        "title": "Fixture title",
+        "description": "Fixture description",
         "submissionTimestamp": 1_700_000_000,
         "apparitionTimestampIfDifferentThanSubmission": 1_700_002_800 + uuid as i64 * 86400,
         "files": [{"basename": name, "sha512sum": publicator::images::file_sha512(&path).unwrap()}],
-        "apparitions": if state == "DESCRIBED" {
-            json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}])
-        } else { json!([]) }
+        "apparitions": []
     })
 }
 
-/// A DESCRIBED row whose DeviantArt delivery already succeeded.
+/// `row` awaiting metadata: a blank title and description.
+fn blank(mut row: Value) -> Value {
+    row["title"] = json!("");
+    row["description"] = json!("");
+    row
+}
+
+/// `row` whose date the user kept: repacking does not move it.
+fn pinned(mut row: Value) -> Value {
+    row["scheduleIsManual"] = json!(true);
+    row
+}
+
+/// `row` with a pending DeviantArt target; complete and dated, it is sendable.
+fn pending(mut row: Value) -> Value {
+    row["apparitions"] =
+        json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}]);
+    pinned(row)
+}
+
+/// A dated row whose DeviantArt delivery already succeeded.
 fn delivered(uuid: u64, color: [u8; 3], dir: &Path) -> Value {
-    let mut row = row(uuid, "DESCRIBED", color, dir);
+    let mut row = pending(row(uuid, color, dir));
     row["apparitions"] = json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/fixture/{uuid}"}]);
     row
 }
@@ -135,19 +154,17 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
         "empty" => Vec::new(),
         "history" => vec![delivered(1, [80, 140, 210], dir)],
         "publish-selection" => {
-            let mut picked = row(20, "PICKED", [220, 80, 80], dir);
-            picked["title"] = json!("");
-            picked["description"] = json!("");
+            let mut picked = blank(row(20, [220, 80, 80], dir));
             picked["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
             vec![
                 picked,
-                row(21, "SCHEDULED", [80, 180, 110], dir),
-                row(22, "DESCRIBED", [100, 100, 220], dir),
+                pinned(blank(row(21, [80, 180, 110], dir))),
+                pending(row(22, [100, 100, 220], dir)),
                 delivered(23, [220, 180, 50], dir),
             ]
         }
         "publish" => {
-            let mut history = row(22, "DESCRIBED", [220, 180, 50], dir);
+            let mut history = pending(row(22, [220, 180, 50], dir));
             history["apparitions"] = json!([
                 {
                     "platformName": "deviantart",
@@ -157,8 +174,8 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
                 {"platformName": "historical-platform", "state": "unpublished"}
             ]);
             vec![
-                row(20, "DESCRIBED", [100, 100, 220], dir),
-                row(21, "DESCRIBED", [150, 100, 30], dir),
+                pending(row(20, [100, 100, 220], dir)),
+                pending(row(21, [150, 100, 30], dir)),
                 history,
             ]
         }
@@ -174,12 +191,12 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
                 image(&dir.join(name), color);
             }
             vec![
-                row(10, "PICKED", [220, 80, 80], dir),
-                row(11, "SCHEDULED", [80, 180, 110], dir),
-                row(12, "DESCRIBED", [100, 100, 220], dir),
+                row(10, [220, 80, 80], dir),
+                pinned(blank(row(11, [80, 180, 110], dir))),
+                pending(row(12, [100, 100, 220], dir)),
                 delivered(13, [220, 180, 50], dir),
-                row(14, "DESCRIBED", [150, 100, 30], dir),
-                row(15, "SCHEDULED", [60, 30, 190], dir),
+                pending(row(14, [150, 100, 30], dir)),
+                pinned(blank(row(15, [60, 30, 190], dir))),
             ]
         }
         _ => usage(),
@@ -289,21 +306,24 @@ fn gallery_fixture(dir: &Path) -> (Vec<Value>, Config) {
         manifest.push(json!({"basename": name, "rgb": color}));
     }
     let mut rows = Vec::new();
-    for (state, count) in [
-        ("PICKED", 12),
-        ("SCHEDULED", GALLERY_CARDS),
-        ("DESCRIBED", GALLERY_CARDS),
+    // Rows awaiting metadata come first, so Describe opens on them; Schedule and Describe list
+    // every undelivered row.
+    for (kind, count) in [
+        ("undescribed", GALLERY_CARDS),
+        ("suggested", 12),
+        ("pending", GALLERY_CARDS),
         ("delivered", 4),
     ] {
         for _ in 0..count {
             let color = gallery_color(manifest.len());
             let uuid = 20_000 + rows.len() as u64;
-            let mut row = if state == "delivered" {
-                delivered(uuid, color, &art)
-            } else {
-                row(uuid, state, color, &art)
+            let mut row = match kind {
+                "undescribed" => pinned(row(uuid, color, &art)),
+                "suggested" => row(uuid, color, &art),
+                "pending" => pending(row(uuid, color, &art)),
+                _ => delivered(uuid, color, &art),
             };
-            gallery_metadata(&mut row, rows.len());
+            gallery_metadata(&mut row, rows.len(), kind == "undescribed");
             manifest.push(json!({"basename": row["files"][0]["basename"], "rgb": color}));
             rows.push(row);
         }
@@ -343,10 +363,11 @@ fn gallery_color(index: usize) -> [u8; 3] {
     ]
 }
 
-/// Odd SCHEDULED rows keep blank metadata; even rows carry long Unicode, newlines and literal markup
-/// (titles stay within the 50-character limit) and plural publish options.
-fn gallery_metadata(row: &mut Value, index: usize) {
-    if row["state"] == "SCHEDULED" && index % 2 == 1 {
+/// Odd `undescribed` rows get blank metadata; the rest carry long Unicode, newlines and literal
+/// markup (titles stay within the 50-character limit) and plural publish options.
+fn gallery_metadata(row: &mut Value, index: usize, undescribed: bool) {
+    if undescribed && index % 2 == 1 {
+        *row = blank(row.take());
         return;
     }
     row["title"] = json!(format!("Gallery {index:03} <b>雪</b> & ünïcödé"));
@@ -354,7 +375,7 @@ fn gallery_metadata(row: &mut Value, index: usize) {
         "Line one of {index} — 雪の夜 <i>not markup</i> &amp; **not bold**\nLine two keeps\ttabs and [brackets](not-a-link)\n\nLine four after a blank line — {}",
         "long text ".repeat(12)
     ));
-    if row["state"] == "DESCRIBED" {
+    if row["apparitions"][0]["platformName"] == "deviantart" {
         row["apparitions"][0]["tiers"] = json!(["Fixture Basic", "Fixture Premium"]);
         row["apparitions"][0]["galleries"] = json!(["Fixture Gallery B"]);
     }
@@ -414,24 +435,20 @@ fn calendar_fixture(dir: &Path) -> (Vec<Value>, Config) {
         calendar_history(&history, &identities, current_month, zone, color_index);
 
     let current_day = local_now.date_naive();
-    for (state, name, apparitions) in [
+    for (name, apparitions) in [
         (
-            "PICKED",
-            "PICKED",
+            "historical",
             json!([{"platformName":"historical-picked","state":"unpublished"}]),
         ),
         (
-            "SCHEDULED",
-            "SCHEDULED",
+            "undescribed",
             json!([{"platformName":"historical-scheduled","state":"unpublished"}]),
         ),
         (
-            "DESCRIBED",
-            "DESCRIBED",
+            "pending",
             json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}]),
         ),
         (
-            "DESCRIBED",
             "delivered",
             json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/calendar-jump-delivered"}]),
         ),
@@ -443,22 +460,18 @@ fn calendar_fixture(dir: &Path) -> (Vec<Value>, Config) {
         let path = history.join(&basename);
         image(&path, color);
         let title = format!("Calendar jump target {name}");
-        rows.push(calendar_publication(
-            uuid,
-            state,
-            &title,
-            timestamp,
-            &basename,
-            Some(&path),
-            apparitions,
-        ));
+        let mut row =
+            calendar_publication(uuid, &title, timestamp, &basename, Some(&path), apparitions);
+        if name == "undescribed" {
+            row = blank(row);
+        }
+        rows.push(row);
         manifest.push(json!({"uuid":format!("00000000-0000-4000-8000-{uuid:012}"),"title":title,"basename":basename,"rgb":color,"timestamp":timestamp,"prompt":"unmatched"}));
         uuid += 1;
     }
     let missing_timestamp = fixture_timestamp(zone, current_day, 19, 0);
     rows.push(calendar_publication(
         uuid,
-        "DESCRIBED",
         "Missing artwork historical event",
         missing_timestamp,
         "missing-calendar-art.png",
@@ -497,19 +510,18 @@ fn calendar_plans_fixture(art: &Path) -> (Vec<Value>, Config) {
         {"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/confirmed"}
     ]);
     let rows = [
-        ("DESCRIBED", "Past deliveries", past, 12, mixed.clone()),
-        ("PICKED", "Future plan", future, 11, json!([])),
-        ("DESCRIBED", "Future deliveries", future, 12, mixed),
+        ("Past deliveries", past, 12, mixed.clone()),
+        ("Future plan", future, 11, json!([])),
+        ("Future deliveries", future, 12, mixed),
     ]
     .into_iter()
     .enumerate()
-    .map(|(index, (state, title, day, hour, apparitions))| {
+    .map(|(index, (title, day, hour, apparitions))| {
         let basename = format!("plan-fixture-{index}.png");
         let path = art.join(&basename);
         image(&path, fixture_color(index));
         calendar_publication(
             index as u64 + 1,
-            state,
             title,
             fixture_timestamp(zone, day, hour, 0),
             &basename,
@@ -561,7 +573,6 @@ fn calendar_history(
                 calendar_history_label(months_back == 0 && branch_index == 0, branch, uuid);
             rows.push(calendar_publication(
                 uuid,
-                "DESCRIBED",
                 &title,
                 timestamp,
                 &basename,
@@ -581,7 +592,6 @@ fn calendar_history(
         let title = format!("Calendar later-month event {uuid}");
         rows.push(calendar_publication(
             uuid,
-            "DESCRIBED",
             &title,
             timestamp,
             &basename,
@@ -633,9 +643,9 @@ fn fixture_timestamp(zone: chrono_tz::Tz, date: chrono::NaiveDate, hour: u32, mi
         .timestamp()
 }
 
+/// A complete row pinned at `timestamp`.
 fn calendar_publication(
     uuid: u64,
-    state: &str,
     title: &str,
     timestamp: i64,
     basename: &str,
@@ -644,9 +654,9 @@ fn calendar_publication(
 ) -> Value {
     json!({
         "uuid": format!("00000000-0000-4000-8000-{uuid:012}"),
-        "state": state,
-        "title": if state == "SCHEDULED" { "" } else { title },
-        "description": if state == "SCHEDULED" { "" } else { "Fixture description" },
+        "title": title,
+        "description": "Fixture description",
+        "scheduleIsManual": true,
         "submissionTimestamp": timestamp - 86400,
         "apparitionTimestampIfDifferentThanSubmission": timestamp,
         "files": [{"basename": basename, "sha512sum": path.map(|path| publicator::images::file_sha512(path).unwrap()).unwrap_or_else(|| "0".repeat(128))}],
@@ -1047,11 +1057,8 @@ mod tests {
             })
             .unwrap();
         let saved = store.read().unwrap();
-        let scheduled = saved
-            .iter()
-            .find(|row| row["state"] == "SCHEDULED")
-            .unwrap();
-        assert_eq!(scheduled["apparitions"][0]["state"], "unpublished");
+        let undescribed = saved.iter().find(|row| row["title"] == "").unwrap();
+        assert_eq!(undescribed["apparitions"][0]["state"], "unpublished");
         let events = publicator::calendar::timeline(&saved).unwrap();
         assert!(events.len() >= 31);
         assert!(

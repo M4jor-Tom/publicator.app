@@ -82,7 +82,7 @@ fn default_search_selects_every_configured_publicable_directory() {
 
 #[test]
 fn schedule_view_does_not_rewrite_custom_manual_date_without_profile() {
-    let mut publication = common::row(1, "PICKED");
+    let mut publication = common::row(1);
     publication["apparitionTimestampIfDifferentThanSubmission"] =
         json!(common::epoch("2027-01-15T09:00:00Z"));
     publication["scheduleIsManual"] = json!(true);
@@ -99,7 +99,7 @@ fn schedule_view_does_not_rewrite_custom_manual_date_without_profile() {
 
 #[tokio::test]
 async fn custom_date_ui_operation_persists_exact_wall_input_without_profile() {
-    let (mut app, _application, store, _root) = app_with_rows(json!([common::row(1, "PICKED")]));
+    let (mut app, _application, store, _root) = app_with_rows(json!([common::row(1)]));
     let uuid = common::id(1);
     let _ = app.update(Message::CustomDate {
         uuid: uuid.clone(),
@@ -138,7 +138,7 @@ per_slot = 1"#,
         ..Config::default()
     };
     let store = Arc::new(publicator::store::Store::new(paths, config).unwrap());
-    let row = common::row(1, "PICKED");
+    let row = common::row(1);
     std::fs::write(
         &store.paths().json,
         serde_json::to_vec(&json!([row])).unwrap(),
@@ -186,7 +186,6 @@ async fn pick_dispatch_persists_candidate_before_refreshing_phase() {
     let _ = app.update(completion);
     let rows = store.read().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["state"], "PICKED");
     assert_eq!(app.current_tab(), publicator::ui::Tab::Pick);
 }
 
@@ -253,24 +252,16 @@ fn confirmed_deletion_uses_current_candidate_authorization() {
 }
 
 #[test]
-fn unavailable_suggestion_cannot_be_approved_and_frozen_schedule_cannot_be_edited() {
-    let (_app, _application, store, _root) = app_with_rows(json!([
-        common::row(1, "PICKED"),
-        common::row(2, "SCHEDULED")
-    ]));
+fn delivered_schedule_cannot_be_edited() {
+    let mut delivered = common::row(1);
+    delivered["apparitions"] =
+        json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
+    let (_app, _application, store, _root) = app_with_rows(json!([delivered]));
     let before = std::fs::read(&store.paths().json).unwrap();
-    assert!(
-        workflow::approve_date(
-            &store,
-            &common::id(1),
-            common::epoch("2026-12-01T00:00:00Z")
-        )
-        .is_err()
-    );
     assert!(
         workflow::edit_date(
             &store,
-            &common::id(2),
+            &common::id(1),
             DateEdit::Custom("2027-01-01T19:30".into()),
             common::epoch("2026-12-01T00:00:00Z")
         )
@@ -295,10 +286,8 @@ fn zero_search_limit_returns_no_candidates() {
 
 #[tokio::test]
 async fn confirmed_tile_deletion_removes_the_publication_and_its_draft() {
-    let (mut app, _application, store, _root) = app_with_rows(json!([
-        common::row(1, "SCHEDULED"),
-        common::row(2, "PICKED")
-    ]));
+    let (mut app, _application, store, _root) =
+        app_with_rows(json!([common::row(1), common::row(2)]));
     let uuid = common::id(1);
     let _ = app.update(Message::Edited {
         uuid: uuid.clone(),

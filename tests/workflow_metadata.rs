@@ -1,11 +1,12 @@
 mod common;
 use common::{Fixture, id, row};
 use publicator::{
-    model::{Phase, phase},
+    error::Error,
+    model::metadata_complete,
     store::Store,
     workflow::{
-        Metadata, MetadataPatch, approve_metadata, merge_generated_blanks, return_to_metadata,
-        save_generated_pair, save_metadata,
+        DateEdit, Metadata, MetadataPatch, edit_date, merge_generated_blanks, save_generated_pair,
+        save_metadata,
     },
 };
 use serde_json::json;
@@ -18,9 +19,9 @@ fn merge(store: &Store, pair: &Metadata) -> publicator::error::Result<()> {
 }
 
 #[test]
-fn metadata_draft_does_not_approve_until_explicit_approval() {
+fn metadata_saves_without_any_approval_step() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     save_metadata(
         &f.store,
         &id(1),
@@ -31,19 +32,90 @@ fn metadata_draft_does_not_approve_until_explicit_approval() {
     )
     .unwrap();
     let saved = f.store.read().unwrap();
-    assert_eq!(saved[0]["state"], "SCHEDULED");
     assert_eq!(saved[0]["title"], "Draft");
-    approve_metadata(&f.store, &id(1)).unwrap();
-    assert_eq!(
-        phase(&f.store.read().unwrap()[0]).unwrap(),
-        Phase::Described
-    );
+    assert_eq!(saved[0]["description"], "Details");
+    assert!(saved[0].get("state").is_none());
 }
 
 #[test]
-fn generated_pair_advances_only_with_complete_valid_metadata() {
+fn date_title_and_description_save_in_any_order_without_approval() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
+    let date = |ts| edit_date(&f.store, &id(1), DateEdit::Epoch(ts), 1_700_000_000);
+    let save = |title: Option<&str>, description: Option<&str>| {
+        save_metadata(
+            &f.store,
+            &id(1),
+            &MetadataPatch {
+                title: title.map(str::to_owned),
+                description: description.map(str::to_owned),
+            },
+        )
+    };
+    date(1_800_000_000).unwrap();
+    assert_eq!(
+        f.read()[0]["apparitionTimestampIfDifferentThanSubmission"],
+        1_800_000_000
+    );
+    save(Some("First title"), None).unwrap();
+    assert_eq!(f.read()[0]["title"], "First title");
+    save(None, Some("First description")).unwrap();
+    assert_eq!(f.read()[0]["description"], "First description");
+    date(1_900_000_000).unwrap();
+    let saved = &f.read()[0];
+    assert_eq!(
+        saved["apparitionTimestampIfDifferentThanSubmission"],
+        1_900_000_000
+    );
+    assert_eq!(saved["title"], "First title");
+    assert_eq!(saved["description"], "First description");
+    assert!(saved.get("state").is_none());
+}
+
+#[test]
+fn title_description_and_date_are_locked_after_delivery() {
+    let f = Fixture::new();
+    let mut publication = common::dated(row(1));
+    publication["apparitions"] = json!([
+        {"platformName":"deviantart","state":"published_or_scheduled"},
+        {"platformName":"subscribestar","state":"unpublished"}
+    ]);
+    f.write(json!([publication]));
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    let pair = Metadata {
+        title: "Changed".into(),
+        description: "Changed".into(),
+    };
+    for result in [
+        save_metadata(
+            &f.store,
+            &id(1),
+            &MetadataPatch {
+                title: Some("Changed".into()),
+                description: None,
+            },
+        ),
+        edit_date(
+            &f.store,
+            &id(1),
+            DateEdit::Epoch(1_900_000_000),
+            1_700_000_000,
+        ),
+        save_generated_pair(&f.store, &id(1), &row_pair(), &pair),
+        merge_generated_blanks(&f.store, &id(1), &row_pair(), &pair),
+    ] {
+        assert!(
+            matches!(&result, Err(Error::InvalidState(message)) if message.contains("locked after delivery")),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+    }
+}
+
+#[test]
+fn generated_pair_saves_complete_valid_metadata() {
+    let f = Fixture::new();
+    f.write(json!([row(1)]));
     let pair = Metadata {
         title: "A title".into(),
         description: "A description".into(),
@@ -51,37 +123,32 @@ fn generated_pair_advances_only_with_complete_valid_metadata() {
     save_generated_pair(&f.store, &id(1), &row_pair(), &pair).unwrap();
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "A title");
-    assert_eq!(phase(&saved[0]).unwrap(), Phase::Described);
-}
-
-#[test]
-fn blank_metadata_blocks_approval() {
-    for (title, description) in [("", "Description"), ("Title", " \n ")] {
-        let f = Fixture::new();
-        let mut publication = row(1, "SCHEDULED");
-        publication["title"] = json!(title);
-        publication["description"] = json!(description);
-        f.write(json!([publication]));
-        assert!(approve_metadata(&f.store, &id(1)).is_err());
-        assert_eq!(f.store.read().unwrap()[0]["state"], "SCHEDULED");
-    }
+    assert_eq!(saved[0]["description"], "A description");
 }
 
 #[test]
 fn title_limit_counts_unicode_characters_not_utf8_bytes() {
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("é".repeat(50));
     publication["description"] = json!("Description");
     f.write(json!([publication]));
-    approve_metadata(&f.store, &id(1)).unwrap();
+    assert!(metadata_complete(&f.store.read().unwrap()[0]));
+    save_metadata(
+        &f.store,
+        &id(1),
+        &MetadataPatch {
+            title: Some("é".repeat(50)),
+            description: None,
+        },
+    )
+    .unwrap();
 
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("é".repeat(51));
     f.write(json!([publication]));
-    assert!(approve_metadata(&f.store, &id(1)).is_err());
-    assert_eq!(f.store.read().unwrap()[0]["state"], "SCHEDULED");
+    assert!(!metadata_complete(&f.store.read().unwrap()[0]));
     let before = std::fs::read(&f.store.paths().json).unwrap();
     assert!(
         save_metadata(
@@ -98,9 +165,9 @@ fn title_limit_counts_unicode_characters_not_utf8_bytes() {
 }
 
 #[test]
-fn text_embedding_the_old_marker_is_ordinary_and_can_be_approved() {
+fn text_embedding_the_old_marker_is_ordinary_complete_metadata() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     save_metadata(
         &f.store,
         &id(1),
@@ -112,15 +179,13 @@ fn text_embedding_the_old_marker_is_ordinary_and_can_be_approved() {
     .unwrap();
     let saved = &f.store.read().unwrap()[0];
     assert_eq!(saved["title"], "[[PUBLICATOR:TODO_GENERATE]] embedded");
-    assert_eq!(saved["state"], "SCHEDULED");
-    approve_metadata(&f.store, &id(1)).unwrap();
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
+    assert!(metadata_complete(saved));
 }
 
 #[test]
-fn batch_fills_only_the_blank_field_of_a_partial_draft_and_approves_it() {
+fn batch_fills_only_the_blank_field_of_a_partial_draft() {
     let f = Fixture::new();
-    let mut p = row(1, "SCHEDULED");
+    let mut p = row(1);
     p["title"] = "Manual".into();
     p["description"] = "".into();
     f.write(json!([p]));
@@ -134,13 +199,12 @@ fn batch_fills_only_the_blank_field_of_a_partial_draft_and_approves_it() {
     .unwrap();
     assert_eq!(f.read()[0]["title"], "Manual");
     assert_eq!(f.read()[0]["description"], "Story");
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
 }
 
 #[test]
 fn generated_title_preserves_a_manual_description() {
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("");
     publication["description"] = json!("Manual description");
     f.write(json!([publication]));
@@ -155,13 +219,12 @@ fn generated_title_preserves_a_manual_description() {
     let saved = f.read();
     assert_eq!(saved[0]["title"], "Generated");
     assert_eq!(saved[0]["description"], "Manual description");
-    assert_eq!(saved[0]["state"], "DESCRIBED");
 }
 
 #[test]
 fn batch_merge_skips_a_complete_manual_draft() {
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("Manual title");
     publication["description"] = json!("Manual description");
     f.write(json!([publication]));
@@ -176,15 +239,14 @@ fn batch_merge_skips_a_complete_manual_draft() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "Manual title");
     assert_eq!(saved[0]["description"], "Manual description");
-    assert_eq!(saved[0]["state"], "SCHEDULED");
 }
 
 #[test]
-fn merging_both_blank_fields_with_valid_pair_advances_to_described() {
+fn merging_both_blank_fields_with_valid_pair_fills_both() {
     // A whitespace-only field counts as blank.
     for title in ["", " \n "] {
         let f = Fixture::new();
-        let mut publication = common::with_blank_metadata(row(1, "SCHEDULED"));
+        let mut publication = common::with_blank_metadata(row(1));
         publication["title"] = json!(title);
         f.write(json!([publication]));
         merge(
@@ -198,19 +260,12 @@ fn merging_both_blank_fields_with_valid_pair_advances_to_described() {
         let saved = f.store.read().unwrap();
         assert_eq!(saved[0]["title"], "AI title");
         assert_eq!(saved[0]["description"], "AI description");
-        assert_eq!(saved[0]["state"], "DESCRIBED");
-        let before_reapproval = std::fs::read(&f.store.paths().json).unwrap();
-        assert!(approve_metadata(&f.store, &id(1)).is_err());
-        assert_eq!(
-            std::fs::read(&f.store.paths().json).unwrap(),
-            before_reapproval
-        );
     }
 }
 
 fn merge_after_manual_edit(pair: Metadata, patch: MetadataPatch) -> Fixture {
     let f = Fixture::new();
-    f.write(json!([common::with_blank_metadata(row(1, "SCHEDULED"))]));
+    f.write(json!([common::with_blank_metadata(row(1))]));
     let snapshot = Metadata::of(&f.read()[0]);
     let started = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -245,7 +300,6 @@ fn provider_result_merges_only_fields_still_blank_after_concurrent_edit() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "New manual title");
     assert_eq!(saved[0]["description"], "AI description");
-    assert_eq!(saved[0]["state"], "DESCRIBED");
 }
 
 #[test]
@@ -263,11 +317,10 @@ fn provider_result_preserves_a_newer_manual_description_and_generates_title() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "AI title");
     assert_eq!(saved[0]["description"], "Concurrent draft");
-    assert_eq!(saved[0]["state"], "DESCRIBED");
 }
 
 #[test]
-fn blocked_stale_provider_result_does_not_approve_manual_edits() {
+fn stale_provider_result_keeps_manual_edits() {
     let f = merge_after_manual_edit(
         Metadata {
             title: "Stale AI title".into(),
@@ -281,51 +334,12 @@ fn blocked_stale_provider_result_does_not_approve_manual_edits() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "New manual title");
     assert_eq!(saved[0]["description"], "New manual description");
-    assert_eq!(saved[0]["state"], "SCHEDULED");
 }
 
 #[test]
-fn returning_to_metadata_and_editing_are_forbidden_after_delivery() {
+fn invalid_generated_pair_does_not_partially_overwrite() {
     let f = Fixture::new();
-    let mut publication = row(1, "DESCRIBED");
-    publication["apparitions"] =
-        json!([{"platformName":"old-platform","state":"published_or_scheduled"}]);
-    f.write(json!([publication]));
-    assert!(return_to_metadata(&f.store, &id(1)).is_err());
-    assert!(
-        save_metadata(
-            &f.store,
-            &id(1),
-            &MetadataPatch {
-                title: Some("Changed".into()),
-                description: None
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(f.store.read().unwrap()[0]["title"], "Title");
-}
-
-#[test]
-fn return_to_metadata_preserves_draft_for_correction_and_reapproval() {
-    let f = Fixture::new();
-    let mut publication = row(1, "DESCRIBED");
-    publication["title"] = json!("Keep title");
-    publication["description"] = json!("Keep description");
-    f.write(json!([publication]));
-    return_to_metadata(&f.store, &id(1)).unwrap();
-    let saved = f.store.read().unwrap();
-    assert_eq!(saved[0]["state"], "SCHEDULED");
-    assert_eq!(saved[0]["title"], "Keep title");
-    assert_eq!(saved[0]["description"], "Keep description");
-    approve_metadata(&f.store, &id(1)).unwrap();
-    assert_eq!(f.store.read().unwrap()[0]["state"], "DESCRIBED");
-}
-
-#[test]
-fn invalid_generated_pair_does_not_advance_or_partially_overwrite() {
-    let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("Manual title");
     publication["description"] = json!("");
     f.write(json!([publication]));
@@ -342,13 +356,12 @@ fn invalid_generated_pair_does_not_advance_or_partially_overwrite() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "Manual title");
     assert_eq!(saved[0]["description"], "");
-    assert_eq!(saved[0]["state"], "SCHEDULED");
 }
 
 #[test]
-fn metadata_patch_preserves_omitted_field_and_requires_scheduled_state() {
+fn metadata_patch_preserves_omitted_field() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     save_metadata(
         &f.store,
         &id(1),
@@ -361,20 +374,6 @@ fn metadata_patch_preserves_omitted_field_and_requires_scheduled_state() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "New title");
     assert_eq!(saved[0]["description"], "Description");
-
-    let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
-    assert!(
-        save_metadata(
-            &f.store,
-            &id(1),
-            &MetadataPatch {
-                title: Some("Not allowed".into()),
-                description: None
-            }
-        )
-        .is_err()
-    );
 }
 
 /// The draft `row()` admits a single generation with.
@@ -392,7 +391,7 @@ fn single_completion_overwrites_only_fields_unchanged_since_admission() {
         description: "AI description".into(),
     };
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     let newer = MetadataPatch {
         title: Some("Newer title".into()),
         description: None,
@@ -402,8 +401,4 @@ fn single_completion_overwrites_only_fields_unchanged_since_admission() {
     let saved = f.store.read().unwrap();
     assert_eq!(saved[0]["title"], "Newer title");
     assert_eq!(saved[0]["description"], "AI description");
-    assert_eq!(
-        saved[0]["state"], "SCHEDULED",
-        "a newer edit is never approved"
-    );
 }

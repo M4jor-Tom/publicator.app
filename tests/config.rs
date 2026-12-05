@@ -304,7 +304,7 @@ fn missing_publications_file_validates_as_empty_but_malformed_json_fails() {
 
 #[test]
 fn publication_validation_retains_extensions_zero_price_and_rejects_bad_url_or_tier() {
-    let make = |url: &str, tier: &str, gallery: &str| json!([{"uuid":"00000000-0000-4000-8000-000000000001", "state":"PICKED", "title":"t", "description":"d", "submissionTimestamp":1, "files":[], "unknown":{"kept":true}, "apparitions":[{"platformName":"deviantart","state":"unpublished","url":url,"priceIfNotFree":0,"tiers":[tier],"galleries":[gallery]}]}]);
+    let make = |url: &str, tier: &str, gallery: &str| json!([{"uuid":"00000000-0000-4000-8000-000000000001", "title":"t", "description":"d", "submissionTimestamp":1, "files":[], "unknown":{"kept":true}, "apparitions":[{"platformName":"deviantart","state":"unpublished","url":url,"priceIfNotFree":0,"tiers":[tier],"galleries":[gallery]}]}]);
     let good = make("https://example.com", "allowed", "gallery");
     let rows: Publications = serde_json::from_value(good.clone()).unwrap();
     let cfg = Config {
@@ -345,7 +345,7 @@ fn publication_validation_retains_extensions_zero_price_and_rejects_bad_url_or_t
             "{url_error}"
         );
     }
-    let obsolete: Publications = serde_json::from_value(json!([{"uuid":"00000000-0000-4000-8000-000000000001","state":"PICKED","title":"t","description":"d","submissionTimestamp":1,"files":[],"apparitions":[{"platformName":"deviantart","state":"unpublished","tier":"allowed"}]}])).unwrap();
+    let obsolete: Publications = serde_json::from_value(json!([{"uuid":"00000000-0000-4000-8000-000000000001","title":"t","description":"d","submissionTimestamp":1,"files":[],"apparitions":[{"platformName":"deviantart","state":"unpublished","tier":"allowed"}]}])).unwrap();
     assert!(
         validate_publications(&obsolete, &cfg)
             .unwrap_err()
@@ -356,7 +356,7 @@ fn publication_validation_retains_extensions_zero_price_and_rejects_bad_url_or_t
         "urlElsePublicationName",
         "apparitionTimestampIfDifferentThanSubmission",
     ] {
-        let obsolete: Publications = serde_json::from_value(json!([{"uuid":"00000000-0000-4000-8000-000000000001","state":"PICKED","title":"t","description":"d","submissionTimestamp":1,"files":[],"apparitions":[{"platformName":"deviantart","state":"unpublished",(key):"legacy"}]}])).unwrap();
+        let obsolete: Publications = serde_json::from_value(json!([{"uuid":"00000000-0000-4000-8000-000000000001","title":"t","description":"d","submissionTimestamp":1,"files":[],"apparitions":[{"platformName":"deviantart","state":"unpublished",(key):"legacy"}]}])).unwrap();
         assert!(
             validate_publications(&obsolete, &cfg)
                 .unwrap_err()
@@ -399,10 +399,10 @@ fn metadata_requires_complete_title_with_unicode_limit() {
 #[test]
 fn duplicate_uuids_fail_validation_reads_and_mutations_without_writing() {
     let f = common::Fixture::new();
-    let mut twin = common::row(2, "PICKED");
+    let mut twin = common::row(2);
     twin["uuid"] = json!(common::id(1));
     twin["title"] = json!("Other title");
-    let rows: Publications = vec![common::row(1, "PICKED"), twin];
+    let rows: Publications = vec![common::row(1), twin];
     let duplicate = format!("duplicate publication uuid {}", common::id(1));
     let error = validate_publications(&rows, &Config::default()).unwrap_err();
     assert!(error.to_string().contains(&duplicate), "{error}");

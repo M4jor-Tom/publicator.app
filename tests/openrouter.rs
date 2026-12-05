@@ -438,7 +438,7 @@ async fn rescue_shares_one_budget_and_sends_nothing_after_it_expires() {
     }
 }
 
-/// A marked SCHEDULED row whose `{n}.{extension}` artwork is 16x8: `left` half, `right` half.
+/// A marked row whose `{n}.{extension}` artwork is 16x8: `left` half, `right` half.
 fn two_tone_row(f: &Fixture, n: u64, extension: &str, [left, right]: [&str; 2]) -> Value {
     let name = format!("{n}.{extension}");
     let path = f.path(&name);
@@ -449,7 +449,7 @@ fn two_tone_row(f: &Fixture, n: u64, extension: &str, [left, right]: [&str; 2]) 
         .status()
         .unwrap();
     assert!(status.success());
-    let mut publication = common::with_blank_metadata(common::row(n, "SCHEDULED"));
+    let mut publication = common::with_blank_metadata(common::row(n));
     publication["files"][0] = json!({"basename": name, "sha512sum": file_sha512(&path).unwrap()});
     publication
 }
@@ -530,10 +530,7 @@ async fn batch_sends_the_recorded_artwork_and_keeps_the_attempted_candidate() {
     }
     assert_artwork(&requests[4], "image/png PNG 16 8", [RED, BLUE]);
     for saved in f.read().as_array().unwrap() {
-        assert_eq!(
-            (&saved["title"], &saved["state"]),
-            (&json!("T"), &json!("DESCRIBED"))
-        );
+        assert_eq!(saved["title"], "T");
     }
 }
 

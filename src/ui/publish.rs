@@ -1,6 +1,6 @@
 use super::{App, Message, style};
 use crate::{
-    model::{Phase, has_delivery_success, phase},
+    model::has_planned_date,
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{PublishCellOutcome, PublishCellState, pending_deviantart},
 };
@@ -194,7 +194,7 @@ pub(super) fn checked_deviantart(publication: &Value) -> bool {
 
 /// `<file> — skipped: <reasons>` for a checked DeviantArt row that Publish selected does not send.
 pub(super) fn skip_line(publication: &Value) -> Option<String> {
-    if !checked_deviantart(publication) || pending_deviantart(publication).unwrap_or(false) {
+    if !checked_deviantart(publication) || pending_deviantart(publication) {
         return None;
     }
     let blank = |key| {
@@ -204,11 +204,7 @@ pub(super) fn skip_line(publication: &Value) -> Option<String> {
             .is_none_or(|value| value.trim().is_empty())
     };
     let mut reasons = Vec::new();
-    if publication
-        .get("apparitionTimestampIfDifferentThanSubmission")
-        .and_then(Value::as_i64)
-        .is_none()
-    {
+    if !has_planned_date(publication) {
         reasons.push("no publication date");
     }
     if blank("title") {
@@ -217,8 +213,11 @@ pub(super) fn skip_line(publication: &Value) -> Option<String> {
     if blank("description") {
         reasons.push("no description");
     }
-    if reasons.is_empty() {
-        reasons.push("title and description not approved");
+    if publication["title"]
+        .as_str()
+        .is_some_and(|title| title.chars().count() > 50)
+    {
+        reasons.push("title over 50 characters");
     }
     let name = publication
         .pointer("/files/0/basename")
@@ -348,7 +347,7 @@ fn platform_cell<'a>(
     }
     cell = cell.push(selection_view(state, publication, uuid, platform));
     if is_da && let Delivery::Pending(pending) = delivery(publication, platform) {
-        cell = cell.push(deviantart_actions(state, publication, uuid, pending));
+        cell = cell.push(deviantart_actions(state, uuid, pending));
     }
     cell.into()
 }
@@ -379,7 +378,6 @@ fn selection_view<'a>(
 
 fn deviantart_actions<'a>(
     state: &'a App,
-    publication: &'a Value,
     uuid: &'a str,
     pending: Option<&'a Value>,
 ) -> Element<'a, Message> {
@@ -388,18 +386,8 @@ fn deviantart_actions<'a>(
     if let Some(outcome) = outcome_text(outcome.as_ref()) {
         cell = cell.push(text(outcome));
     }
-    if matches!(phase(publication), Ok(Phase::Described)) {
-        if let Some(apparition) = pending {
-            cell = cell.push(options_view(state, uuid, apparition));
-        }
-        if !has_delivery_success(publication) {
-            cell = cell.push(
-                button("Return to Describe").on_press_maybe(
-                    (!state.selection_locked(Some(uuid)))
-                        .then(|| Message::ReturnToDescribe(uuid.to_owned())),
-                ),
-            );
-        }
+    if let Some(apparition) = pending {
+        cell = cell.push(options_view(state, uuid, apparition));
     }
     cell.into()
 }
@@ -634,17 +622,20 @@ mod tests {
     #[test]
     fn revealed_publish_publication_is_first_in_the_scroll_list() {
         let rows = vec![
-            serde_json::json!({"uuid":"first", "state":"DESCRIBED"}),
-            serde_json::json!({"uuid":"target", "state":"DESCRIBED"}),
+            serde_json::json!({"uuid":"first"}),
+            serde_json::json!({"uuid":"target"}),
         ];
         let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
     }
 
     #[test]
-    fn every_picked_phase_is_listed_once() {
-        let rows =
-            ["PICKED", "SCHEDULED", "DESCRIBED"].map(|state| serde_json::json!({"state":state}));
+    fn every_publication_is_listed_once() {
+        let rows = [
+            serde_json::json!({"uuid":"undated"}),
+            serde_json::json!({"uuid":"dated", "apparitionTimestampIfDifferentThanSubmission": 1}),
+            serde_json::json!({"uuid":"delivered", "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]}),
+        ];
         assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
     }
 }

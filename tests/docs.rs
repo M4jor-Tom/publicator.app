@@ -150,7 +150,7 @@ fn maintained_docs_keep_search_and_application_owned_metadata_contract() {
     assert!(gallery.contains("all configured publicable paths are selected"));
     assert!(config.contains("publicable") && config.contains("runtime"));
     assert!(ai.contains("both title and description"));
-    assert!(ai.contains("publication remains SCHEDULED and retryable"));
+    assert!(ai.contains("the publication remains retryable"));
 }
 
 #[test]

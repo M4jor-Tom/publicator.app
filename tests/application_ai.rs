@@ -64,7 +64,7 @@ async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
     let json_path = external.path().join("rows.json");
 
     let make_row = |gallery: &str| {
-        let mut publication = with_blank_metadata(row(1, "SCHEDULED"));
+        let mut publication = with_blank_metadata(row(1));
         publication["files"][0]["basename"] = json!("art.png");
         publication["files"][0]["sha512sum"] =
             json!(publicator::images::file_sha512(&f.path("art.png")).unwrap());
@@ -108,7 +108,7 @@ async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
 #[tokio::test]
 async fn empty_local_marked_batch_is_noop_without_model_or_service_setup() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     let marker = f.path("llmfit-called");
     let tool = f.path("llmfit");
     common::executable::write_executable(
@@ -128,14 +128,14 @@ async fn empty_local_marked_batch_is_noop_without_model_or_service_setup() {
         (0, 0, 0)
     );
     assert!(!marker.exists());
-    assert_eq!(f.read()[0], row(1, "SCHEDULED"));
+    assert_eq!(f.read()[0], row(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn marked_batch_admission_uses_eligibility_after_a_waiting_edit() {
     let f = Fixture::new();
     f.image("1.png", 4, 4);
-    f.write(json!([with_blank_metadata(row(1, "SCHEDULED"))]));
+    f.write(json!([with_blank_metadata(row(1))]));
     let app = Arc::new(Application::new(
         Arc::new(f.store.clone()),
         client("http://127.0.0.1:1".into()),
@@ -182,7 +182,7 @@ async fn marked_batch_admission_uses_eligibility_after_a_waiting_edit() {
 #[tokio::test]
 async fn generation_lease_excludes_duplicate_and_same_uuid_edits_but_not_other_work() {
     let f = Fixture::new();
-    f.write(json!([f.art_row(1, "SCHEDULED"), row(2, "SCHEDULED")]));
+    f.write(json!([f.art_row(1), row(2)]));
     let (server, app, task, release_tx) =
         paused_generation(&f, completion("Generated title")).await;
     assert!(app.mutate(Some(&id(1)), |_| Ok(())).is_err());
@@ -235,7 +235,6 @@ async fn openrouter_batch_continues_after_failure_and_skips_a_complete_draft() {
     // The partial draft gets only its blank description and validates.
     assert_eq!(saved[0]["title"], "Manual title");
     assert_eq!(saved[0]["description"], "A complete generated description.");
-    assert_eq!(saved[0]["state"], "DESCRIBED");
     // The failed record is left exactly as it was.
     assert_eq!(saved[1], rows[1]);
     // The complete draft was never admitted.
@@ -345,7 +344,6 @@ async fn batch_reports_progress_and_releases_each_finished_record() {
         persisted[2]["description"],
         "A complete generated description."
     );
-    assert_eq!(persisted[2]["state"], "DESCRIBED");
     app.mutate(Some(&id(3)), |_| Ok(()))
         .expect("a finished record accepts edits");
     assert!(app.mutate(Some(&id(2)), |_| Ok(())).is_err());
@@ -441,7 +439,6 @@ async fn successful_batches_save_in_provider_order() {
         );
         for n in 1..=3 {
             assert_eq!(f.read()[n - 1]["title"], format!("title-{n}"));
-            assert_eq!(f.read()[n - 1]["state"], "DESCRIBED");
         }
     }
 }
@@ -449,7 +446,7 @@ async fn successful_batches_save_in_provider_order() {
 #[tokio::test]
 async fn publishing_lease_blocks_edits_until_dropped() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     let app = Application::new(
         Arc::new(f.store.clone()),
         client("http://127.0.0.1:1".into()),
@@ -461,23 +458,32 @@ async fn publishing_lease_blocks_edits_until_dropped() {
 }
 
 #[tokio::test]
-async fn invalid_phase_model_and_database_do_not_write_or_call_provider() {
+async fn delivered_row_invalid_model_and_database_do_not_write_or_call_provider() {
     let f = Fixture::new();
     f.image("1.png", 4, 4);
-    f.write(json!([row(1, "PICKED")]));
+    let mut delivered = row(1);
+    delivered["apparitions"] =
+        json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
+    f.write(json!([delivered]));
     let (listener, endpoint) = common::silent();
     let app = Application::new(Arc::new(f.store.clone()), client(endpoint));
-    let before_phase = std::fs::read(&f.store.paths().json).unwrap();
+    let before_delivered = std::fs::read(&f.store.paths().json).unwrap();
+    let locked = app
+        .generate_one(&id(1), request(Source::OpenRouter))
+        .await
+        .unwrap_err();
     assert!(
-        app.generate_one(&id(1), request(Source::OpenRouter))
-            .await
-            .is_err()
+        locked.to_string().contains("locked after delivery"),
+        "{locked}"
     );
-    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before_phase);
+    assert_eq!(
+        std::fs::read(&f.store.paths().json).unwrap(),
+        before_delivered
+    );
 
     f.store
         .mutate(|rows| {
-            rows[0]["state"] = json!("SCHEDULED");
+            rows[0]["apparitions"] = json!([]);
             Ok(())
         })
         .unwrap();
@@ -488,7 +494,7 @@ async fn invalid_phase_model_and_database_do_not_write_or_call_provider() {
     assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before_model);
 
     for invalid_field in ["uuid", "submissionTimestamp"] {
-        let mut invalid = with_blank_metadata(row(1, "SCHEDULED"));
+        let mut invalid = with_blank_metadata(row(1));
         if invalid_field == "uuid" {
             invalid["uuid"] = json!("short");
         } else {
@@ -514,7 +520,7 @@ async fn invalid_phase_model_and_database_do_not_write_or_call_provider() {
 #[tokio::test]
 async fn accepted_provider_failure_leaves_the_row_unchanged() {
     let f = Fixture::new();
-    f.write(json!([f.art_row(1, "SCHEDULED")]));
+    f.write(json!([f.art_row(1)]));
     let before = std::fs::read(&f.store.paths().json).unwrap();
     let server = Server::start(provider_failures(1));
     let app = Application::new(Arc::new(f.store.clone()), client(server.url().to_owned()));
@@ -525,7 +531,6 @@ async fn accepted_provider_failure_leaves_the_row_unchanged() {
     assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
     assert_eq!(f.read()[0]["title"], "Title");
     assert_eq!(f.read()[0]["description"], "Description");
-    assert_eq!(f.read()[0]["state"], "SCHEDULED");
 }
 
 #[tokio::test]
@@ -533,7 +538,7 @@ async fn openrouter_batch_reverses_persisted_order_and_keeps_blank_field_on_fail
     let f = Fixture::new();
     let mut rows = vec![];
     for n in 1..=3 {
-        let mut p = f.art_row(n, "SCHEDULED");
+        let mut p = f.art_row(n);
         p["description"] = json!("");
         rows.push(p);
     }
@@ -559,7 +564,7 @@ async fn openrouter_batch_reverses_persisted_order_and_keeps_blank_field_on_fail
             .as_array()
             .unwrap()
             .iter()
-            .all(|p| p["description"] == "" && p["state"] == "SCHEDULED")
+            .all(|p| p["description"] == "")
     );
 }
 
@@ -652,7 +657,7 @@ async fn duplicate_basenames_resolve_to_the_recorded_hash_in_any_directory_order
             publicator::images::file_sha512(&red).unwrap(),
             publicator::images::file_sha512(&blue).unwrap(),
         );
-        let mut publication = row(1, "SCHEDULED");
+        let mut publication = row(1);
         publication["files"][0]["sha512sum"] = json!(red_hash);
         f.write(json!([publication]));
         let server = Server::start(vec![completion("Generated")]);
@@ -703,7 +708,7 @@ async fn paused_generation(
 /// another Store writer, then releases `reply`. Returns the saved row and the generation outcome.
 async fn complete_after_newer_edit(reply: Reply) -> (serde_json::Value, bool) {
     let f = Fixture::new();
-    f.write(json!([f.art_row(1, "SCHEDULED")]));
+    f.write(json!([f.art_row(1)]));
     let (server, app, task, release_tx) = paused_generation(&f, reply).await;
     let newer = publicator::workflow::MetadataPatch {
         title: Some("Newer title".into()),
@@ -730,10 +735,6 @@ async fn single_generation_completion_keeps_fields_saved_by_another_writer() {
         assert_eq!(outcome, succeeded);
         assert_eq!(saved["title"], "Newer title");
         assert_eq!(saved["description"], "Newer description");
-        assert_eq!(
-            saved["state"], "SCHEDULED",
-            "a newer edit is never approved"
-        );
     }
 }
 
@@ -784,7 +785,7 @@ async fn stalled_image_preparation_fails_within_the_generation_deadline() {
 
 async fn stalled_preparation_child(bin: &std::path::Path) {
     let f = Fixture::new();
-    f.write(json!([f.art_row(1, "SCHEDULED")]));
+    f.write(json!([f.art_row(1)]));
     let server = Server::start(vec![completion("Generated")]);
     let app = Application::new(Arc::new(f.store.clone()), client(server.url().to_owned()));
     let mut bounded = request(Source::OpenRouter);
@@ -872,11 +873,7 @@ async fn reordered_expected_batch_is_rejected_before_any_local_work() {
 #[tokio::test]
 async fn paused_batch_preflight_reserves_exactly_the_admitted_rows() {
     let f = Fixture::new();
-    f.write(json!([
-        f.marked_row(1),
-        f.marked_row(2),
-        f.art_row(3, "SCHEDULED")
-    ]));
+    f.write(json!([f.marked_row(1), f.marked_row(2), f.art_row(3)]));
     let (app, entered, release) = gated_local_app(&f);
     let batch = {
         let app = Arc::clone(&app);
@@ -918,14 +915,15 @@ async fn invalid_single_generation_source_runs_no_local_preflight() {
     let f = Fixture::new();
     let (app, entered, release) = gated_local_app(&f);
     std::fs::write(release, "").unwrap();
-    let mut unscheduled = f.art_row(1, "PICKED");
-    unscheduled["title"] = json!("Kept");
+    let mut delivered = f.art_row(1);
+    delivered["apparitions"] =
+        json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
     let mut incomplete = f.marked_row(1);
     incomplete
         .as_object_mut()
         .unwrap()
         .shift_remove("submissionTimestamp");
-    for source in [unscheduled, row(1, "SCHEDULED"), incomplete] {
+    for source in [delivered, row(1), incomplete] {
         f.write(json!([source]));
         let before = std::fs::read(&f.store.paths().json).unwrap();
         assert!(app.generate_one(&id(1), patient_local()).await.is_err());
@@ -940,7 +938,7 @@ async fn cooldown_expiry_uses_the_active_deadline_and_the_next_record_gets_a_new
     use publicator::application::BatchEvent;
     use tokio::time::{Instant, advance};
     let f = Fixture::new();
-    let (mut rows, _, _) = f.namesake_rows("SCHEDULED");
+    let (mut rows, _, _) = f.namesake_rows();
     rows = rows.into_iter().map(with_blank_metadata).collect();
     f.write(json!(rows));
     let (limited, release) = Reply::new("/chat/completions", 429, "busy")
@@ -1003,11 +1001,7 @@ async fn cooldown_expiry_uses_the_active_deadline_and_the_next_record_gets_a_new
 async fn abort_during_cooldown_releases_batch_but_keeps_other_callers_gated() {
     use common::http::{manual_clock, received};
     let f = Fixture::new();
-    f.write(json!([
-        f.marked_row(1),
-        f.marked_row(2),
-        f.art_row(3, "SCHEDULED")
-    ]));
+    f.write(json!([f.marked_row(1), f.marked_row(2), f.art_row(3)]));
     let original = f.read();
     let (limited, observed) = Reply::new("/chat/completions", 429, "busy")
         .with_header("Retry-After", "5")

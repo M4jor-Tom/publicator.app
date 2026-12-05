@@ -25,17 +25,17 @@ Feature: Persist publication state in publications.json
       Then it has no targets, just as if the field were an empty array
 
     Scenario: Recover an uncertain delivery
-      Given phase, title, description and date belong to the publication and delivery state belongs to each apparition
+      Given title, description and date belong to the publication and delivery state belongs to each apparition
       When a send may have reached its platform without a local success record
       Then its durable receipt survives restart and blocks automatic resend until reconciled under the publisher lock
       And retry considers only fresh registered pending targets and skips saved successes
 
-  Rule: Platform selection does not require publication approval
+  Rule: Platform selection does not require complete metadata or a date
 
     Scenario: Save a cell independently
       When DeviantArt or SubscribeStar is selected or cleared
-      Then only that platform's pending apparition is added or removed, even with incomplete metadata or an unapproved date
-      And no selection or delivery changes the publication's phase; delivery is computed from its apparitions, never stored
+      Then only that platform's pending apparition is added or removed, even with incomplete metadata or no date
+      And no selection or delivery changes the publication's fields; delivery is computed from its apparitions, never stored
       And successful deliveries and their URLs are preserved
 
     Scenario: A delivery or unresolved attempt was recorded since the list loaded
@@ -63,32 +63,31 @@ Feature: Persist publication state in publications.json
         | an unresolved attempt names this UUID                    |
         | any apparition is published_or_scheduled                 |
 
-  Rule: Rolling back moves an undelivered publication back exactly one state
+  Rule: Title, description and date stay editable until the first delivery
 
-    Scenario: Roll back one step at a time
-      Given a DESCRIBED publication with no successful delivery or unresolved attempt
-      When a user runs roll-back for its UUID
-      Then it becomes SCHEDULED, and a second roll-back makes it PICKED
-      And its title, description and dates are kept
+    Scenario: Edit in any order
+      Given a publication with no published_or_scheduled apparition and no unresolved attempt
+      When the user saves its date, title or description in any order, in the UI or through generation
+      Then each save persists on its own and changes no other field
+      And nothing is sent
 
-    Scenario Outline: Refuse rollback
+    Scenario Outline: Refuse an edit
       Given <protected state>
-      When roll-back is requested
-      Then the entry is unchanged
+      When the title, description or date is saved
+      Then the save is refused with <error> and the store is unchanged
 
       Examples:
-        | protected state                                                       |
-        | the publication is PICKED, and the error points at delete-publication |
-        | any apparition is published_or_scheduled                              |
-        | an unresolved attempt names this UUID                                 |
-        | another publisher holds the publisher lock                            |
+        | protected state                            | error                   |
+        | any apparition is published_or_scheduled   | "locked after delivery" |
+        | an unresolved attempt names this UUID      | reconciliation required |
+        | another publisher holds the publisher lock | busy                    |
 
   Rule: Legacy migration is a validated transformation, not title guessing
 
     Scenario: Recover a partially delivered publication
       Given complete metadata and a legacy date or successful delivery
-      When inferring the publication phase during migration
-      Then partially delivered history is DESCRIBED rather than PICKED
+      When migrating it
+      Then its shared date and URLs move to their current fields and no workflow state is inferred
       And no title is inferred from a URL slug or fetched by modifying a browser profile
 
     Scenario: Read a recognized legacy urlElsePublicationName field

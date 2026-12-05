@@ -12,7 +12,7 @@ use std::sync::{Arc, Barrier};
 fn round_trips_unknown_fields_and_missing_files_are_empty() {
     let f = Fixture::new();
     assert!(f.store.read().unwrap().is_empty());
-    let mut value = row(1, "PICKED");
+    let mut value = row(1);
     value["futureField"] = json!({"kept": true});
     f.write(json!([value]));
     assert_eq!(
@@ -21,8 +21,8 @@ fn round_trips_unknown_fields_and_missing_files_are_empty() {
     );
 }
 
-fn with_extensions(n: u64, state: &str) -> Value {
-    let mut value = row(n, state);
+fn with_extensions(n: u64) -> Value {
+    let mut value = row(n);
     value["futurePublication"] = json!({"n": n, "nested": [n, "kept"]});
     value["files"] = json!([
         {"basename": format!("{n}-a.png"), "sha512sum": "a".repeat(128), "futureFile": [n, 1]},
@@ -42,10 +42,7 @@ fn with_extensions(n: u64, state: &str) -> Value {
 #[test]
 fn unrelated_workflow_edit_preserves_nested_extensions_and_order() {
     let f = Fixture::new();
-    let document = json!([
-        with_extensions(1, "DESCRIBED"),
-        with_extensions(2, "DESCRIBED")
-    ]);
+    let document = json!([with_extensions(1), with_extensions(2)]);
     f.write(document.clone());
     let options = PlatformOptions {
         price: Some(Some(5.0)),
@@ -67,7 +64,7 @@ fn malformed_json_is_not_treated_as_an_empty_queue() {
 #[test]
 fn raw_price_tokens_outside_the_schema_fail_reads_and_mutations_without_writing() {
     let f = Fixture::new();
-    let mut priced = row(1, "DESCRIBED");
+    let mut priced = common::dated(row(1));
     priced["apparitions"] =
         json!([{"platformName": "deviantart", "state": "unpublished", "priceIfNotFree": 1.5}]);
     let valid = json!([priced]).to_string();
@@ -114,10 +111,10 @@ fn malformed_json_mutation_preserves_original_bytes_without_running_callback() {
 #[test]
 fn invalid_edit_does_not_replace_original() {
     let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
+    f.write(json!([row(1)]));
     let before = std::fs::read(&f.store.paths().json).unwrap();
     let result = f.store.mutate(|rows| {
-        rows[0]["state"] = "wrong".into();
+        rows[0]["submissionTimestamp"] = "wrong".into();
         Ok(())
     });
     assert!(result.is_err());
@@ -127,7 +124,7 @@ fn invalid_edit_does_not_replace_original() {
 #[test]
 fn mutation_returns_callback_value_and_persists_successful_edit() {
     let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
+    f.write(json!([row(1)]));
     let result = f
         .store
         .mutate(|rows| {
@@ -146,7 +143,6 @@ fn unchanged_mutation_rewrites_the_file_byte_for_byte() {
     let text = r#"[
     {
         "uuid": "00000000-0000-4000-8000-000000000001",
-        "state": "PICKED",
         "title": "",
         "description": "",
         "submissionTimestamp": 1,
@@ -165,7 +161,7 @@ fn unchanged_mutation_rewrites_the_file_byte_for_byte() {
 #[test]
 fn rejected_mutation_callback_preserves_original_bytes() {
     let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
+    f.write(json!([row(1)]));
     let before = std::fs::read(&f.store.paths().json).unwrap();
     let result: Result<(), Error> = f.store.mutate(|rows| {
         rows[0]["title"] = "uncommitted change".into();
@@ -185,14 +181,14 @@ fn failed_staging_preserves_original_after_mutation_callback() {
         return;
     }
     let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
+    f.write(json!([row(1)]));
     f.store.read().unwrap(); // Create the persistent lock before making the directory unwritable.
     let before = std::fs::read(&f.store.paths().json).unwrap();
     let called = std::cell::Cell::new(false);
     std::fs::set_permissions(f.root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let result = f.store.mutate(|rows| {
         called.set(true);
-        rows.push(row(2, "PICKED"));
+        rows.push(row(2));
         Ok(())
     });
     std::fs::set_permissions(f.root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -207,7 +203,7 @@ fn failed_staging_preserves_original_after_mutation_callback() {
 #[test]
 fn separate_store_instances_merge_fresh_thread_edits_and_keep_lock() {
     let f = Fixture::new();
-    f.write(json!([row(1, "PICKED")]));
+    f.write(json!([row(1)]));
     let second = publicator::store::Store::new(f.store.paths().clone(), Config::default()).unwrap();
     let stores = [f.store.clone(), second];
     let barrier = Arc::new(Barrier::new(3));
@@ -220,7 +216,7 @@ fn separate_store_instances_merge_fresh_thread_edits_and_keep_lock() {
                 barrier.wait();
                 store
                     .mutate(|rows| {
-                        rows.push(row(i as u64 + 2, "PICKED"));
+                        rows.push(row(i as u64 + 2));
                         Ok(())
                     })
                     .unwrap();
@@ -245,7 +241,7 @@ fn external_json_path_uses_data_directory_allow_lists() {
         ..Config::default()
     };
     let store = publicator::store::Store::new(paths, config).unwrap();
-    let mut publication = row(1, "PICKED");
+    let mut publication = row(1);
     publication["apparitions"] =
         json!([{"platformName":"deviantart", "state":"unpublished", "tiers":["allowed"]}]);
     store
@@ -275,11 +271,7 @@ fn json_symlink_aliases_share_the_target_and_persistent_lock() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
     let target = f.path("target.json");
-    std::fs::write(
-        &target,
-        serde_json::to_vec(&json!([row(1, "PICKED")])).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&target, serde_json::to_vec(&json!([row(1)])).unwrap()).unwrap();
     let alias = f.path("alias.json");
     symlink(&target, &alias).unwrap();
     let target_store = publicator::store::Store::new(
@@ -345,7 +337,7 @@ mod process_lock {
         };
         store_at(Path::new(&alias))
             .mutate(|rows| {
-                rows.push(row(2, "PICKED"));
+                rows.push(row(2));
                 if std::env::var_os(HOLD).is_some() {
                     std::io::stdin().read_line(&mut String::new()).unwrap();
                 }
@@ -370,7 +362,7 @@ mod process_lock {
     /// One persisted row reachable through a symlink alias, plus its lock inode.
     fn aliased_store() -> (Fixture, PathBuf, PathBuf, u64) {
         let f = Fixture::new();
-        f.write(json!([row(1, "PICKED")]));
+        f.write(json!([row(1)]));
         f.store.read().unwrap(); // Creates the persistent lock file.
         let alias = f.path("alias.json");
         symlink(&f.store.paths().json, &alias).unwrap();
@@ -424,7 +416,7 @@ mod process_lock {
             "timed out waiting for child blocked in flock"
         );
         assert!(child.0.try_wait().unwrap().is_none());
-        assert_eq!(f.read(), json!([row(1, "PICKED")]), "writer entered early");
+        assert_eq!(f.read(), json!([row(1)]), "writer entered early");
         fs2::FileExt::unlock(&lock).unwrap();
         let mut status = None;
         assert!(
@@ -459,7 +451,7 @@ mod process_lock {
         assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
         store_at(&alias)
             .mutate(|rows| {
-                rows.push(row(3, "PICKED"));
+                rows.push(row(3));
                 Ok(())
             })
             .unwrap();
