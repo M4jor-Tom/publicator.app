@@ -73,8 +73,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
-        let mut rows: Publications = serde_json::from_reader(BufReader::new(file))?;
-        drop_retired_state(&mut rows);
+        let rows: Publications = serde_json::from_reader(BufReader::new(file))?;
         validate_publications_with(&rows, &self.config, &self.validator)?;
         Ok(rows)
     }
@@ -104,22 +103,6 @@ impl Store {
             .read(true)
             .write(true)
             .open(path)?)
-    }
-}
-
-/// Drops the retired top-level `state` from every row; a row whose date was approved under it
-/// (`SCHEDULED` or `DESCRIBED` with a date override) keeps that date pinned.
-fn drop_retired_state(rows: &mut Publications) {
-    for row in rows.iter_mut().filter_map(serde_json::Value::as_object_mut) {
-        let approved = matches!(
-            row.shift_remove("state")
-                .as_ref()
-                .and_then(serde_json::Value::as_str),
-            Some("SCHEDULED" | "DESCRIBED")
-        );
-        if approved && row.contains_key("apparitionTimestampIfDifferentThanSubmission") {
-            row.insert("scheduleIsManual".into(), true.into());
-        }
     }
 }
 

@@ -82,13 +82,6 @@ Feature: Persist publication state in publications.json
         | an unresolved attempt names this UUID      | reconciliation required |
         | another publisher holds the publisher lock | busy                    |
 
-    Scenario: Load a record saved with a retired workflow state
-      Given a stored publication still carries a top-level state
-      When the store reads it
-      Then the state is dropped and every other field is unchanged
-      And a row whose retired state marked its date as accepted, and which has a date override, is pinned with scheduleIsManual true
-      And the next mutation persists the drop
-
   Rule: Legacy migration is a validated transformation, not title guessing
 
     Scenario: Recover a partially delivered publication

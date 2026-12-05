@@ -55,42 +55,6 @@ fn unrelated_workflow_edit_preserves_nested_extensions_and_order() {
 }
 
 #[test]
-fn reads_drop_the_retired_state_and_pin_previously_approved_dates() {
-    let f = Fixture::new();
-    let mut scheduled = with_extensions(1);
-    scheduled["state"] = json!("SCHEDULED");
-    scheduled["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
-    scheduled["scheduleProfile"] = json!("default");
-    scheduled["scheduleIsManual"] = json!(false);
-    let mut picked = with_extensions(2);
-    picked["state"] = json!("PICKED");
-    picked["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
-    picked["scheduleIsManual"] = json!(false);
-    let mut described = row(3);
-    described["state"] = json!("DESCRIBED");
-    let input = json!([scheduled, picked, described]);
-    f.write(input.clone());
-
-    let mut expected = input;
-    for row in expected.as_array_mut().unwrap() {
-        row.as_object_mut().unwrap().shift_remove("state");
-    }
-    // Only a formerly approved row with a date override is pinned; the rest stay byte-equal.
-    expected[0]["scheduleIsManual"] = json!(true);
-    let rows = f.store.read().unwrap();
-    assert_eq!(Value::Array(rows.clone()), expected);
-    assert_eq!(
-        rows[1]["apparitions"],
-        with_extensions(2)["apparitions"],
-        "apparition states are untouched"
-    );
-    assert_eq!(f.store.read().unwrap(), rows, "a second read is the same");
-    f.store.mutate(|_| Ok(())).unwrap();
-    assert_eq!(f.read(), expected, "a no-op mutation persists the drop");
-    assert_eq!(f.store.read().unwrap(), rows, "reading the output again");
-}
-
-#[test]
 fn malformed_json_is_not_treated_as_an_empty_queue() {
     let f = Fixture::new();
     std::fs::write(&f.store.paths().json, b"{").unwrap();
