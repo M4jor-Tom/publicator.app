@@ -116,7 +116,11 @@ Feature: Review artwork in the native gallery
     Scenario: Explicitly publish eligible DeviantArt selections
       When the user presses Publish selected
       Then only approved pending DeviantArt selections are sent, and SubscribeStar remains selection-only
-      And publishing is unavailable with no eligible target or while an unresolved attempt requires reconciliation
+      And each other checked pending DeviantArt image gets a line "<file> — skipped: <reasons>" under the button, in store order
+      And the reasons are "no publication date", "no title" and "no description" joined by ", ", else "title and description not approved"
+      And the lines stay until the next press or a Refresh that reloads
+      And the button is enabled whenever a checked pending DeviantArt target exists; a press with nothing ready shows only the skip lines and starts no run
+      And publishing is unavailable with no checked pending DeviantArt target or while an unresolved attempt requires reconciliation
 
     Scenario: Return a pending row to Describe
       Given a DESCRIBED row with a pending DeviantArt delivery
