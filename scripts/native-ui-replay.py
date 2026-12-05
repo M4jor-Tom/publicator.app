@@ -1172,7 +1172,7 @@ def describe_unicode_debounce_save_failure_retry_and_restart(ctx):
     # Explicit save: Save draft persists before the debounce would.
     card, title, editor = fields()
     type_into(app, title, "Explicit save")
-    app.click(center(wide_buttons(app.shot(), card)[3]))
+    app.click(center(wide_buttons(app.shot(), card)[1]))  # Save draft
     wait_until(lambda: app.row(target["uuid"])["title"] == "Explicit save", "explicit save", 5)
     # Failure keeps the dirty field; Retry save lands it once the store is writable again.
     stored = app.digest()
