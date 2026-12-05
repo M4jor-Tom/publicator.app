@@ -3,7 +3,7 @@ use crate::{
     error::{Error, Result},
     images::{PreparedImage, prepare_ai_image_until},
     metadata::{Generated, GenerationRequest, MetadataClient, Source, VISION_MODELS},
-    model::{Phase, needs_generation, phase},
+    model::{Phase, has_delivery_success, needs_generation, phase},
     store::Store,
     workflow,
 };
@@ -101,7 +101,14 @@ impl Application {
     pub fn roll_back(&self, uuid: &str) -> Result<Phase> {
         self.unattempted(uuid, "rollback", || {
             self.mutate(Some(uuid), |store| {
-                match phase(lookup(&store.read()?, uuid)?)? {
+                let rows = store.read()?;
+                let row = lookup(&rows, uuid)?;
+                if has_delivery_success(row) {
+                    return Err(Error::InvalidState(
+                        "delivered publications cannot be rolled back".into(),
+                    ));
+                }
+                match phase(row)? {
                     Phase::Described => {
                         workflow::return_to_metadata(store, uuid).map(|()| Phase::Scheduled)
                     }
@@ -110,9 +117,6 @@ impl Application {
                     }
                     Phase::Picked => Err(Error::InvalidState(
                         "PICKED has no earlier state; use delete-publication to unpick it".into(),
-                    )),
-                    Phase::Appeared => Err(Error::InvalidState(
-                        "APPEARED publications cannot be rolled back".into(),
                     )),
                 }
             })

@@ -101,6 +101,12 @@ Feature: Review artwork in the native gallery
       And DeviantArt and SubscribeStar (selection only) have independent checkboxes operable by keyboard
       And a selection saves across Refresh without submitting anything
 
+    Scenario: See each platform's delivery status
+      When the user views a Publish row
+      Then one line under its date lists each platform it has an apparition for, DA first, then SubscribeStar, then others as stored
+      And each reads "<platform>: <status>" with status sent, ready, failed or unknown, joined by " · "
+      And a row with no apparitions reads "No platform selected"
+
     Scenario: Select or clear an entire platform column
       When the user changes the header checkbox
       Then it reflects none, some, or all editable cells selected and changes only those cells in that column
@@ -117,7 +123,7 @@ Feature: Review artwork in the native gallery
       When the user clicks Return to Describe in Publish
       Then rollback makes it SCHEDULED; it stays listed in Publish and shows in Describe with its saved title and description
       And the button is disabled while another operation or a publish run is active, or an unresolved attempt locks the row
-      And unsaved options refuse it until saved; delivered and APPEARED rows have no such button
+      And unsaved options refuse it until saved; delivered rows have no such button
 
     Scenario: Close, refresh or submit again during publishing
       When a close is requested, including after draft discard, save or status refresh

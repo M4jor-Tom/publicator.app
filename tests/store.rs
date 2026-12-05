@@ -44,7 +44,7 @@ fn unrelated_workflow_edit_preserves_nested_extensions_and_order() {
     let f = Fixture::new();
     let document = json!([
         with_extensions(1, "DESCRIBED"),
-        with_extensions(2, "APPEARED")
+        with_extensions(2, "DESCRIBED")
     ]);
     f.write(document.clone());
     let options = PlatformOptions {

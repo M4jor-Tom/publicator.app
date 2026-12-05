@@ -679,7 +679,7 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
     Ok(selected)
 }
 pub(crate) fn pending_deviantart(row: &Value) -> Result<bool> {
-    Ok(matches!(phase(row)?, Phase::Described | Phase::Appeared)
+    Ok(phase(row)? == Phase::Described
         && row
             .get("apparitions")
             .and_then(Value::as_array)
@@ -890,7 +890,6 @@ mod approved_bytes_tests {
         store
             .mutate(|rows| {
                 rows[0]["apparitions"][0]["state"] = json!("published_or_scheduled");
-                rows[0]["state"] = json!("APPEARED");
                 Ok(())
             })
             .unwrap();

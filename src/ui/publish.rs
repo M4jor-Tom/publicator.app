@@ -211,9 +211,64 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
         state.row_art(uuid, 90.0),
         text(title).font(style::BOLD),
         text(super::schedule::date_label(state, publication)).font(style::BOLD),
+        text(status_line(state, publication)),
     ]
     .spacing(4)
     .into()
+}
+
+/// One line of per-platform delivery: DA, then SubscribeStar, then others in record order.
+pub fn status_line(state: &App, publication: &Value) -> String {
+    let mut apparitions: Vec<&Value> = publication
+        .get("apparitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    if apparitions.is_empty() {
+        return "No platform selected".into();
+    }
+    apparitions.sort_by_key(
+        |app| match app.get("platformName").and_then(Value::as_str) {
+            Some("deviantart") => 0,
+            Some("subscribestar") => 1,
+            _ => 2,
+        },
+    );
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
+    apparitions
+        .into_iter()
+        .map(|app| platform_status(state, uuid, app))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn platform_status(state: &App, uuid: &str, apparition: &Value) -> String {
+    let name = apparition
+        .get("platformName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let status = if name == "deviantart" {
+        match state
+            .publish_cell_outcome(uuid)
+            .map(|outcome| outcome.state)
+        {
+            Some(PublishCellState::Success) => "sent",
+            Some(PublishCellState::SafeFailed) => "failed",
+            Some(PublishCellState::Unknown) => "unknown",
+            _ => "ready",
+        }
+    } else if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled") {
+        "sent"
+    } else {
+        "ready"
+    };
+    let label = match name {
+        "deviantart" => "DA",
+        "subscribestar" => "SubscribeStar",
+        other => other,
+    };
+    format!("{label}: {status}")
 }
 
 fn platform_cell<'a>(
@@ -527,7 +582,7 @@ mod tests {
     fn revealed_publish_publication_is_first_in_the_scroll_list() {
         let rows = vec![
             serde_json::json!({"uuid":"first", "state":"DESCRIBED"}),
-            serde_json::json!({"uuid":"target", "state":"APPEARED"}),
+            serde_json::json!({"uuid":"target", "state":"DESCRIBED"}),
         ];
         let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
@@ -535,8 +590,8 @@ mod tests {
 
     #[test]
     fn every_picked_phase_is_listed_once() {
-        let rows = ["PICKED", "SCHEDULED", "DESCRIBED", "APPEARED"]
-            .map(|state| serde_json::json!({"state":state}));
+        let rows =
+            ["PICKED", "SCHEDULED", "DESCRIBED"].map(|state| serde_json::json!({"state":state}));
         assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
     }
 }

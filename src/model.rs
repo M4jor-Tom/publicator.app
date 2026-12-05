@@ -7,7 +7,6 @@ pub enum Phase {
     Picked,
     Scheduled,
     Described,
-    Appeared,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -20,7 +19,6 @@ pub fn phase(row: &serde_json::Value) -> Result<Phase> {
         Some("PICKED") => Ok(Phase::Picked),
         Some("SCHEDULED") => Ok(Phase::Scheduled),
         Some("DESCRIBED") => Ok(Phase::Described),
-        Some("APPEARED") => Ok(Phase::Appeared),
         _ => Err(Error::Validation(
             "publication state is missing or invalid".into(),
         )),

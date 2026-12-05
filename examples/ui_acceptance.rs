@@ -117,18 +117,23 @@ fn row(uuid: u64, state: &str, color: [u8; 3], dir: &Path) -> Value {
         "submissionTimestamp": 1_700_000_000,
         "apparitionTimestampIfDifferentThanSubmission": 1_700_002_800 + uuid as i64 * 86400,
         "files": [{"basename": name, "sha512sum": publicator::images::file_sha512(&path).unwrap()}],
-        "apparitions": if state == "APPEARED" {
-            json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/fixture/{uuid}"}])
-        } else if state == "DESCRIBED" {
+        "apparitions": if state == "DESCRIBED" {
             json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}])
         } else { json!([]) }
     })
 }
 
+/// A DESCRIBED row whose DeviantArt delivery already succeeded.
+fn delivered(uuid: u64, color: [u8; 3], dir: &Path) -> Value {
+    let mut row = row(uuid, "DESCRIBED", color, dir);
+    row["apparitions"] = json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/fixture/{uuid}"}]);
+    row
+}
+
 fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
     match scenario {
         "empty" => Vec::new(),
-        "history" => vec![row(1, "APPEARED", [80, 140, 210], dir)],
+        "history" => vec![delivered(1, [80, 140, 210], dir)],
         "publish-selection" => {
             let mut picked = row(20, "PICKED", [220, 80, 80], dir);
             picked["title"] = json!("");
@@ -138,11 +143,11 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
                 picked,
                 row(21, "SCHEDULED", [80, 180, 110], dir),
                 row(22, "DESCRIBED", [100, 100, 220], dir),
-                row(23, "APPEARED", [220, 180, 50], dir),
+                delivered(23, [220, 180, 50], dir),
             ]
         }
         "publish" => {
-            let mut history = row(22, "APPEARED", [220, 180, 50], dir);
+            let mut history = row(22, "DESCRIBED", [220, 180, 50], dir);
             history["apparitions"] = json!([
                 {
                     "platformName": "deviantart",
@@ -172,7 +177,7 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
                 row(10, "PICKED", [220, 80, 80], dir),
                 row(11, "SCHEDULED", [80, 180, 110], dir),
                 row(12, "DESCRIBED", [100, 100, 220], dir),
-                row(13, "APPEARED", [220, 180, 50], dir),
+                delivered(13, [220, 180, 50], dir),
                 row(14, "DESCRIBED", [150, 100, 30], dir),
                 row(15, "SCHEDULED", [60, 30, 190], dir),
             ]
@@ -288,11 +293,16 @@ fn gallery_fixture(dir: &Path) -> (Vec<Value>, Config) {
         ("PICKED", 12),
         ("SCHEDULED", GALLERY_CARDS),
         ("DESCRIBED", GALLERY_CARDS),
-        ("APPEARED", 4),
+        ("delivered", 4),
     ] {
         for _ in 0..count {
             let color = gallery_color(manifest.len());
-            let mut row = row(20_000 + rows.len() as u64, state, color, &art);
+            let uuid = 20_000 + rows.len() as u64;
+            let mut row = if state == "delivered" {
+                delivered(uuid, color, &art)
+            } else {
+                row(uuid, state, color, &art)
+            };
             gallery_metadata(&mut row, rows.len());
             manifest.push(json!({"basename": row["files"][0]["basename"], "rgb": color}));
             rows.push(row);
@@ -421,9 +431,9 @@ fn calendar_fixture(dir: &Path) -> (Vec<Value>, Config) {
             json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}]),
         ),
         (
-            "APPEARED",
-            "APPEARED",
-            json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/calendar-jump-appeared"}]),
+            "DESCRIBED",
+            "delivered",
+            json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/calendar-jump-delivered"}]),
         ),
     ] {
         let timestamp = fixture_timestamp(zone, current_day, 14 + rows.len() as u32 % 4, 0);
@@ -448,7 +458,7 @@ fn calendar_fixture(dir: &Path) -> (Vec<Value>, Config) {
     let missing_timestamp = fixture_timestamp(zone, current_day, 19, 0);
     rows.push(calendar_publication(
         uuid,
-        "APPEARED",
+        "DESCRIBED",
         "Missing artwork historical event",
         missing_timestamp,
         "missing-calendar-art.png",
@@ -551,7 +561,7 @@ fn calendar_history(
                 calendar_history_label(months_back == 0 && branch_index == 0, branch, uuid);
             rows.push(calendar_publication(
                 uuid,
-                "APPEARED",
+                "DESCRIBED",
                 &title,
                 timestamp,
                 &basename,
@@ -571,7 +581,7 @@ fn calendar_history(
         let title = format!("Calendar later-month event {uuid}");
         rows.push(calendar_publication(
             uuid,
-            "APPEARED",
+            "DESCRIBED",
             &title,
             timestamp,
             &basename,

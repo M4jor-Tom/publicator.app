@@ -196,9 +196,7 @@ fn echo_first(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
     let zone = publicator::scheduling::timezone(&config)?;
     let rows = store.read()?;
     if let Some(row) = rows.iter().find(|r| {
-        phase(r)
-            .ok()
-            .is_some_and(|p| matches!(p, Phase::Described | Phase::Appeared))
+        phase(r).ok() == Some(Phase::Described)
             && r.get("apparitions")
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|xs| {

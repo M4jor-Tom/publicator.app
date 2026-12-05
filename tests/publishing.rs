@@ -49,7 +49,7 @@ fn app_with_timezone(f: &Fixture, timezone: Option<&str>) -> Application {
 #[tokio::test]
 async fn historical_only_publications_do_not_start_worker() {
     let f = Fixture::new();
-    let mut publication = row(1, "APPEARED");
+    let mut publication = row(1, "DESCRIBED");
     publication["apparitions"] = json!([
         {
             "platformName":"pixiv",

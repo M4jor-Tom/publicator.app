@@ -2377,7 +2377,7 @@ impl App {
         let target = match phase(row) {
             Ok(Phase::Picked) => Tab::Schedule,
             Ok(Phase::Scheduled) => Tab::Describe,
-            Ok(Phase::Described | Phase::Appeared) => Tab::Publish,
+            Ok(Phase::Described) => Tab::Publish,
             Err(error) => {
                 self.result = Some(format!("Publication cannot be opened: {error}"));
                 return Task::none();
@@ -3385,7 +3385,7 @@ mod tests {
             publication(id(2), "DESCRIBED", json!([])),
             publication(
                 id(3),
-                "APPEARED",
+                "DESCRIBED",
                 json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/locked"}]),
             ),
             publication(
@@ -3554,7 +3554,7 @@ mod tests {
             }),
         );
         let publication = serde_json::json!({
-            "uuid":"shared-prompt", "state":"APPEARED", "title":"Shared title",
+            "uuid":"shared-prompt", "state":"DESCRIBED", "title":"Shared title",
             "description":"Description", "submissionTimestamp":1,
             "files":[{"basename":"shared.png"}],
             "apparitions":[

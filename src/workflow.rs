@@ -2,10 +2,7 @@ use crate::{
     config::Config,
     error::{Error, Result},
     images::{Candidate, file_sha512, published_file_fields},
-    model::{
-        Phase, RECORDED_SHA512_KEYS, deliveries_complete, has_delivery_success, phase,
-        validate_metadata,
-    },
+    model::{Phase, RECORDED_SHA512_KEYS, has_delivery_success, phase, validate_metadata},
     publish_journal::{PublishJournal, publisher_lock},
     scheduling::{profiles, repack, resolve_wall_clock},
     store::Store,
@@ -397,9 +394,6 @@ fn select_platform(
         let app = new_apparition(name, row["scheduleProfile"].as_str(), config)?;
         apparitions_mut(row)?.push(app);
     }
-    if name == "deviantart" {
-        update_selection_phase(row)?;
-    }
     Ok(())
 }
 
@@ -408,22 +402,6 @@ fn selected_index(row: &Value, name: &str) -> Option<usize> {
         .as_array()?
         .iter()
         .position(|app| app["platformName"].as_str() == Some(name))
-}
-
-// Preserve the legacy phase transition for late DeviantArt edits only.
-fn update_selection_phase(row: &mut Value) -> Result<()> {
-    if matches!(phase(row)?, Phase::Described | Phase::Appeared)
-        && row["apparitions"]
-            .as_array()
-            .is_some_and(|apps| !apps.is_empty())
-    {
-        row["state"] = if deliveries_complete(row) {
-            json!("APPEARED")
-        } else {
-            json!("DESCRIBED")
-        };
-    }
-    Ok(())
 }
 
 fn new_apparition(name: &str, profile_name: Option<&str>, config: &Config) -> Result<Value> {
@@ -519,7 +497,7 @@ pub fn return_to_scheduling(store: &Store, uuid: &str) -> Result<()> {
 pub fn delete_publication(store: &Store, uuid: &str, now: i64) -> Result<()> {
     store.mutate(|rows| {
         let row = find_mut(rows, uuid)?;
-        if has_delivery_success(row) || phase(row)? == Phase::Appeared {
+        if has_delivery_success(row) {
             return Err(Error::InvalidState(
                 "delivered publications cannot be deleted".into(),
             ));

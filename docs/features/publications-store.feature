@@ -35,7 +35,7 @@ Feature: Persist publication state in publications.json
     Scenario: Save a cell independently
       When DeviantArt or SubscribeStar is selected or cleared
       Then only that platform's pending apparition is added or removed, even with incomplete metadata or an unapproved date
-      And PICKED and SCHEDULED rows keep their phase; SubscribeStar never changes phase, including after a successful DeviantArt delivery
+      And no selection or delivery changes the publication's phase; delivery is computed from its apparitions, never stored
       And successful deliveries and their URLs are preserved
 
     Scenario: A delivery or unresolved attempt was recorded since the list loaded
@@ -62,7 +62,6 @@ Feature: Persist publication state in publications.json
         | generation is running for this UUID                      |
         | an unresolved attempt names this UUID                    |
         | any apparition is published_or_scheduled                 |
-        | the publication is APPEARED                              |
 
   Rule: Rolling back moves an undelivered publication back exactly one state
 
@@ -80,7 +79,6 @@ Feature: Persist publication state in publications.json
       Examples:
         | protected state                                                       |
         | the publication is PICKED, and the error points at delete-publication |
-        | the publication is APPEARED                                           |
         | any apparition is published_or_scheduled                              |
         | an unresolved attempt names this UUID                                 |
         | another publisher holds the publisher lock                            |

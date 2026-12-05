@@ -18,12 +18,12 @@ fn is_http_url(value: &str) -> bool {
 
 fn inferred_state(row: &Value) -> String {
     if let Some(state) = row.get("state").and_then(Value::as_str)
-        && matches!(state, "PICKED" | "SCHEDULED" | "DESCRIBED" | "APPEARED")
+        && matches!(state, "PICKED" | "SCHEDULED" | "DESCRIBED")
     {
         return state.to_owned();
     }
     if deliveries_complete(row) {
-        return "APPEARED".into();
+        return "DESCRIBED".into();
     }
     let complete = ["title", "description"].iter().all(|key| {
         row.get(key)

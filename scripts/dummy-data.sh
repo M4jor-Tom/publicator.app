@@ -97,9 +97,9 @@ row() { # row N STATE TITLE DESCRIPTION OFFSET_DAYS APPARITIONS
 draft='[{"platformName":"deviantart","state":"unpublished","tiers":["Supporter"],"galleries":["Featured"]}]'
 live() { printf '[{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/art/%s"}]' "$1"; }
 
-row 1 APPEARED "Harbor at dusk" "Warm light over the old harbor." -24 "$(live 1)"
-row 2 APPEARED "Glass forest" "Refraction study." -17 "$(live 2)"
-row 3 APPEARED "Night market" "Neon and rain." -3 "$(live 3)"
+row 1 DESCRIBED "Harbor at dusk" "Warm light over the old harbor." -24 "$(live 1)"
+row 2 DESCRIBED "Glass forest" "Refraction study." -17 "$(live 2)"
+row 3 DESCRIBED "Night market" "Neon and rain." -3 "$(live 3)"
 row 4 DESCRIBED "Copper dunes" "Desert at noon." 4 "$draft"
 row 5 DESCRIBED "Tidal bloom" "Algae under moonlight." 8 "$draft"
 row 6 SCHEDULED "Signal tower" "Radio mast in fog." 11 '[]'

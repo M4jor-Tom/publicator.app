@@ -44,7 +44,7 @@ fn migration_moves_shared_date_and_url_and_requires_verified_title() {
     .unwrap();
     assert_eq!(rows, before);
     assert_eq!(out[0]["title"], "Recovered Title");
-    assert_eq!(out[0]["state"], "APPEARED");
+    assert_eq!(out[0]["state"], "DESCRIBED");
     assert_eq!(
         out[0]["apparitionTimestampIfDifferentThanSubmission"],
         1800000000
@@ -120,7 +120,7 @@ fn migration_requires_recovery_for_empty_legacy_title_and_accepts_verified_title
         )
         .unwrap();
         assert_eq!(out[0]["title"], "Verified");
-        assert_eq!(out[0]["state"], "APPEARED");
+        assert_eq!(out[0]["state"], "DESCRIBED");
         assert_eq!(rows, before);
     }
 }
