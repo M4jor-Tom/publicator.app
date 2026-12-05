@@ -1,4 +1,4 @@
-Feature: Generate and approve artwork metadata
+Feature: Generate artwork metadata
 
   Rule: Admission validates and reserves the work before contacting a provider
 
@@ -7,37 +7,42 @@ Feature: Generate and approve artwork metadata
       When the user requests generation
       Then no llmfit, Ollama or OpenRouter request is made and the source bytes are unchanged
 
+    Scenario: The publication is locked
+      Given the publication has a published_or_scheduled apparition or is named by an unresolved publish attempt
+      When the user requests a single generation
+      Then it is refused before image preparation or any provider request
+
     Scenario: Generate from the recorded artwork
       Given two visible files have the same basename
       When generating for files[0]
       Then only bytes matching its recorded SHA-512 may supply the AI input, including an image/webp preview
       And changed artwork with no matching copy requires reconciliation without a provider call or metadata write
 
-  Rule: The application owns approval, not the provider
+  Rule: The application saves generated metadata like any other edit, never the provider
 
     Scenario: Accept a complete pair
-      Given a SCHEDULED publication whose admitted fields have not changed
+      Given an undelivered publication whose admitted fields have not changed
       When the chosen provider returns both title and description
-      Then a validated, nonblank pair is saved and the publication becomes DESCRIBED
+      Then a validated, nonblank pair is saved, and nothing else changes or is sent
 
     Scenario: Generation fails after admission
-      Given a SCHEDULED publication whose admitted fields have not changed
+      Given an undelivered publication whose admitted fields have not changed
       When its single provider generation fails
       Then nothing is written: the title and description stay unchanged
-      And the publication remains SCHEDULED and retryable, not approved for publishing
+      And the publication remains retryable
       And its card shows "Failed: <error>"
 
     Scenario: Another writer edits a field during single generation
       Given the application admitted the current title and description, including any saved draft
       When a writer changes the title before generation completes
       Then the generated title does not replace the newer title
-      And only fields still equal to their admitted values may be replaced, without approving the pair
+      And only fields still equal to their admitted values may be replaced
 
     Scenario: Run a marked batch
-      Given the batch admits every SCHEDULED publication whose title or description is blank after trimming
+      Given the batch admits every undelivered publication whose title or description is blank after trimming
       When the admitted publications are processed in order
       Then one record runs at a time outside the store lock
-      And only fields blank when the record started and unchanged since are merged; it becomes DESCRIBED when a merged field leaves a valid pair
+      And only fields blank when the record started and unchanged since are merged
       And each start and finish is reported and each success persisted before the next record
       And a finished record becomes editable immediately; aborting releases all remaining reservations
 

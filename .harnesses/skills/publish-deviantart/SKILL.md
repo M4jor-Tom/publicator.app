@@ -15,9 +15,9 @@ flag, or run them from anywhere and pass `--data-dir <path-to-art-data-dir>`
 nix run .#da-publish -- --data-dir <path-to-art-data-dir>
 ```
 
-Publishes ONE entry — the first `DESCRIBED` publication with an unpublished
-DeviantArt apparition in `publications.json` (add `--uuid <id>` to target a
-specific one). If it exits 0, the publication is done — stop here.
+Publishes ONE entry — the first publication with complete title and
+description, a planned date, and an unpublished DeviantArt apparition in
+`publications.json` (add `--uuid <id>` to target a specific one). If it exits 0, the publication is done — stop here.
 
 ## If it exits non-zero: classify before any manual step
 
@@ -52,8 +52,8 @@ it (so the next worker run doesn't fall through).
 ## Values for the current publication
 
 `<pub.path>` / `<pub.title>` / `<pub.schedule>` come from the first
-metadata-approved publication with an unpublished DeviantArt apparition in
-`publications.json` (stdlib-only, no app needed):
+publication with complete title and description, a planned date, and an
+unpublished DeviantArt apparition in `publications.json` (stdlib-only, no app needed):
 
 ```sh
 nix run <publicator.py>#echo-first -- --data-dir .
