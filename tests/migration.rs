@@ -44,7 +44,6 @@ fn migration_moves_shared_date_and_url_and_requires_verified_title() {
     .unwrap();
     assert_eq!(rows, before);
     assert_eq!(out[0]["title"], "Recovered Title");
-    assert_eq!(out[0]["state"], "DESCRIBED");
     assert_eq!(
         out[0]["apparitionTimestampIfDifferentThanSubmission"],
         1800000000
@@ -120,34 +119,30 @@ fn migration_requires_recovery_for_empty_legacy_title_and_accepts_verified_title
         )
         .unwrap();
         assert_eq!(out[0]["title"], "Verified");
-        assert_eq!(out[0]["state"], "DESCRIBED");
         assert_eq!(rows, before);
     }
 }
 
 #[test]
 fn migration_preserves_new_blank_drafts_and_is_idempotent() {
-    for state in ["PICKED", "SCHEDULED"] {
-        let row = json!({"uuid":"00000000-0000-4000-8000-000000000002", "state":state,
-            "title":"", "description":"", "submissionTimestamp":1700000000,
-            "files":[{"basename":"a.png", "sha512sum":"0".repeat(128)}], "apparitions":[]});
-        let first = migrate_rows(&vec![row.clone()], &[]).unwrap();
-        assert_eq!(first, vec![row]);
-        assert_eq!(
-            migrate(&first, &HashMap::new(), &Config::default()).unwrap(),
-            first
-        );
-    }
+    let row = json!({"uuid":"00000000-0000-4000-8000-000000000002",
+        "title":"", "description":"", "submissionTimestamp":1700000000,
+        "files":[{"basename":"a.png", "sha512sum":"0".repeat(128)}], "apparitions":[]});
+    let first = migrate_rows(&vec![row.clone()], &[]).unwrap();
+    assert_eq!(first, vec![row]);
+    assert_eq!(
+        migrate(&first, &HashMap::new(), &Config::default()).unwrap(),
+        first
+    );
 }
 
 #[test]
 fn legacy_generate_markers_are_blanked_and_embedded_text_is_kept() {
-    for (value, migrated, state) in [
-        (" [[PUBLICATOR:TODO_GENERATE]] ", "", "SCHEDULED"),
+    for (value, migrated) in [
+        (" [[PUBLICATOR:TODO_GENERATE]] ", ""),
         (
             "before [[PUBLICATOR:TODO_GENERATE]] after",
             "before [[PUBLICATOR:TODO_GENERATE]] after",
-            "DESCRIBED",
         ),
     ] {
         for field in ["title", "description"] {
@@ -162,7 +157,7 @@ fn legacy_generate_markers_are_blanked_and_embedded_text_is_kept() {
             let out = migrate_rows(&original, &[]).unwrap();
             assert_eq!(original, before);
             assert_eq!(out[0][field], migrated);
-            assert_eq!(out[0]["state"], state, "state follows blankness");
+            assert!(out[0].get("state").is_none(), "no state is inferred");
             assert_eq!(migrate_rows(&out, &[]).unwrap(), out);
             assert!(
                 original[0]["apparitions"][0]
@@ -171,16 +166,12 @@ fn legacy_generate_markers_are_blanked_and_embedded_text_is_kept() {
             );
         }
     }
-    // A stated row keeps its state; its exact marker is blanked all the same.
+    // An exact marker title is blanked all the same.
     let mut described = legacy();
-    described["state"] = json!("DESCRIBED");
     described["title"] = json!("[[PUBLICATOR:TODO_GENERATE]]");
     described["apparitions"][0]["urlElsePublicationName"] = described["title"].clone();
     let out = migrate_rows(&vec![described], &[]).unwrap();
-    assert_eq!(
-        (&out[0]["title"], &out[0]["state"]),
-        (&json!(""), &json!("DESCRIBED"))
-    );
+    assert_eq!(out[0]["title"], "");
 }
 
 #[test]
@@ -212,12 +203,11 @@ fn migration_rejects_existing_title_and_url_conflicts_without_mutation() {
 }
 
 #[test]
-fn migration_infers_described_for_pending_legacy_metadata() {
+fn migration_takes_the_legacy_title_for_pending_metadata() {
     let mut row = legacy();
     row["apparitions"][0]["state"] = json!("unpublished");
     row["apparitions"][0]["urlElsePublicationName"] = json!("Title");
     let out = migrate_rows(&vec![row], &[]).unwrap();
-    assert_eq!(out[0]["state"], "DESCRIBED");
     assert_eq!(out[0]["title"], "Title");
 }
 
@@ -252,10 +242,9 @@ fn migrated_partial_delivery_keeps_date_and_calendar_when_another_row_is_resched
         {"platformName":"pixiv", "state":"unpublished"}
     ]);
     let migrated = migrate_rows(&vec![history], &[]).unwrap();
-    assert_eq!(migrated[0]["state"], "DESCRIBED");
     assert_eq!(migrate_rows(&migrated, &[]).unwrap(), migrated);
     let f = common::Fixture::new();
-    let mut other = common::row(2, "PICKED");
+    let mut other = common::row(2);
     other["files"] = json!([]);
     f.write(json!([migrated[0], other]));
     let before = f.store.read().unwrap();

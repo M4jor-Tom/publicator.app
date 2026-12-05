@@ -3,7 +3,7 @@ use crate::{
     error::{Error, Result},
     images::{PreparedImage, prepare_ai_image_until},
     metadata::{Generated, GenerationRequest, MetadataClient, Source, VISION_MODELS},
-    model::{Phase, has_delivery_success, needs_generation, phase},
+    model::{has_delivery_success, needs_generation},
     store::Store,
     workflow,
 };
@@ -86,66 +86,12 @@ impl Application {
         }
         f(&self.store)
     }
-    /// Deletes an undelivered publication entry. Holds the publisher lock so no batch or
-    /// reconciliation runs meanwhile, and refuses a publication an unresolved attempt names:
-    /// its receipt must stay reconcilable against the row.
+    /// Deletes an undelivered publication entry; `workflow::delete_publication` holds the
+    /// publisher lock and refuses a publication an unresolved attempt names.
     pub fn delete_publication(&self, uuid: &str, now: i64) -> Result<()> {
-        self.unattempted(uuid, "deletion", || {
-            self.mutate(Some(uuid), |store| {
-                workflow::delete_publication(store, uuid, now)
-            })
+        self.mutate(Some(uuid), |store| {
+            workflow::delete_publication(store, uuid, now)
         })
-    }
-    /// Moves an undelivered publication back one state (DESCRIBED to SCHEDULED, SCHEDULED to
-    /// PICKED) under the same guards as deletion, returning the new phase.
-    pub fn roll_back(&self, uuid: &str) -> Result<Phase> {
-        self.unattempted(uuid, "rollback", || {
-            self.mutate(Some(uuid), |store| {
-                let rows = store.read()?;
-                let row = lookup(&rows, uuid)?;
-                if has_delivery_success(row) {
-                    return Err(Error::InvalidState(
-                        "delivered publications cannot be rolled back".into(),
-                    ));
-                }
-                match phase(row)? {
-                    Phase::Described => {
-                        workflow::return_to_metadata(store, uuid).map(|()| Phase::Scheduled)
-                    }
-                    Phase::Scheduled => {
-                        workflow::return_to_scheduling(store, uuid).map(|()| Phase::Picked)
-                    }
-                    Phase::Picked => Err(Error::InvalidState(
-                        "PICKED has no earlier state; use delete-publication to unpick it".into(),
-                    )),
-                }
-            })
-        })
-    }
-    /// The Publish action can only roll back a fresh DESCRIBED row, never an earlier phase.
-    #[cfg(feature = "desktop")]
-    pub(crate) fn return_to_describe(&self, uuid: &str) -> Result<()> {
-        self.unattempted(uuid, "rollback", || {
-            self.mutate(Some(uuid), |store| {
-                workflow::return_to_metadata(store, uuid)
-            })
-        })
-    }
-
-    /// Runs `f` under the publisher lock unless an unresolved attempt names `uuid`.
-    fn unattempted<R>(&self, uuid: &str, action: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
-        let data_dir = &self.store.paths().data_dir;
-        let _lock = crate::publish_journal::publisher_lock(data_dir)?;
-        if crate::publish_journal::PublishJournal::new(data_dir)?
-            .blocked_attempts_locked(&self.store)?
-            .iter()
-            .any(|attempt| attempt.uuid == uuid)
-        {
-            return Err(Error::ReconciliationRequired(format!(
-                "unresolved publish attempt blocks {action}"
-            )));
-        }
-        f()
     }
     pub async fn generate_one(&self, uuid: &str, request: GenerationRequest) -> Result<Generated> {
         validate_request(&request)?;
@@ -156,11 +102,7 @@ impl Application {
             return Err(Error::Busy("publishing is already active".into()));
         }
         let row = lookup(&rows, uuid)?;
-        if phase(row)? != Phase::Scheduled {
-            return Err(Error::InvalidState(
-                "generation requires SCHEDULED publication".into(),
-            ));
-        }
+        self.require_editable(row, uuid)?;
         let image = crate::artwork::resolve(&self.store.paths().data_dir, row)?;
         // The draft generation started from; completion overwrites only fields still holding it.
         let admitted = WorkflowMetadata::of(row);
@@ -174,6 +116,21 @@ impl Application {
         self.preflight_local(&request, deadline).await?;
         self.generate_accepted(uuid, &image, &admitted, &request, deadline)
             .await
+    }
+    /// Refuses, before any image preparation or provider request, a row whose save would be
+    /// refused: delivered or named by an unresolved attempt.
+    fn require_editable(&self, row: &Value, uuid: &str) -> Result<()> {
+        if has_delivery_success(row) {
+            return Err(Error::InvalidState(
+                "title and description are locked after delivery".into(),
+            ));
+        }
+        if workflow::with_held(&self.store, |held| Ok(held.contains(uuid)))? {
+            return Err(Error::ReconciliationRequired(
+                "unresolved publish attempt blocks generation".into(),
+            ));
+        }
+        Ok(())
     }
     pub async fn generate_marked(&self, request: &GenerationRequest) -> Result<BatchReport> {
         self.generate_marked_with_events(request, None, |_| {})
@@ -527,7 +484,7 @@ mod persistence_tests {
         format!("00000000-0000-4000-8000-{n:012}")
     }
 
-    /// SCHEDULED rows 1 and 2 over distinct real PNGs and hashes; `marked` rows await generation.
+    /// Undelivered rows 1 and 2 over distinct real PNGs and hashes; `marked` rows await generation.
     fn fixture(marked: bool) -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
         let text = |plain: &str| if marked { "" } else { plain }.to_owned();
@@ -536,7 +493,7 @@ mod persistence_tests {
             .map(|n| {
                 let image = root.path().join(format!("{n}.png"));
                 crate::image_fixture::solid_image(&image, &format!("rgb({n},0,0)"), 2, 2);
-                json!({"uuid": id(*n), "state": "SCHEDULED", "title": text("Title"),
+                json!({"uuid": id(*n), "title": text("Title"),
                     "description": text("Description"), "submissionTimestamp": 1_700_000_000,
                     "files": [{"basename": format!("{n}.png"),
                         "sha512sum": crate::images::file_sha512(&image).unwrap()}],
@@ -635,7 +592,6 @@ mod persistence_tests {
             saved[1]["title"], "Second",
             "OpenRouter batches start from the last row"
         );
-        assert_eq!(saved[1]["state"], "DESCRIBED");
         assert_eq!(saved[0]["title"], "");
         assert_released(&app);
     }

@@ -76,7 +76,7 @@ fn fixture() -> Fixture {
 }
 
 fn described(sha512sum: String) -> Value {
-    let mut publication = row(1, "DESCRIBED");
+    let mut publication = row(1);
     publication["files"] = json!([{"basename": "art.png", "sha512sum": sha512sum}]);
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_039_600);
     publication["apparitions"] = json!([{

@@ -1,7 +1,7 @@
 use crate::{
     artwork::{self, Artwork},
     error::{Error, Result},
-    model::{Phase, phase, recorded_sha512, validate_metadata},
+    model::{has_planned_date, recorded_sha512, validate_metadata},
     publish_protocol::{PublishJob, WorkerEvent},
     store::{Flock, Store, write_atomic},
 };
@@ -145,6 +145,11 @@ pub fn pending_approval(store: &Store, uuid: &str) -> Result<Option<(ApprovedSna
     {
         return Ok(None);
     }
+    if !has_planned_date(row) {
+        return Err(Error::InvalidState(
+            "publishing requires a planned date".into(),
+        ));
+    }
     approval(store, row).map(Some)
 }
 
@@ -154,11 +159,6 @@ fn snapshot_row(store: &Store, row: &Value) -> Result<ApprovedSnapshot> {
 
 fn approval(store: &Store, row: &Value) -> Result<(ApprovedSnapshot, Artwork)> {
     let uuid = string(row, "uuid")?;
-    if !matches!(phase(row)?, Phase::Described) {
-        return Err(Error::InvalidState(
-            "publishing requires DESCRIBED publication".into(),
-        ));
-    }
     let (title, description) = approved_metadata(row)?;
     let app = approved_delivery(row, uuid)?;
     let schedule_epoch = row
@@ -867,7 +867,6 @@ fn strings(row: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 fn row_matches_snapshot(row: &Value, approved: &ApprovedSnapshot) -> Result<bool> {
-    let phase_valid = phase(row)? == Phase::Described;
     let apps = row
         .get("apparitions")
         .and_then(Value::as_array)
@@ -878,16 +877,17 @@ fn row_matches_snapshot(row: &Value, approved: &ApprovedSnapshot) -> Result<bool
     else {
         return Ok(false);
     };
-    Ok(phase_valid
-        && row.get("uuid").and_then(Value::as_str) == Some(&approved.uuid)
-        && row.get("title").and_then(Value::as_str) == Some(&approved.title)
-        && row.get("description").and_then(Value::as_str) == Some(&approved.description)
-        && row
-            .get("apparitionTimestampIfDifferentThanSubmission")
-            .and_then(Value::as_i64)
-            .or_else(|| row.get("submissionTimestamp").and_then(Value::as_i64))
-            == Some(approved.schedule_epoch)
-        && row_options_match(row, app, approved)?)
+    Ok(
+        row.get("uuid").and_then(Value::as_str) == Some(&approved.uuid)
+            && row.get("title").and_then(Value::as_str) == Some(&approved.title)
+            && row.get("description").and_then(Value::as_str) == Some(&approved.description)
+            && row
+                .get("apparitionTimestampIfDifferentThanSubmission")
+                .and_then(Value::as_i64)
+                .or_else(|| row.get("submissionTimestamp").and_then(Value::as_i64))
+                == Some(approved.schedule_epoch)
+            && row_options_match(row, app, approved)?,
+    )
 }
 
 fn row_options_match(row: &Value, app: &Value, approved: &ApprovedSnapshot) -> Result<bool> {
@@ -1096,7 +1096,7 @@ mod durability_tests {
         let image = data.join("art.png");
         crate::image_fixture::solid_image(&image, "white", 3, 2);
         std::fs::write(data.join("tags.txt"), "tag\\n").unwrap();
-        let publication = json!({"uuid":"00000000-0000-4000-8000-000000000001", "state":"DESCRIBED", "title":"Title", "description":"Description", "submissionTimestamp":1700002800, "apparitionTimestampIfDifferentThanSubmission":1700002800, "files":[{"basename":"art.png","sha512sum":crate::images::file_sha512(&image).unwrap()}], "apparitions":[{"platformName":"deviantart","state":"unpublished"}]});
+        let publication = json!({"uuid":"00000000-0000-4000-8000-000000000001", "title":"Title", "description":"Description", "submissionTimestamp":1700002800, "apparitionTimestampIfDifferentThanSubmission":1700002800, "files":[{"basename":"art.png","sha512sum":crate::images::file_sha512(&image).unwrap()}], "apparitions":[{"platformName":"deviantart","state":"unpublished"}]});
         std::fs::write(
             data.join("publications.json"),
             serde_json::to_vec(&json!([publication])).unwrap(),

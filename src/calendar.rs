@@ -1,6 +1,6 @@
 use crate::{
     error::{Error, Result},
-    model::{Delivery, Phase, effective_schedule, needs_generation, phase},
+    model::{Delivery, effective_schedule, needs_generation},
 };
 use chrono::{DateTime, Datelike, NaiveDate, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -79,7 +79,7 @@ pub fn timeline(rows: &[Value]) -> Result<Vec<Event>> {
 }
 
 fn event_timestamp(row: &Value, has_platform: bool) -> Option<i64> {
-    if !has_platform && phase(row).ok() == Some(Phase::Picked) {
+    if !has_platform {
         // Pick saves a submission timestamp even when there is no slot.
         row.get("apparitionTimestampIfDifferentThanSubmission")
             .and_then(Value::as_i64)

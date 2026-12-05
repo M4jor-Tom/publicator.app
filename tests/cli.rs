@@ -21,7 +21,7 @@ fn marked_data(root: &std::path::Path) {
         root.join("publications.json"),
         json!([{
             "uuid":"00000000-0000-4000-8000-000000000001",
-            "state":"SCHEDULED", "title":"",
+            "title":"",
             "description":"", "submissionTimestamp":1700000000,
             "files":[{"basename":"art.png","sha512sum":hash}], "apparitions":[]
         }])
@@ -42,16 +42,16 @@ fn llmfit(root: &std::path::Path) -> std::path::PathBuf {
 
 fn publication_batch(root: &std::path::Path) {
     use common::{id, row};
-    let mut historical = row(1, "DESCRIBED");
+    let mut historical = common::dated(row(1));
     historical["apparitions"] = json!([{"platformName":"historical-site","state":"unpublished"}]);
-    let mut unrelated = row(2, "PICKED");
+    let mut unrelated = row(2);
     unrelated["apparitions"] =
         json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]}]);
     let mut rows = vec![historical, unrelated];
     for n in 3..=4 {
         let image = root.join(format!("art{n}.png"));
         common::solid_image(&image, "white", 4, 4);
-        let mut item = row(n, "DESCRIBED");
+        let mut item = row(n);
         item["files"][0]["basename"] = json!(format!("art{n}.png"));
         item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
         item["apparitionTimestampIfDifferentThanSubmission"] = json!(1700002800);
@@ -571,13 +571,12 @@ fn cli_local_consent_paths_are_terminal_and_nonterminal_safe() {
                 "/api/chat"
             ]
         );
-        assert_eq!(
-            serde_json::from_slice::<Value>(
+        assert!(publicator::model::metadata_complete(
+            &serde_json::from_slice::<Value>(
                 &fs::read(root.path().join("publications.json")).unwrap()
             )
-            .unwrap()[0]["state"],
-            "DESCRIBED"
-        );
+            .unwrap()[0]
+        ));
     }
 
     // An already-installed model and an empty eligible batch never prompt.
@@ -686,8 +685,8 @@ fn echo_first_uses_configured_timezone_and_vision_models_only_runs_llmfit() {
 /// One pending DeviantArt row whose `art.png` records the hash of `recorded`'s bytes.
 fn echo_first_data(root: &std::path::Path, recorded: &std::path::Path) {
     fs::write(root.join("publications.json"), json!([{
-        "uuid":"00000000-0000-4000-8000-000000000001", "state":"DESCRIBED", "title":"Title", "description":"Description",
-        "submissionTimestamp":1700000000,
+        "uuid":"00000000-0000-4000-8000-000000000001", "title":"Title", "description":"Description",
+        "submissionTimestamp":1700000000, "apparitionTimestampIfDifferentThanSubmission":1700000000,
         "files":[{"basename":"art.png","sha512sum":publicator::images::file_sha512(recorded).unwrap()}],
         "apparitions":[{"platformName":"deviantart","state":"unpublished"}]
     }]).to_string()).unwrap();
@@ -779,7 +778,7 @@ fn publish_fixture() -> common::Fixture {
     let image = f.image("art.png", 4, 4);
     fs::write(f.path("tags.txt"), "tag\n").unwrap();
     fs::write(f.path("publicator.toml"), "tags='tags.txt'\n").unwrap();
-    let mut publication = common::row(1, "DESCRIBED");
+    let mut publication = common::row(1);
     publication["files"][0]["basename"] = json!("art.png");
     publication["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1700002800);
@@ -1246,66 +1245,11 @@ fn dummy_data_initializes_a_fresh_valid_root_and_refuses_to_reinitialize_it() {
     assert_eq!(fs::read(data.join("publications.json")).unwrap(), saved);
 }
 
-/// A DESCRIBED row whose DeviantArt delivery already succeeded.
+/// A dated row whose DeviantArt delivery already succeeded.
 fn delivered(n: u64) -> serde_json::Value {
-    let mut row = common::row(n, "DESCRIBED");
+    let mut row = common::dated(common::row(n));
     row["apparitions"] = json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
     row
-}
-
-#[test]
-fn roll_back_steps_back_one_state_and_refuses_picked_and_delivered() {
-    let root = tempdir().unwrap();
-    let data_dir = root.path().to_str().unwrap();
-    let json = root.path().join("publications.json");
-    fs::write(
-        &json,
-        serde_json::to_vec(&serde_json::json!([
-            common::row(1, "DESCRIBED"),
-            delivered(2)
-        ]))
-        .unwrap(),
-    )
-    .unwrap();
-    let roll_back = |n| {
-        cli(
-            root.path(),
-            &[
-                "roll-back",
-                "--data-dir",
-                data_dir,
-                "--uuid",
-                &common::id(n),
-            ],
-        )
-    };
-    for state in ["SCHEDULED", "PICKED"] {
-        let rolled = roll_back(1);
-        assert!(
-            rolled.status.success(),
-            "{}",
-            String::from_utf8_lossy(&rolled.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&rolled.stdout).trim(),
-            format!("rolled back {} to {state}", common::id(1))
-        );
-        let rows: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-        assert_eq!(rows[0]["state"], state);
-        assert_eq!(rows[0]["title"], "Title");
-        assert_eq!(rows[0]["description"], "Description");
-    }
-    let before = fs::read(&json).unwrap();
-    let picked = roll_back(1);
-    assert!(!picked.status.success());
-    assert!(String::from_utf8_lossy(&picked.stderr).contains("delete-publication"));
-    let delivered = roll_back(2);
-    assert!(!delivered.status.success());
-    assert!(
-        String::from_utf8_lossy(&delivered.stderr)
-            .contains("delivered publications cannot be rolled back")
-    );
-    assert_eq!(fs::read(&json).unwrap(), before);
 }
 
 #[test]
@@ -1314,7 +1258,7 @@ fn delete_publication_removes_only_the_named_undelivered_entry() {
     let data_dir = root.path().to_str().unwrap();
     fs::write(
         root.path().join("publications.json"),
-        serde_json::to_vec(&serde_json::json!([common::row(1, "PICKED"), delivered(2)])).unwrap(),
+        serde_json::to_vec(&serde_json::json!([common::row(1), delivered(2)])).unwrap(),
     )
     .unwrap();
     let deleted = cli(

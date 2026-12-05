@@ -1,6 +1,5 @@
 use super::{App, Message, style};
 use crate::{
-    model::{Phase, has_delivery_success, phase},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{PublishCellOutcome, PublishCellState},
 };
@@ -295,7 +294,7 @@ fn platform_cell<'a>(
     }
     cell = cell.push(selection_view(state, publication, uuid, platform));
     if is_da && let Delivery::Pending(pending) = delivery(publication, platform) {
-        cell = cell.push(deviantart_actions(state, publication, uuid, pending));
+        cell = cell.push(deviantart_actions(state, uuid, pending));
     }
     cell.into()
 }
@@ -326,7 +325,6 @@ fn selection_view<'a>(
 
 fn deviantart_actions<'a>(
     state: &'a App,
-    publication: &'a Value,
     uuid: &'a str,
     pending: Option<&'a Value>,
 ) -> Element<'a, Message> {
@@ -335,18 +333,8 @@ fn deviantart_actions<'a>(
     if let Some(outcome) = outcome_text(outcome.as_ref()) {
         cell = cell.push(text(outcome));
     }
-    if matches!(phase(publication), Ok(Phase::Described)) {
-        if let Some(apparition) = pending {
-            cell = cell.push(options_view(state, uuid, apparition));
-        }
-        if !has_delivery_success(publication) {
-            cell = cell.push(
-                button("Return to Describe").on_press_maybe(
-                    (!state.selection_locked(Some(uuid)))
-                        .then(|| Message::ReturnToDescribe(uuid.to_owned())),
-                ),
-            );
-        }
+    if let Some(apparition) = pending {
+        cell = cell.push(options_view(state, uuid, apparition));
     }
     cell.into()
 }
@@ -581,17 +569,20 @@ mod tests {
     #[test]
     fn revealed_publish_publication_is_first_in_the_scroll_list() {
         let rows = vec![
-            serde_json::json!({"uuid":"first", "state":"DESCRIBED"}),
-            serde_json::json!({"uuid":"target", "state":"DESCRIBED"}),
+            serde_json::json!({"uuid":"first"}),
+            serde_json::json!({"uuid":"target"}),
         ];
         let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
     }
 
     #[test]
-    fn every_picked_phase_is_listed_once() {
-        let rows =
-            ["PICKED", "SCHEDULED", "DESCRIBED"].map(|state| serde_json::json!({"state":state}));
+    fn every_publication_is_listed_once() {
+        let rows = [
+            serde_json::json!({"uuid":"undated"}),
+            serde_json::json!({"uuid":"dated", "apparitionTimestampIfDifferentThanSubmission": 1}),
+            serde_json::json!({"uuid":"delivered", "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]}),
+        ];
         assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
     }
 }

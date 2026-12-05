@@ -12,7 +12,7 @@ use crate::{
     application::{Application as CoreApplication, BatchEvent},
     images::{BasenameIndex, Candidate},
     metadata::{GenerationRequest, LocalStatus, ModelOption, Source, VISION_MODELS},
-    model::{Phase, has_delivery_success, phase},
+    model::{has_delivery_success, has_planned_date, metadata_complete},
     prompts::{PromptArchive, PromptMatch, SearchMatches},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{
@@ -278,8 +278,6 @@ pub enum Message {
         profile: String,
     },
     SuggestedDate(String),
-    ApproveDate(String),
-    ReturnToPick(String),
     AskDeletePublication(String),
     ConfirmDeletePublication,
     CancelDeletePublication,
@@ -288,9 +286,6 @@ pub enum Message {
         result: Result<(), String>,
     },
     SaveDraft(String),
-    ApproveMetadata(String),
-    ReturnToSchedule(String),
-    ReturnToDescribe(String),
     GenerateOne(String),
     GenerateMarked,
     ConfirmLocalInstall,
@@ -449,8 +444,6 @@ pub struct App {
     pending_generation: Option<String>,
     pending_generation_install: bool,
     pending_generation_batch: Option<Vec<String>>,
-    pending_approval: Option<String>,
-    pending_return: Option<String>,
     pending_local_consent: Option<LocalInstallConsent>,
     local_fit: Option<LocalStatus>,
     local_status_request: u64,
@@ -556,8 +549,6 @@ impl App {
             pending_generation: None,
             pending_generation_install: false,
             pending_generation_batch: None,
-            pending_approval: None,
-            pending_return: None,
             pending_local_consent: None,
             local_fit: None,
             local_status_request: 0,
@@ -864,8 +855,6 @@ impl App {
             | Message::GenerationProgress(..)
             | Message::GenerationFinished { .. } => self.update_generation(message),
             Message::SaveDraft(..)
-            | Message::ApproveMetadata(..)
-            | Message::ReturnToSchedule(..)
             | Message::GenerateOne(..)
             | Message::GenerateMarked
             | Message::DescriptionAction { .. }
@@ -908,8 +897,7 @@ impl App {
             | Message::OptionTierChanged { .. }
             | Message::OptionGalleryChanged { .. }
             | Message::SaveOptions(..)
-            | Message::OptionsSaved { .. }
-            | Message::ReturnToDescribe(..) => self.update_options(message),
+            | Message::OptionsSaved { .. } => self.update_options(message),
             Message::ReconcileUrlChanged { .. }
             | Message::ReconcileAttempt { .. }
             | Message::ReconcileFinished { .. }
@@ -944,9 +932,7 @@ impl App {
             | Message::CustomTime { .. }
             | Message::SaveCustomDate(..)
             | Message::PresetDate { .. }
-            | Message::SuggestedDate(..)
-            | Message::ApproveDate(..)
-            | Message::ReturnToPick(..) => self.update_schedule(message),
+            | Message::SuggestedDate(..) => self.update_schedule(message),
             Message::AskDeletePublication(..)
             | Message::ConfirmDeletePublication
             | Message::CancelDeletePublication
@@ -977,8 +963,6 @@ impl App {
             | Message::GenerationProgress(..)
             | Message::GenerationFinished { .. }
             | Message::SaveDraft(..)
-            | Message::ApproveMetadata(..)
-            | Message::ReturnToSchedule(..)
             | Message::GenerateOne(..)
             | Message::GenerateMarked
             | Message::ToggleDescriptionEditor(..)
@@ -1178,8 +1162,6 @@ impl App {
     fn update_metadata(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SaveDraft(uuid) => self.save_draft(&uuid),
-            Message::ApproveMetadata(uuid) => self.approve_metadata(uuid),
-            Message::ReturnToSchedule(uuid) => self.return_to_schedule(uuid),
             Message::GenerateOne(uuid) => self.request_generation(uuid),
             Message::GenerateMarked => self.request_batch_generation(),
             Message::DescriptionAction { uuid, action } => self.on_description_action(uuid, action),
@@ -1227,7 +1209,6 @@ impl App {
             } => self.on_option_gallery_changed(uuid, value, selected),
             Message::SaveOptions(uuid) => self.save_options_task(uuid),
             Message::OptionsSaved { uuid, result } => self.on_options_saved(uuid, result),
-            Message::ReturnToDescribe(uuid) => self.return_to_describe(uuid),
             _ => unreachable!("message routed to options handler"),
         }
     }
@@ -1539,8 +1520,6 @@ impl App {
             Message::SuggestedDate(uuid) => {
                 return schedule::date_task(self, uuid, workflow::DateEdit::Suggested);
             }
-            Message::ApproveDate(uuid) => return schedule::approve_task(self, uuid),
-            Message::ReturnToPick(uuid) => return schedule::return_task(self, uuid),
             _ => unreachable!("message routed to schedule handler"),
         }
         Task::none()
@@ -1960,8 +1939,6 @@ impl App {
                     self.pending_publish = false;
                     self.pending_generation = None;
                     self.pending_generation_batch = None;
-                    self.pending_approval = None;
-                    self.pending_return = None;
                     self.pending_close = false;
                     self.busy = false;
                     return Task::none();
@@ -1983,12 +1960,6 @@ impl App {
             let install = std::mem::take(&mut self.pending_generation_install);
             let batch = self.pending_generation_batch.take();
             return self.start_generation((!uuid.is_empty()).then_some(uuid), install, batch);
-        }
-        if let Some(uuid) = self.pending_approval.take() {
-            return self.approve_metadata(uuid);
-        }
-        if let Some(uuid) = self.pending_return.take() {
-            return self.return_to_schedule(uuid);
         }
         self.continue_after_drafts()
     }
@@ -2022,7 +1993,7 @@ impl App {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .any(|row| pending_deviantart(row).unwrap_or(false))
+            .any(pending_deviantart)
         {
             Some("No pending registered deliveries selected")
         } else {
@@ -2374,14 +2345,15 @@ impl App {
             self.result = Some(format!("Publication not found: {uuid}"));
             return Task::none();
         };
-        let target = match phase(row) {
-            Ok(Phase::Picked) => Tab::Schedule,
-            Ok(Phase::Scheduled) => Tab::Describe,
-            Ok(Phase::Described) => Tab::Publish,
-            Err(error) => {
-                self.result = Some(format!("Publication cannot be opened: {error}"));
-                return Task::none();
-            }
+        // The tab for whatever the publication still lacks; delivered rows are read-only there.
+        let target = if has_delivery_success(row) {
+            Tab::Publish
+        } else if !has_planned_date(row) {
+            Tab::Schedule
+        } else if !metadata_complete(row) {
+            Tab::Describe
+        } else {
+            Tab::Publish
         };
         self.pending_jump = Some(uuid.clone());
         if self.any_dirty() {
@@ -2477,11 +2449,10 @@ impl App {
     fn options_locked(&self, uuid: &str) -> bool {
         self.selection_locked(Some(uuid))
             || !self.publication(uuid).is_some_and(|row| {
-                matches!(phase(row), Ok(Phase::Described))
-                    && matches!(
-                        publish::delivery(row, "deviantart"),
-                        publish::Delivery::Pending(Some(_))
-                    )
+                matches!(
+                    publish::delivery(row, "deviantart"),
+                    publish::Delivery::Pending(Some(_))
+                )
             })
     }
 
@@ -2568,38 +2539,6 @@ impl App {
             .then(|| "Unresolved publish attempt must be reconciled before editing options".into())
     }
 
-    fn return_to_describe(&mut self, uuid: String) -> Task<Message> {
-        if self.selection_locked(Some(&uuid))
-            || !self.publication(&uuid).is_some_and(|row| {
-                matches!(phase(row), Ok(Phase::Described)) && !has_delivery_success(row)
-            })
-        {
-            return Task::none();
-        }
-        if self
-            .publish_options
-            .get(&uuid)
-            .is_some_and(|options| options.dirty)
-        {
-            self.result = Some("Save options before returning to Describe".into());
-            return Task::none();
-        }
-        let application = self.application.clone();
-        self.busy = true;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || application.return_to_describe(&uuid))
-                    .await
-                    .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-                    .map_err(|error| error.to_string())
-            },
-            |result| Message::WorkflowFinished {
-                message: "Returned to Describe".into(),
-                result,
-            },
-        )
-    }
-
     fn save_options_task(&mut self, uuid: String) -> Task<Message> {
         if self.busy {
             self.mark_options_save_error(&uuid, "Another operation is in progress");
@@ -2667,7 +2606,7 @@ impl App {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .filter(|row| pending_deviantart(row).unwrap_or(false))
+            .filter(|row| pending_deviantart(row))
             .filter_map(|row| {
                 Some(PublishCell {
                     uuid: row["uuid"].as_str()?.to_owned(),
@@ -2770,45 +2709,6 @@ impl App {
         }
         let sent = draft.begin_save();
         self.save_task(uuid.to_owned(), sent)
-    }
-
-    fn approve_metadata(&mut self, uuid: String) -> Task<Message> {
-        if self.generation_blocked(&uuid) {
-            return Task::none();
-        }
-        if self.drafts.get(&uuid).is_some_and(Draft::is_dirty) {
-            self.pending_approval = Some(uuid.clone());
-            return self.save_uuid(&uuid);
-        }
-        let application = self.application.clone();
-        self.busy = true;
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    application.mutate(Some(&uuid), |store| {
-                        workflow::approve_metadata(store, &uuid)
-                    })
-                })
-                .await
-                .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-                .map_err(|error| error.to_string())
-            },
-            |result| Message::WorkflowFinished {
-                message: "Approved metadata".into(),
-                result,
-            },
-        )
-    }
-
-    fn return_to_schedule(&mut self, uuid: String) -> Task<Message> {
-        if self.generation_blocked(&uuid) {
-            return Task::none();
-        }
-        if self.drafts.get(&uuid).is_some_and(Draft::is_dirty) {
-            self.pending_return = Some(uuid.clone());
-            return self.save_uuid(&uuid);
-        }
-        schedule::return_task(self, uuid)
     }
 
     fn request_generation(&mut self, uuid: String) -> Task<Message> {
@@ -3035,7 +2935,7 @@ impl App {
         let count = |tab| match tab {
             Tab::Pick => Some(self.candidates.len()),
             Tab::Schedule => Some(schedule::ordered_rows(rows, None).len()),
-            Tab::Describe => Some(describe::ordered_rows(rows, &[], None, |_| false).len()),
+            Tab::Describe => Some(describe::ordered_rows(rows, &[], None).len()),
             Tab::Publish => Some(rows.len()),
             Tab::Calendar => None,
         };
@@ -3365,13 +3265,13 @@ mod tests {
 
         let (mut app, _root) = app();
         let id = |suffix: u8| format!("00000000-0000-4000-8000-{suffix:012}");
-        let publication = |uuid: String, state: &str, apparitions: Value| {
+        let publication = |uuid: String, apparitions: Value| {
             json!({
                 "uuid": uuid,
-                "state": state,
                 "title": "Title",
                 "description": "Description",
                 "submissionTimestamp": 1700000000,
+                "apparitionTimestampIfDifferentThanSubmission": 1700000000,
                 "files": [],
                 "apparitions": apparitions,
             })
@@ -3379,18 +3279,15 @@ mod tests {
         let rows = vec![
             publication(
                 id(1),
-                "DESCRIBED",
                 json!([{"platformName":"deviantart","state":"unpublished"}]),
             ),
-            publication(id(2), "DESCRIBED", json!([])),
+            publication(id(2), json!([])),
             publication(
                 id(3),
-                "DESCRIBED",
                 json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/locked"}]),
             ),
             publication(
                 id(4),
-                "DESCRIBED",
                 json!([{"platformName":"deviantart","state":"unpublished"}]),
             ),
         ];
@@ -3554,7 +3451,7 @@ mod tests {
             }),
         );
         let publication = serde_json::json!({
-            "uuid":"shared-prompt", "state":"DESCRIBED", "title":"Shared title",
+            "uuid":"shared-prompt", "title":"Shared title",
             "description":"Description", "submissionTimestamp":1,
             "files":[{"basename":"shared.png"}],
             "apparitions":[
@@ -3590,7 +3487,7 @@ mod tests {
         app.candidates = vec![picked.clone(), deleted.clone(), kept.clone()];
         std::fs::remove_file(&deleted.path).unwrap();
         let row = serde_json::json!({
-            "uuid": uuid(1), "state": "PICKED", "title": "Title", "description": "Description",
+            "uuid": uuid(1), "title": "Title", "description": "Description",
             "submissionTimestamp": 1_700_002_800,
             "files": [{"basename": "elsewhere.png", "sha512sum": picked.sha512}],
             "apparitions": []
@@ -4055,12 +3952,12 @@ done
         assert!(exact(&app), "{:?}", app.prompt_matches.get(&candidate.path));
     }
 
-    /// A SCHEDULED row whose `{n}.png` exists in `root` with its real hash, as generation needs.
+    /// A row whose `{n}.png` exists in `root` with its real hash, as generation needs.
     fn art_row(root: &Path, n: u64) -> Value {
         let image = root.join(format!("{n}.png"));
         crate::image_fixture::solid_image(&image, "white", 4, 3);
         serde_json::json!({
-            "uuid": uuid(n), "state": "SCHEDULED", "title": "Title", "description": "Description",
+            "uuid": uuid(n), "title": "Title", "description": "Description",
             "submissionTimestamp": 1_700_002_800,
             "files": [{"basename": format!("{n}.png"), "sha512sum": crate::images::file_sha512(&image).unwrap()}],
             "apparitions": []
@@ -4175,9 +4072,6 @@ done
             ))
         );
         assert_eq!(stored(&app, &three), before);
-        let rows = app.application.store().read().unwrap();
-        let row = rows.iter().find(|row| row["uuid"] == three).unwrap();
-        assert_eq!(row["state"], "SCHEDULED");
         assert_eq!(shown(&app, &three), stored(&app, &three));
         assert_eq!(
             shown(&app, &two),
@@ -4243,7 +4137,7 @@ done
 
     fn calendar_row(n: u64, basename: &str) -> Value {
         serde_json::json!({
-            "uuid": uuid(n), "state": "DESCRIBED", "title": "Title", "description": "Description",
+            "uuid": uuid(n), "title": "Title", "description": "Description",
             "submissionTimestamp": 1_700_002_800,
             "files": [{"basename": basename, "sha512sum": "0".repeat(128)}],
             "apparitions": [{"platformName": "deviantart", "state": "unpublished"}]
@@ -4463,7 +4357,7 @@ done
     }
 
     #[test]
-    fn custom_date_input_ends_at_a_date_save_or_refresh_and_blocks_its_approval() {
+    fn custom_date_input_ends_at_a_date_save_or_refresh() {
         let (mut app, root) = app();
         let [first, second] = [1, 2].map(uuid);
         for id in [&first, &second] {
@@ -4472,10 +4366,6 @@ done
                 value: "2027-01-01".into(),
             });
         }
-        let refused = app.update(Message::ApproveDate(second.clone()));
-        assert!(iced_runtime::task::into_stream(refused).is_none());
-        assert!(app.result.as_deref().unwrap().contains("Save Custom"));
-
         let _preset = app.update(Message::PresetDate {
             uuid: first.clone(),
             profile: "default".into(),

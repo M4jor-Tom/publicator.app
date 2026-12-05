@@ -2,7 +2,7 @@ use super::{App, Message, style};
 use crate::{
     application::Application,
     error::Result,
-    model::{Phase, effective_schedule, phase},
+    model::{effective_schedule, has_delivery_success},
     scheduling::{profiles, timezone},
     workflow::{self, DateEdit},
 };
@@ -49,57 +49,6 @@ pub(super) fn custom_task(app: &mut App, uuid: String) -> Task<Message> {
         return Task::none();
     };
     date_task(app, uuid, DateEdit::Custom(format!("{date}T{time}")))
-}
-
-pub(super) fn approve_task(app: &mut App, uuid: String) -> Task<Message> {
-    // The card shows the unsaved input, so approving would approve a different, hidden date.
-    if app.custom_dates.contains_key(&uuid) {
-        app.result = Some("Save Custom or choose a date before approving".into());
-        return Task::none();
-    }
-    let application = app.application.clone();
-    app.busy = true;
-    Task::perform(
-        async move {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            tokio::task::spawn_blocking(move || {
-                application.mutate(Some(&uuid), |store| {
-                    workflow::approve_date(store, &uuid, now)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-            .map_err(|error| error.to_string())
-        },
-        |result| Message::WorkflowFinished {
-            message: "Approved schedule".into(),
-            result,
-        },
-    )
-}
-
-pub(super) fn return_task(app: &mut App, uuid: String) -> Task<Message> {
-    let application = app.application.clone();
-    app.busy = true;
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                application.mutate(Some(&uuid), |store| {
-                    workflow::return_to_scheduling(store, &uuid)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-            .map_err(|error| error.to_string())
-        },
-        |result| Message::WorkflowFinished {
-            message: "Returned to scheduling".into(),
-            result,
-        },
-    )
 }
 
 pub(super) fn delete_task(app: &mut App) -> Task<Message> {
@@ -190,7 +139,6 @@ pub fn view(state: &App) -> Element<'_, Message> {
     );
     let mut cards = Vec::new();
     for row in rows {
-        let current = phase(row).ok();
         let Some(uuid) = row.get("uuid").and_then(Value::as_str) else {
             continue;
         };
@@ -200,11 +148,7 @@ pub fn view(state: &App) -> Element<'_, Message> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("Untitled");
-        cards.push(if current == Some(Phase::Scheduled) {
-            scheduled_card(state, row, uuid, title)
-        } else {
-            picked_card(state, row, uuid, title, &configured_profiles)
-        });
+        cards.push(date_card(state, row, uuid, title, &configured_profiles));
     }
     column![text("Schedule dates are shown in the configured timezone.").color(style::MUTED)]
         .push(super::floating(
@@ -215,28 +159,7 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn scheduled_card<'a>(
-    state: &'a App,
-    row: &Value,
-    uuid: String,
-    title: &str,
-) -> Element<'a, Message> {
-    let mut card = column![
-        state.row_art(&uuid, 240.0),
-        text(format!("{title} — {}", date_label(state, row))),
-    ]
-    .spacing(8);
-    if state.revealed_publication() == Some(uuid.as_str()) {
-        card = card.push(style::warning("Opened from Calendar"));
-    }
-    style::card(
-        card.push(style::wide("Return to Pick").on_press(Message::ReturnToPick(uuid.clone())))
-            .push(delete_button(uuid)),
-    )
-    .into()
-}
-
-fn picked_card<'a>(
+fn date_card<'a>(
     state: &'a App,
     row: &Value,
     uuid: String,
@@ -298,25 +221,17 @@ fn picked_card<'a>(
     if effective_schedule(row).is_some() {
         card = card
             .push(style::wide("Use suggestion").on_press(Message::SuggestedDate(uuid.clone())))
-            .push(style::wide("Approve date").on_press(Message::ApproveDate(uuid.clone())))
             .push(text("Suggested date available"));
     } else {
         card = card
             .push(style::wide("Use suggestion (unavailable)"))
-            .push(style::wide("Approve date (unavailable)"))
-            .push(style::warning(
-                "No suggestion available; approval is disabled",
-            ));
+            .push(style::warning("No suggestion available"));
     }
     style::card(card.push(delete_button(uuid))).into()
 }
 
 pub(super) fn ordered_rows<'a>(rows: &'a [Value], target: Option<&str>) -> Vec<&'a Value> {
-    super::revealed_rows(
-        rows.iter()
-            .filter(|row| matches!(phase(row), Ok(Phase::Picked | Phase::Scheduled))),
-        target,
-    )
+    super::revealed_rows(rows.iter().filter(|row| !has_delivery_success(row)), target)
 }
 
 #[cfg(test)]
@@ -326,8 +241,8 @@ mod tests {
     #[test]
     fn revealed_schedule_publication_is_first_in_the_scroll_list() {
         let rows = vec![
-            serde_json::json!({"uuid":"first", "state":"PICKED"}),
-            serde_json::json!({"uuid":"target", "state":"SCHEDULED"}),
+            serde_json::json!({"uuid":"first"}),
+            serde_json::json!({"uuid":"target"}),
         ];
         let ordered = ordered_rows(&rows, Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");

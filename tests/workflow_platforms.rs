@@ -10,10 +10,7 @@ use serde_json::json;
 #[test]
 fn both_platforms_can_be_selected_before_metadata_or_date_approval() {
     let f = Fixture::new();
-    let rows = json!([
-        with_blank_metadata(row(1, "PICKED")),
-        with_blank_metadata(row(2, "SCHEDULED"))
-    ]);
+    let rows = json!([with_blank_metadata(row(1)), with_blank_metadata(row(2))]);
     f.write(rows.clone());
     for number in [1, 2] {
         for platform in ["deviantart", "subscribestar"] {
@@ -36,13 +33,13 @@ fn both_platforms_can_be_selected_before_metadata_or_date_approval() {
 #[test]
 fn column_selection_preserves_other_platforms_including_history() {
     let f = Fixture::new();
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     p["apparitions"] = json!([
         {"platformName":"pixiv","state":"unpublished"},
         {"platformName":"historical-platform","state":"published_or_scheduled","url":"https://example.test/archive"},
         {"platformName":"subscribestar","state":"unpublished"}
     ]);
-    let mut second = row(2, "SCHEDULED");
+    let mut second = row(2);
     second["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
     let before = json!([p, second]);
     f.write(before.clone());
@@ -63,7 +60,7 @@ fn column_selection_preserves_other_platforms_including_history() {
 #[test]
 fn subscribestar_selection_after_delivery_changes_only_its_apparition() {
     let f = Fixture::new();
-    let mut delivered = row(1, "DESCRIBED");
+    let mut delivered = common::dated(row(1));
     delivered["apparitions"] = json!([{
         "platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/delivered"
     }]);
@@ -79,23 +76,22 @@ fn subscribestar_selection_after_delivery_changes_only_its_apparition() {
 }
 
 #[test]
-fn selection_keeps_a_delivered_row_described_and_its_successful_cell_immutable() {
+fn selection_keeps_a_delivered_rows_successful_cell_immutable() {
     let f = Fixture::new();
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     p["apparitions"] = json!([
         {"platformName":"deviantart","state":"published_or_scheduled"}
     ]);
     f.write(json!([p]));
     assert!(select(&f.store, Some(&id(1)), "deviantart", false).is_err());
     select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
     assert_eq!(f.read()[0]["apparitions"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn new_pending_target_on_a_delivered_row_keeps_it_described() {
+fn new_pending_target_on_a_delivered_row_keeps_its_history() {
     let f = Fixture::new();
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     let historical = json!({
         "platformName":"pixiv",
         "state":"published_or_scheduled",
@@ -106,7 +102,6 @@ fn new_pending_target_on_a_delivered_row_keeps_it_described() {
     f.write(json!([p]));
     select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
     let saved = f.read();
-    assert_eq!(saved[0]["state"], "DESCRIBED");
     assert_eq!(
         saved[0]["apparitions"],
         json!([
@@ -117,9 +112,9 @@ fn new_pending_target_on_a_delivered_row_keeps_it_described() {
 }
 
 #[test]
-fn deselect_all_removes_only_the_pending_target_and_keeps_described() {
+fn deselect_all_removes_only_the_pending_target() {
     let f = Fixture::new();
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     let historical = json!({
         "platformName":"pixiv",
         "state":"published_or_scheduled",
@@ -133,14 +128,13 @@ fn deselect_all_removes_only_the_pending_target_and_keeps_described() {
     f.write(json!([p]));
     select(&f.store, None, "deviantart", false).unwrap();
     let saved = f.read();
-    assert_eq!(saved[0]["state"], "DESCRIBED");
     assert_eq!(saved[0]["apparitions"], json!([historical]));
 }
 
 #[test]
 fn a_platform_outside_the_selection_columns_cannot_be_selected() {
     let f = Fixture::new();
-    f.write(json!([row(1, "DESCRIBED")]));
+    f.write(json!([common::dated(row(1))]));
     assert!(select(&f.store, Some(&id(1)), "pixiv", true).is_err());
     assert_eq!(f.read()[0]["apparitions"], json!([]));
 }
@@ -157,9 +151,9 @@ fn profile_defaults_apply_once_to_new_deviantart_target_not_custom() {
         ..Config::default()
     };
     let f = Fixture::with_config(config);
-    let mut with_profile = row(1, "DESCRIBED");
+    let mut with_profile = common::dated(row(1));
     with_profile["scheduleProfile"] = json!("Standard");
-    let mut custom = row(2, "DESCRIBED");
+    let mut custom = common::dated(row(2));
     custom["scheduleProfile"] = json!("Custom");
     f.write(json!([with_profile, custom]));
     select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
@@ -181,7 +175,7 @@ fn options_edit_deviantart_not_first_historical_apparition_and_keep_unedited_pri
         ..Config::default()
     };
     let f = Fixture::with_config(config);
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     p["apparitions"] = json!([
         {"platformName":"pixiv","state":"unpublished","priceIfNotFree":99},
         {"platformName":"deviantart","state":"unpublished","priceIfNotFree":0}
@@ -236,7 +230,7 @@ fn options_edit_deviantart_not_first_historical_apparition_and_keep_unedited_pri
 #[test]
 fn options_reject_invalid_price_and_unconfigured_values_without_writing() {
     let f = Fixture::new();
-    let mut p = row(1, "DESCRIBED");
+    let mut p = common::dated(row(1));
     p["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
     f.write(json!([p]));
     for options in [
@@ -274,12 +268,12 @@ fn options_reject_invalid_price_and_unconfigured_values_without_writing() {
 #[test]
 fn absent_apparitions_behave_like_an_empty_collection() {
     let absent = || {
-        let mut publication = row(1, "DESCRIBED");
+        let mut publication = common::dated(row(1));
         publication
             .as_object_mut()
             .unwrap()
             .shift_remove("apparitions");
-        json!([publication, row(2, "DESCRIBED")])
+        json!([publication, common::dated(row(2))])
     };
     let pending = json!([{"platformName":"deviantart","state":"unpublished"}]);
     let f = Fixture::new();
@@ -297,7 +291,6 @@ fn absent_apparitions_behave_like_an_empty_collection() {
             .get("apparitions")
             .is_none_or(|apps| apps == &json!([]))
     );
-    assert_eq!(deselected[0]["state"], "DESCRIBED");
     f.write(absent());
     select(&f.store, Some(&id(1)), "deviantart", true).unwrap();
     assert_eq!(f.read()[0]["apparitions"], pending);
@@ -306,7 +299,7 @@ fn absent_apparitions_behave_like_an_empty_collection() {
     let saved = f.read();
     assert_eq!(saved[0]["apparitions"], pending);
     assert_eq!(saved[1]["apparitions"], pending);
-    let mut malformed = row(1, "DESCRIBED");
+    let mut malformed = common::dated(row(1));
     malformed["apparitions"] = json!({});
     f.write(json!([malformed]));
     assert!(select(&f.store, None, "deviantart", true).is_err());

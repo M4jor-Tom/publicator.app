@@ -53,17 +53,17 @@ fn selection_is_partial_when_only_one_pending_cell_is_checked() {
 #[test]
 fn status_line_lists_each_platform_da_first_and_tolerates_unknown_platforms() {
     let f = common::Fixture::new();
-    let mut delivered = common::row(1, "DESCRIBED");
+    let mut delivered = common::dated(common::row(1));
     delivered["apparitions"] = serde_json::json!([
         {"platformName":"subscribestar","state":"unpublished"},
         {"platformName":"deviantart","state":"published_or_scheduled"}
     ]);
-    let mut historical = common::row(2, "DESCRIBED");
+    let mut historical = common::dated(common::row(2));
     historical["apparitions"] = serde_json::json!([
         {"platformName":"historical-platform","state":"published_or_scheduled"},
         {"platformName":"pixiv","state":"unpublished"}
     ]);
-    let rows = vec![delivered, historical, common::row(3, "PICKED")];
+    let rows = vec![delivered, historical, common::row(3)];
     f.write(serde_json::json!(rows));
     let (mut app, _) = offline_ui(&f);
     let _ = app.update(Message::LoadFinished(0, Ok(rows.clone().into())));
@@ -84,7 +84,7 @@ async fn publish_checkbox_persists_registered_target_through_ui_task() {
     let f = common::Fixture::new();
     let store = Arc::new(f.store.clone());
     let row = serde_json::json!({
-        "uuid":"00000000-0000-4000-8000-000000000001", "state":"DESCRIBED",
+        "uuid":"00000000-0000-4000-8000-000000000001",
         "title":"Title", "description":"Description", "submissionTimestamp":1700000000,
         "files":[{"basename":"art.png","sha512sum":"0".repeat(128)}], "apparitions":[]
     });
@@ -111,8 +111,9 @@ async fn publish_dispatch_rejects_a_stale_saved_cell_set_before_worker_start() {
     let paths = Paths::resolve(Some(root.path()), None).unwrap();
     let store = Arc::new(Store::new(paths, Config::default()).unwrap());
     let mut row = serde_json::json!({
-        "uuid":"00000000-0000-4000-8000-000000000001", "state":"DESCRIBED",
+        "uuid":"00000000-0000-4000-8000-000000000001",
         "title":"Title", "description":"Description", "submissionTimestamp":1700000000,
+        "apparitionTimestampIfDifferentThanSubmission":1700000000,
         "files":[{"basename":"missing.png","sha512sum":"0".repeat(128)}],
         "apparitions":[{"platformName":"deviantart","state":"unpublished"}]
     });
@@ -192,7 +193,7 @@ fn publishing_fixture() -> common::Fixture {
 
 fn pending_publication(f: &common::Fixture, n: u64) -> serde_json::Value {
     let image = f.image(&format!("{n}.png"), 4, 3);
-    let mut row = common::row(n, "DESCRIBED");
+    let mut row = common::row(n);
     row["files"][0]["sha512sum"] =
         serde_json::json!(publicator::images::file_sha512(&image).unwrap());
     row["apparitionTimestampIfDifferentThanSubmission"] = serde_json::json!(1_700_002_800);
@@ -241,7 +242,7 @@ fn options_app() -> (App, Arc<Store>, tempfile::TempDir) {
     let f = common::Fixture::with_config(config);
     let store = Arc::new(f.store.clone());
     // Real artwork bytes: a publish from this app can fail only for the reason a test names.
-    let mut row = f.art_row(9, "DESCRIBED");
+    let mut row = common::dated(f.art_row(9));
     row["apparitions"] = serde_json::json!([{"platformName":"deviantart","state":"unpublished",
         "priceIfNotFree":2.5,"tiers":["Gold"],"galleries":["Art"]}]);
     let mut app = loaded_default_app(&f, row);
@@ -251,11 +252,12 @@ fn options_app() -> (App, Arc<Store>, tempfile::TempDir) {
     (app, store, f.root)
 }
 
+/// `options_app` whose dated row still lacks a description, so a Calendar jump opens Describe.
 fn scheduled_jump_app() -> (App, Arc<Store>, tempfile::TempDir) {
     let (mut app, store, root) = options_app();
     store
         .mutate(|rows| {
-            rows[0]["state"] = serde_json::json!("SCHEDULED");
+            rows[0]["description"] = serde_json::json!("");
             Ok(())
         })
         .unwrap();
@@ -546,7 +548,7 @@ async fn close_during_delayed_publish_waits_for_durable_receipt_and_cleanup() {
 /// reload (the publisher lock is held) until the durable outcome; then exactly one exit.
 async fn close_route_waits_for_publisher(close: Message, dirty: bool) {
     let scheduled = common::id(5);
-    let mut held = held_publish(&[31], &[common::row(5, "SCHEDULED")]).await;
+    let mut held = held_publish(&[31], &[common::row(5)]).await;
     if dirty {
         let _ = held.app.update(Message::Edited {
             uuid: scheduled.clone(),
@@ -809,37 +811,6 @@ async fn active_publish_locks_option_edits() {
     for message in common::ui::run(publish).await.messages {
         let _ = app.update(message);
     }
-}
-
-#[tokio::test]
-async fn return_to_describe_rolls_back_only_an_unlocked_idle_row() {
-    let (mut app, store, _root) = options_app();
-    let before = std::fs::read(&store.paths().json).unwrap();
-    let uuid = "00000000-0000-4000-8000-000000000009".to_owned();
-    let _ = app.update(Message::PublishLocksFinished(Ok([uuid.clone()].into())));
-    let _ = common::ui::send(&mut app, Message::ReturnToDescribe(uuid.clone())).await;
-    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
-    let _ = app.update(Message::PublishLocksFinished(Ok(
-        std::collections::HashSet::new(),
-    )));
-    let publish = app.update(Message::PublishSelected);
-    let _ = common::ui::run(app.update(Message::ReturnToDescribe(uuid.clone()))).await;
-    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
-    for message in common::ui::run(publish).await.messages {
-        let _ = app.update(message);
-    }
-    let _ = app.update(Message::LoadFinished(0, Ok(store.read().unwrap().into())));
-    let _ = app.update(Message::PublishLocksFinished(Ok(
-        std::collections::HashSet::new(),
-    )));
-    let task = app.update(Message::ReturnToDescribe(uuid));
-    common::ui::finish_workflow(&mut app, task).await;
-    let row = &store.read().unwrap()[0];
-    assert_eq!(row["state"], "SCHEDULED");
-    let original: serde_json::Value = serde_json::from_slice(&before).unwrap();
-    assert_eq!(row["title"], original[0]["title"]);
-    assert_eq!(row["description"], original[0]["description"]);
-    assert_eq!(app.status_message(), Some("Returned to Describe"));
 }
 
 #[tokio::test]
@@ -1178,13 +1149,12 @@ done"#,
 }
 
 #[tokio::test]
-async fn explicit_publish_submits_only_approved_pending_deviantart() {
+async fn explicit_publish_submits_only_sendable_pending_deviantart() {
     use serde_json::json;
 
     let f = publishing_fixture();
     let approved = pending_publication(&f, 1);
-    let mut early = common::with_blank_metadata(pending_publication(&f, 2));
-    early["state"] = json!("PICKED");
+    let early = common::with_blank_metadata(pending_publication(&f, 2));
     let mut unchecked = pending_publication(&f, 3);
     unchecked["apparitions"] = json!([]);
     let mut subscription = pending_publication(&f, 4);
@@ -1405,7 +1375,7 @@ async fn verified_scheduled_reconciliation_accepts_optional_actual_http_url() {
 #[test]
 fn calendar_projection_keeps_every_apparition_and_includes_current_configured_zone_month() {
     let rows = vec![serde_json::json!({
-        "uuid": common::id(1), "state":"DESCRIBED", "title":"Shared title",
+        "uuid": common::id(1), "title":"Shared title",
         "description":"Description", "submissionTimestamp":common::epoch("2024-02-01T01:30:00Z"),
         "files":[{"basename":"art.png"}],
         "apparitions":[
@@ -1493,7 +1463,7 @@ fn capture_url_without_opening(url: &str) -> Result<(), String> {
 async fn actual_url_message_dispatches_valid_http_url_and_refuses_invalid_full_url() {
     let f = common::Fixture::new();
     let store = Arc::new(f.store.clone());
-    let mut row = common::row(1, "DESCRIBED");
+    let mut row = common::dated(common::row(1));
     row["apparitions"] = serde_json::json!([{
         "platformName":"deviantart", "state":"published_or_scheduled",
         "url":"https://example.test/actual?x=1"
@@ -1559,10 +1529,10 @@ async fn configured_prompt_archive_resolves_pick_and_calendar_off_thread_and_mis
     }
     let exact_basename = exact_path.file_name().unwrap().to_str().unwrap().to_owned();
     f.write(serde_json::json!([
-        {"uuid":common::id(1),"state":"DESCRIBED","title":"Historical title","description":"Description","submissionTimestamp":1700000000,
+        {"uuid":common::id(1),"title":"Historical title","description":"Description","submissionTimestamp":1700000000,
          "files":[{"basename":exact_basename,"sha512sum":publicator::images::file_sha512(&exact_path).unwrap()}],
          "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/actual"},{"platformName":"historic","state":"unpublished"}]},
-        {"uuid":common::id(2),"state":"DESCRIBED","title":"Missing art title","description":"Description","submissionTimestamp":1700000000,
+        {"uuid":common::id(2),"title":"Missing art title","description":"Description","submissionTimestamp":1700000000,
          "files":[{"basename":"missing.png","sha512sum":"0".repeat(128)}],
          "apparitions":[{"platformName":"old-platform","state":"unpublished"}]}
     ]));
@@ -1651,7 +1621,7 @@ async fn expanded_calendar(
 #[tokio::test]
 async fn calendar_rows_sharing_a_basename_get_their_own_artwork_and_preview() {
     let f = common::Fixture::new();
-    let (mut rows, images, mut expected) = f.namesake_rows("DESCRIBED");
+    let (mut rows, images, mut expected) = f.namesake_rows();
     for publication in &mut rows {
         publication["apparitions"] =
             serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
@@ -1679,7 +1649,7 @@ async fn calendar_rows_sharing_a_basename_get_their_own_artwork_and_preview() {
 async fn calendar_row_without_recorded_hash_shows_an_error_not_an_unverified_preview() {
     let f = common::Fixture::new();
     common::solid_image(&f.path("art.png"), "white", 4, 3);
-    let mut publication = common::row(1, "DESCRIBED");
+    let mut publication = common::dated(common::row(1));
     publication["files"][0] = serde_json::json!({"basename": "art.png"});
     publication["apparitions"] =
         serde_json::json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
@@ -1727,21 +1697,30 @@ async fn publication_jump_flushes_draft_then_reveals_target_phase_and_scroll_act
 }
 
 #[tokio::test]
-async fn publication_jump_maps_all_phases_to_the_next_action() {
+async fn publication_jump_opens_the_tab_for_what_the_publication_lacks() {
     let (mut app, store, _root) = options_app();
-    for (phase, delivered, expected) in [
-        ("PICKED", false, Tab::Schedule),
-        ("SCHEDULED", false, Tab::Describe),
-        ("DESCRIBED", false, Tab::Publish),
-        ("DESCRIBED", true, Tab::Publish),
+    let undated = |row: &mut serde_json::Value| {
+        row.as_object_mut()
+            .unwrap()
+            .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    };
+    let blank_title = |row: &mut serde_json::Value| row["title"] = serde_json::json!("");
+    let complete = |_: &mut serde_json::Value| {};
+    let delivered = |row: &mut serde_json::Value| {
+        undated(row);
+        row["apparitions"][0]["state"] = serde_json::json!("published_or_scheduled");
+    };
+    let original = store.read().unwrap()[0].clone();
+    for (change, expected) in [
+        (&undated as &dyn Fn(&mut serde_json::Value), Tab::Schedule),
+        (&blank_title, Tab::Describe),
+        (&complete, Tab::Publish),
+        (&delivered, Tab::Publish),
     ] {
         store
             .mutate(|rows| {
-                rows[0]["state"] = serde_json::json!(phase);
-                if delivered {
-                    rows[0]["apparitions"][0]["state"] =
-                        serde_json::json!("published_or_scheduled");
-                }
+                rows[0] = original.clone();
+                change(&mut rows[0]);
                 Ok(())
             })
             .unwrap();

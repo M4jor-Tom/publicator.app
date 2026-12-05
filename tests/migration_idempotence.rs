@@ -61,10 +61,7 @@ fn legacy_rows() -> Publications {
             json!({"title": "[[PUBLICATOR:TODO_GENERATE]]", "description": "d",
             "apparitions": [marker]}),
         ),
-        extended(
-            5,
-            json!({"state": "PICKED", "title": "", "description": ""}),
-        ),
+        extended(5, json!({"title": "", "description": ""})),
     ]
 }
 
