@@ -66,17 +66,6 @@ fn migration_moves_shared_date_and_url_and_requires_verified_title() {
 }
 
 #[test]
-fn migration_turns_a_stored_appeared_into_described_idempotently() {
-    let mut row = legacy();
-    row["state"] = json!("APPEARED");
-    row["title"] = json!("Title");
-    row["apparitions"][0]["urlElsePublicationName"] = json!("Title");
-    let out = migrate_rows(&vec![row], &[]).unwrap();
-    assert_eq!(out[0]["state"], "DESCRIBED");
-    assert_eq!(migrate_rows(&out, &[]).unwrap(), out);
-}
-
-#[test]
 fn migration_rejects_conflicting_legacy_names_and_dates_without_mutation() {
     let mut row = legacy();
     row["apparitions"] = json!([

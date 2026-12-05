@@ -17,13 +17,12 @@ fn is_http_url(value: &str) -> bool {
 }
 
 fn inferred_state(row: &Value) -> String {
-    // Retired APPEARED copied delivery, which the apparitions already record.
     if let Some(state) = row.get("state").and_then(Value::as_str)
         && matches!(state, "PICKED" | "SCHEDULED" | "DESCRIBED")
     {
         return state.to_owned();
     }
-    if row.get("state").and_then(Value::as_str) == Some("APPEARED") || deliveries_complete(row) {
+    if deliveries_complete(row) {
         return "DESCRIBED".into();
     }
     let complete = ["title", "description"].iter().all(|key| {

@@ -58,38 +58,6 @@ fn unrelated_workflow_edit_preserves_nested_extensions_and_order() {
 }
 
 #[test]
-fn legacy_appeared_reads_as_described_and_persists_unchanged_otherwise() {
-    let f = Fixture::new();
-    let mut legacy = with_extensions(2, "APPEARED");
-    legacy["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
-    legacy["apparitions"][0]["state"] = json!("published_or_scheduled");
-    legacy["apparitions"][0]["url"] = json!("https://www.deviantart.com/user/art/2");
-    f.write(json!([row(1, "PICKED"), legacy.clone()]));
-    let mut expected = legacy;
-    expected["state"] = json!("DESCRIBED");
-    assert_eq!(f.store.read().unwrap()[1], expected);
-    f.store
-        .mutate(|rows| {
-            rows[0]["title"] = json!("Unrelated");
-            Ok(())
-        })
-        .unwrap();
-    let saved = f.read()[1].clone();
-    assert_eq!(saved, expected);
-    let keys = |value: &Value| {
-        value
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(keys(&saved), keys(&expected));
-    f.store.mutate(|_| Ok(())).unwrap();
-    assert_eq!(f.read()[1], expected);
-}
-
-#[test]
 fn malformed_json_is_not_treated_as_an_empty_queue() {
     let f = Fixture::new();
     std::fs::write(&f.store.paths().json, b"{").unwrap();

@@ -91,12 +91,6 @@ Feature: Persist publication state in publications.json
       Then partially delivered history is DESCRIBED rather than PICKED
       And no title is inferred from a URL slug or fetched by modifying a browser profile
 
-    Scenario: Load a legacy APPEARED record
-      Given a stored publication whose state is the retired APPEARED
-      When the store reads publications.json
-      Then the record loads as DESCRIBED with every other field, value and key order unchanged
-      And the next mutation persists DESCRIBED, and reading the converted document again changes nothing
-
     Scenario: Read a recognized legacy urlElsePublicationName field
       When migrating its value
       Then a string is accepted, null is treated as absent, and any other type produces a contextual error

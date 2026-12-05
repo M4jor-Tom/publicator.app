@@ -73,13 +73,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
-        let mut rows: Publications = serde_json::from_reader(BufReader::new(file))?;
-        // Retired APPEARED copied delivery the apparitions record; the next mutation persists this.
-        for row in &mut rows {
-            if row.get("state").and_then(serde_json::Value::as_str) == Some("APPEARED") {
-                row["state"] = "DESCRIBED".into();
-            }
-        }
+        let rows: Publications = serde_json::from_reader(BufReader::new(file))?;
         validate_publications_with(&rows, &self.config, &self.validator)?;
         Ok(rows)
     }
