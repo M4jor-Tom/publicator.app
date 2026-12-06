@@ -247,7 +247,7 @@ mod commit_tests {
         store.mutate(|rows| {
             rows.push(
                 serde_json::json!({"uuid": format!("00000000-0000-4000-8000-{n:012}"),
-                "state": "PICKED", "title": "", "description": "", "submissionTimestamp": 1,
+                "title": "", "description": "", "submissionTimestamp": 1,
                 "files": [], "apparitions": []}),
             );
             Ok(())

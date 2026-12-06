@@ -319,7 +319,7 @@ fn search_limit_counts_available_results_past_referenced_unreadable_and_malforme
     let rows: Vec<_> = (0..201)
         .map(|i| {
             let sha512 = publicator::images::file_sha512(&art.join(name(i))).unwrap();
-            let mut row = common::row(i as u64, "PICKED");
+            let mut row = common::row(i as u64);
             row["files"][0] = serde_json::json!({"basename": name(i), "sha512sum": sha512});
             row
         })
@@ -372,7 +372,7 @@ fn prompt_search_and_discovery_both_protect_a_referenced_basename_with_changed_b
     let art = dir.path().join("art");
     let referenced = art.join(format!("prompt.txt_{digest}.png"));
     common::solid_image(&referenced, "red", 8, 8);
-    let mut published = common::row(1, "DESCRIBED");
+    let mut published = common::dated(common::row(1));
     published["files"][0] = serde_json::json!({
         "basename": format!("prompt.txt_{digest}.png"),
         "sha512sum": file_sha512(&referenced).unwrap(),

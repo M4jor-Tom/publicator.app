@@ -7,6 +7,7 @@ use publicator::{
     scheduling::{Profile, profiles, repack, slots},
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 // Fixed epochs in the default zone (Europe/Paris); 2026-01-01 is a Thursday.
 const NOW: &str = "2026-01-01T12:00:00Z";
@@ -25,25 +26,30 @@ fn first_profile(cfg: &Config) -> Profile {
 }
 
 fn automatic(profile: Option<&str>) -> Value {
-    let mut row = json!({"state": "PICKED", "scheduleIsManual": false});
+    let mut row = json!({"scheduleIsManual": false});
     if let Some(name) = profile {
         row["scheduleProfile"] = json!(name);
     }
     row
 }
 
-/// Capacity that repacking must keep and never move: successful history, approved
-/// dates, manual pins and an automatic row whose profile was removed.
+/// Capacity that repacking must keep and never move: successful history, held (in-flight or
+/// unresolved) dates, manual pins and an automatic row whose profile was removed.
 fn reservation(kind: usize, ts: i64) -> Value {
     match kind % 4 {
-        0 => json!({"state": "DESCRIBED", "submissionTimestamp": ts,
+        0 => json!({"submissionTimestamp": ts,
             "apparitions": [{"platformName": "deviantart", "state": "published_or_scheduled"}]}),
-        1 => json!({"state": "SCHEDULED", "apparitionTimestampIfDifferentThanSubmission": ts}),
-        2 => json!({"state": "PICKED", "scheduleIsManual": true,
+        1 => json!({"uuid": "held", "apparitionTimestampIfDifferentThanSubmission": ts}),
+        2 => json!({"scheduleIsManual": true,
             "apparitionTimestampIfDifferentThanSubmission": ts}),
-        _ => json!({"state": "PICKED", "scheduleProfile": "removed", "scheduleIsManual": false,
+        _ => json!({"scheduleProfile": "removed", "scheduleIsManual": false,
             "apparitionTimestampIfDifferentThanSubmission": ts}),
     }
+}
+
+/// The uuid every `reservation` of kind 1 carries.
+fn held() -> HashSet<String> {
+    HashSet::from(["held".to_owned()])
 }
 
 fn dates(rows: &[Value]) -> Vec<Option<i64>> {
@@ -66,7 +72,7 @@ fn now_exactly_at_a_slot_allocates_the_next_week_and_keeps_the_pin() {
     let mut due = automatic(Some("tue"));
     due["apparitionTimestampIfDifferentThanSubmission"] = json!(slot);
     let mut rows: Publications = vec![reservation(2, slot), due];
-    repack(&mut rows, &cfg, slot).unwrap();
+    repack(&mut rows, &cfg, slot, &held()).unwrap();
     assert_eq!(dates(&rows), [Some(slot), Some(next)]);
     assert_eq!(rows[0], reservation(2, slot));
 }
@@ -104,7 +110,7 @@ fn profiles_consume_rows_in_persisted_order_around_preserved_reservations() {
         automatic(Some("tue")),
         automatic(Some("fri")),
     ]);
-    repack(&mut rows, &cfg, epoch(NOW)).unwrap();
+    repack(&mut rows, &cfg, epoch(NOW), &held()).unwrap();
     assert_eq!(rows[..3], reserved);
     let expected = [fri(0), tue(2), fri(1), tue(3), fri(1)];
     assert_eq!(dates(&rows[3..]), expected.map(Some));
@@ -131,7 +137,7 @@ fn exhausting_all_52_slots_allocates_the_last_unit_and_clears_the_next() {
     stale["apparitionTimestampIfDifferentThanSubmission"] = json!(1);
     let mut rows = reserved.clone();
     rows.extend([automatic(None), stale]);
-    repack(&mut rows, &cfg, epoch(NOW)).unwrap();
+    repack(&mut rows, &cfg, epoch(NOW), &held()).unwrap();
     assert_eq!(rows[..reserved.len()], reserved);
     assert_eq!(dates(&rows[reserved.len()..]), [Some(last), None]);
 }

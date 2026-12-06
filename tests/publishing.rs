@@ -49,7 +49,7 @@ fn app_with_timezone(f: &Fixture, timezone: Option<&str>) -> Application {
 #[tokio::test]
 async fn historical_only_publications_do_not_start_worker() {
     let f = Fixture::new();
-    let mut publication = row(1, "DESCRIBED");
+    let mut publication = common::dated(row(1));
     publication["apparitions"] = json!([
         {
             "platformName":"pixiv",
@@ -67,7 +67,7 @@ async fn historical_pending_cells_do_not_block_registered_publish_targets() {
     let mut rows = Vec::new();
     for n in [1, 2] {
         let image = f.image(&format!("{n}.png"), 4, 3);
-        let mut publication = row(n, "DESCRIBED");
+        let mut publication = row(n);
         publication["files"][0]["sha512sum"] =
             json!(publicator::images::file_sha512(&image).unwrap());
         publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -77,7 +77,7 @@ async fn historical_pending_cells_do_not_block_registered_publish_targets() {
         ]);
         rows.push(publication);
     }
-    let mut historical_only = row(99, "DESCRIBED");
+    let mut historical_only = common::dated(row(99));
     historical_only["title"] = json!("");
     historical_only["apparitions"] =
         json!([{"platformName":"historical-pixiv","state":"unpublished"}]);
@@ -148,7 +148,7 @@ async fn assert_no_worker_started(f: &Fixture) {
 #[tokio::test]
 async fn marked_historical_only_publication_is_an_unchanged_noop() {
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["title"] = json!("");
     publication["apparitions"] = json!([{
         "platformName":"pixiv",
@@ -160,15 +160,46 @@ async fn marked_historical_only_publication_is_an_unchanged_noop() {
 }
 
 #[tokio::test]
-async fn marked_or_unphased_pending_targets_never_start_the_worker() {
-    let f = Fixture::new();
-    let mut marked = row(1, "SCHEDULED");
-    marked["title"] = json!("");
-    marked["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
-    let mut unphased = row(2, "PICKED");
-    unphased["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
-    f.write(json!([marked, unphased]));
+async fn incomplete_or_undated_pending_targets_never_start_the_worker() {
+    let f = configured_fixture();
+    let mut complete = f.read()[0].clone();
+    let mut blank = complete.clone();
+    blank["description"] = json!("");
+    let mut undated = complete.clone();
+    undated["uuid"] = json!(common::id(3));
+    undated
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    f.write(json!([blank.clone(), undated.clone()]));
     assert_no_worker_started(&f).await;
+
+    // The same row, complete and dated, is sent once.
+    complete["uuid"] = json!(common::id(2));
+    f.write(json!([blank.clone(), undated.clone(), complete]));
+    let log = f.path("publish-worker.log");
+    let worker = fake_worker(
+        &f,
+        &format!(
+            r#"while IFS= read -r line; do
+case "$(printf '%s' "$line" | jq -r .type)" in
+open) echo '{{"protocol":1,"type":"ready"}}' ;;
+submit)
+  printf '%s' "$line" | jq -r .uuid >> '{}'
+  printf '%s' "$line" | jq -c '{{protocol:1,type:"scheduled",uuid,attempt_id}}' ;;
+close) exit 0 ;;
+esac
+done"#,
+            log.display()
+        ),
+    );
+    let report = publish(&f, worker).await.unwrap();
+    assert_eq!((report.published, report.failed), (1, 0));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("{}\n", common::id(2))
+    );
+    assert_eq!((&f.read()[0], &f.read()[1]), (&blank, &undated));
 }
 
 #[tokio::test]
@@ -220,7 +251,7 @@ done"#,
 fn configured_fixture() -> Fixture {
     let f = Fixture::new();
     let image = f.image("1.png", 4, 3);
-    let mut item = row(1, "DESCRIBED");
+    let mut item = row(1);
     item["files"][0]["basename"] = json!("1.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -243,7 +274,7 @@ fn fake_worker(f: &Fixture, body: &str) -> PathBuf {
 async fn mixed_case_webp_is_converted_before_worker_start_submission() {
     let f = Fixture::new();
     let image = f.image("1.WEBP", 4, 3);
-    let mut item = row(1, "DESCRIBED");
+    let mut item = row(1);
     item["files"][0]["basename"] = json!("1.WEBP");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -278,7 +309,7 @@ async fn unsupported_artwork_fails_preflight_before_worker_start() {
     let f = Fixture::new();
     let image = f.path("clip.mp4");
     std::fs::write(&image, b"not a supported media file").unwrap();
-    let mut item = row(1, "DESCRIBED");
+    let mut item = row(1);
     item["files"][0]["basename"] = json!("clip.mp4");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -550,7 +581,7 @@ done"#,
 async fn publisher_persists_success_before_next_and_retry_skips_completed_delivery() {
     let f = configured_fixture();
     let second = f.image("2.png", 4, 3);
-    let mut item = row(2, "DESCRIBED");
+    let mut item = row(2);
     item["files"][0]["basename"] = json!("2.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&second).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -559,7 +590,7 @@ async fn publisher_persists_success_before_next_and_retry_skips_completed_delive
     let mut rows = f.read();
     rows.as_array_mut().unwrap().push(item);
     let third = f.image("3.png", 4, 3);
-    let mut item = row(3, "DESCRIBED");
+    let mut item = row(3);
     item["files"][0]["basename"] = json!("3.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&third).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -647,7 +678,7 @@ done"#,
 async fn unknown_worker_outcome_is_not_resent_on_retry() {
     let f = configured_fixture();
     let second = f.image("2.png", 4, 3);
-    let mut item = row(2, "DESCRIBED");
+    let mut item = row(2);
     item["files"][0]["basename"] = json!("2.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&second).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -681,7 +712,7 @@ done"#,
 async fn duplicate_terminal_from_previous_job_blocks_the_next_job_as_unknown() {
     let f = configured_fixture();
     let second = f.image("2.png", 4, 3);
-    let mut item = row(2, "DESCRIBED");
+    let mut item = row(2);
     item["files"][0]["basename"] = json!("2.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&second).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -840,7 +871,7 @@ async fn another_process_publisher_lock_prevents_worker_start() {
 async fn cancellation_finishes_current_artwork_and_leaves_later_target_unattempted() {
     let f = configured_fixture();
     let second = f.image("2.png", 4, 3);
-    let mut item = row(2, "DESCRIBED");
+    let mut item = row(2);
     item["files"][0]["basename"] = json!("2.png");
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&second).unwrap());
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);

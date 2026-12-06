@@ -1,9 +1,9 @@
 mod common;
 use common::{Fixture, epoch, row};
 use publicator::{
+    error::Error,
     images::{Candidate, file_sha512},
-    model::Phase,
-    workflow::{DateEdit, approve_date, delete_publication, edit_date, pick, return_to_scheduling},
+    workflow::{DateEdit, delete_publication, edit_date, pick},
 };
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ fn pick_is_idempotent_by_content_and_creates_no_platform_or_metadata() {
     assert_eq!(pick(&f.store, &c, 1_800_000_000).unwrap(), uuid);
     let rows = f.store.read().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["state"], "PICKED");
+    assert!(rows[0].get("state").is_none());
     assert_eq!(rows[0]["apparitions"], json!([]));
     assert_eq!(rows[0]["title"], "");
     assert_eq!(rows[0]["description"], "");
@@ -37,7 +37,7 @@ fn pick_deduplicates_legacy_hash_case_insensitively_and_keeps_existing_order() {
     for list in ["files", "previewFilesIfNotFree"] {
         let f = Fixture::new();
         let c = candidate(&f, "already.png");
-        let mut existing = row(1, "PICKED");
+        let mut existing = row(1);
         let legacy = Value::String(c.sha512.to_ascii_uppercase());
         existing[list] = json!([{"basename": "1.png", "fileSha512sum": legacy}]);
         f.write(json!([existing]));
@@ -66,9 +66,9 @@ fn pick_refuses_a_candidate_whose_bytes_changed_since_discovery() {
 }
 
 #[test]
-fn custom_date_pins_without_inventing_a_profile_and_approval_freezes_it() {
+fn custom_date_pins_without_inventing_a_profile() {
     let f = Fixture::new();
-    let mut publication = row(1, "PICKED");
+    let mut publication = row(1);
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
     publication["scheduleProfile"] = json!("removed-profile");
     f.write(json!([publication]));
@@ -91,41 +91,33 @@ fn custom_date_pins_without_inventing_a_profile_and_approval_freezes_it() {
     );
     assert_eq!(saved["scheduleIsManual"], true);
     assert_eq!(saved["scheduleProfile"], "removed-profile");
-    approve_date(&f.store, &common::id(1), custom).unwrap();
-    assert_eq!(f.store.read().unwrap()[0]["state"], "SCHEDULED");
-    assert!(approve_date(&f.store, &common::id(1), custom).is_err());
 }
 
 #[test]
-fn approval_requires_date_and_returning_keeps_missing_custom_date_absent() {
+fn every_date_edit_applies_to_a_dated_row_with_complete_metadata() {
     let f = Fixture::new();
-    let mut publication = row(1, "PICKED");
-    publication
-        .as_object_mut()
-        .unwrap()
-        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-    f.write(json!([publication]));
-    assert!(approve_date(&f.store, &common::id(1), 1_800_000_000).is_err());
-    let mut scheduled = row(1, "SCHEDULED");
-    scheduled
-        .as_object_mut()
-        .unwrap()
-        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-    f.write(json!([scheduled]));
-    return_to_scheduling(&f.store, &common::id(1)).unwrap();
-    let saved = &f.store.read().unwrap()[0];
-    assert_eq!(saved["state"], "PICKED");
-    assert!(
-        saved
-            .get("apparitionTimestampIfDifferentThanSubmission")
-            .is_none()
-    );
+    f.write(json!([common::dated(row(1))]));
+    for edit in [
+        DateEdit::Epoch(1_800_000_000),
+        DateEdit::Custom("2027-01-01T19:30".into()),
+        DateEdit::Preset("default".into()),
+        DateEdit::Suggested,
+    ] {
+        edit_date(&f.store, &common::id(1), edit.clone(), 1_700_000_000).unwrap();
+        let saved = &f.store.read().unwrap()[0];
+        assert_eq!(
+            saved["scheduleIsManual"],
+            matches!(edit, DateEdit::Epoch(_) | DateEdit::Custom(_)),
+            "{edit:?}"
+        );
+        assert_eq!(saved["title"], "Title");
+    }
 }
 
 #[test]
 fn preset_and_suggested_edits_clear_manual_pin_and_reallocate() {
     let f = Fixture::new();
-    let mut publication = row(1, "PICKED");
+    let mut publication = row(1);
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
     publication["scheduleIsManual"] = json!(true);
     publication["scheduleProfile"] = json!("removed-profile");
@@ -160,56 +152,26 @@ fn preset_and_suggested_edits_clear_manual_pin_and_reallocate() {
 }
 
 #[test]
-fn date_edits_and_backwards_transition_are_locked_after_delivery_success() {
+fn date_edits_are_locked_after_delivery_success() {
     let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
     publication["apparitions"] =
         json!([{"platformName":"old-platform","state":"published_or_scheduled"}]);
     f.write(json!([publication]));
-    assert!(
-        edit_date(
-            &f.store,
-            &common::id(1),
-            DateEdit::Epoch(1_810_000_000),
-            1_800_000_000
-        )
-        .is_err()
-    );
-    assert!(return_to_scheduling(&f.store, &common::id(1)).is_err());
-}
-
-#[test]
-fn return_to_scheduling_keeps_described_draft_fields() {
-    let f = Fixture::new();
-    let mut publication = row(1, "DESCRIBED");
-    publication["title"] = json!("Approved title");
-    publication["description"] = json!("Approved description");
-    f.write(json!([publication]));
-    return_to_scheduling(&f.store, &common::id(1)).unwrap();
-    let saved = &f.store.read().unwrap()[0];
-    assert_eq!(saved["state"], "PICKED");
-    assert_eq!(saved["title"], "Approved title");
-    assert_eq!(saved["description"], "Approved description");
-}
-
-#[test]
-fn return_to_scheduling_clears_approval_but_preserves_manual_custom_date() {
-    let f = Fixture::new();
-    let mut publication = row(1, "SCHEDULED");
-    publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
-    publication["scheduleIsManual"] = json!(true);
-    publication["scheduleProfile"] = json!("removed-profile");
-    f.write(json!([publication]));
-    return_to_scheduling(&f.store, &common::id(1)).unwrap();
-    let saved = &f.store.read().unwrap()[0];
-    assert_eq!(saved["state"], "PICKED");
-    assert_eq!(saved["scheduleProfile"], "removed-profile");
-    assert_eq!(
-        saved["apparitionTimestampIfDifferentThanSubmission"],
-        1_800_000_000
-    );
-    assert_eq!(publicator::model::phase(saved).unwrap(), Phase::Picked);
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    for edit in [
+        DateEdit::Epoch(1_810_000_000),
+        DateEdit::Preset("default".into()),
+        DateEdit::Suggested,
+    ] {
+        let result = edit_date(&f.store, &common::id(1), edit, 1_800_000_000);
+        assert!(
+            matches!(&result, Err(Error::InvalidState(message)) if message.contains("locked after delivery")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
 }
 
 #[test]
@@ -222,7 +184,7 @@ fn deleting_an_undelivered_publication_returns_its_artwork_to_pick() {
     };
     assert_eq!(common::found(&f, &["art"]).unwrap(), vec![c.path.clone()]);
     let uuid = pick(&f.store, &c, 1_800_000_000).unwrap();
-    let mut kept = row(2, "SCHEDULED");
+    let mut kept = row(2);
     kept["files"][0]["basename"] = json!("kept.png");
     let mut rows = f.read();
     rows.as_array_mut().unwrap().push(kept);
@@ -235,17 +197,17 @@ fn deleting_an_undelivered_publication_returns_its_artwork_to_pick() {
     assert_eq!(common::found(&f, &["art"]).unwrap(), vec![c.path.clone()]);
     assert!(matches!(
         delete_publication(&f.store, &uuid, 1_800_000_000),
-        Err(publicator::error::Error::NotFound(_))
+        Err(Error::NotFound(_))
     ));
 }
 
 #[test]
 fn delivered_publication_history_cannot_be_deleted() {
     let f = Fixture::new();
-    let mut partial = row(1, "DESCRIBED");
+    let mut partial = common::dated(row(1));
     partial["apparitions"] =
         json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
-    let mut historical = row(2, "DESCRIBED");
+    let mut historical = common::dated(row(2));
     historical["apparitions"] =
         json!([{"platformName": "pixiv", "state": "published_or_scheduled"}]);
     f.write(json!([partial, historical]));
@@ -253,7 +215,7 @@ fn delivered_publication_history_cannot_be_deleted() {
     for n in [1, 2] {
         assert!(matches!(
             delete_publication(&f.store, &common::id(n), 1_800_000_000),
-            Err(publicator::error::Error::InvalidState(_))
+            Err(Error::InvalidState(_))
         ));
     }
     assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);

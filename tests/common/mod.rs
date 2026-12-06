@@ -17,10 +17,17 @@ use tempfile::TempDir;
 pub fn id(n: u64) -> String {
     format!("00000000-0000-4000-8000-{n:012}")
 }
-/// Placeholder digest: for state tests; identity/upload tests use `Fixture::art_row`.
-pub fn row(n: u64, state: &str) -> Value {
-    json!({"uuid": id(n), "state": state, "title": "Title", "description": "Description",
+/// Placeholder digest: for state tests; identity/upload tests use `Fixture::art_row`. It has no
+/// planned date; `dated` adds one.
+pub fn row(n: u64) -> Value {
+    json!({"uuid": id(n), "title": "Title", "description": "Description",
         "submissionTimestamp": 1_700_000_000, "files": [{"basename": format!("{n}.png"), "sha512sum": "0".repeat(128)}], "apparitions": []})
+}
+/// `publication` with a planned date at its submission time, so a pending target is sendable.
+pub fn dated(mut publication: Value) -> Value {
+    publication["apparitionTimestampIfDifferentThanSubmission"] =
+        publication["submissionTimestamp"].clone();
+    publication
 }
 pub mod executable;
 
@@ -78,26 +85,26 @@ impl Fixture {
         assert!(made.success(), "magick failed for {name}");
         path
     }
-    /// `row(n, state)` whose `{n}.png` artwork exists and carries its real SHA-512, as Pick records it.
-    pub fn art_row(&self, n: u64, state: &str) -> Value {
+    /// `row(n)` whose `{n}.png` artwork exists and carries its real SHA-512, as Pick records it.
+    pub fn art_row(&self, n: u64) -> Value {
         let image = self.image(&format!("{n}.png"), 4, 4);
-        let mut publication = row(n, state);
+        let mut publication = row(n);
         publication["files"][0]["sha512sum"] =
             json!(publicator::images::file_sha512(&image).unwrap());
         publication
     }
-    /// A SCHEDULED `art_row` with blank metadata, so a marked batch admits it.
+    /// An `art_row` with blank metadata, so a marked batch admits it.
     pub fn marked_row(&self, n: u64) -> Value {
-        with_blank_metadata(self.art_row(n, "SCHEDULED"))
+        with_blank_metadata(self.art_row(n))
     }
-    /// Rows 1 and 2 in `state` whose artwork shares the basename `blur.png` (`a/` red, `b/` blue),
+    /// Rows 1 and 2 whose artwork shares the basename `blur.png` (`a/` red, `b/` blue),
     /// each recording its own file's SHA-512; with those files and their thumbnail names.
-    pub fn namesake_rows(&self, state: &str) -> (Vec<Value>, Vec<std::path::PathBuf>, Vec<String>) {
+    pub fn namesake_rows(&self) -> (Vec<Value>, Vec<std::path::PathBuf>, Vec<String>) {
         let (mut rows, mut images, mut thumbs) = (Vec::new(), Vec::new(), Vec::new());
         for (n, dir, color) in [(1, "a", "red"), (2, "b", "blue")] {
             let image = self.colored(&format!("{dir}/blur.png"), color);
             let digest = publicator::images::file_sha512(&image).unwrap();
-            let mut publication = row(n, state);
+            let mut publication = row(n);
             publication["files"][0] = json!({"basename": "blur.png", "sha512sum": digest});
             rows.push(publication);
             thumbs.push(publicator::images::thumb_name(&image, &digest).unwrap());

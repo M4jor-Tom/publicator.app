@@ -4,11 +4,11 @@ Feature: Read-only publication calendar
     Given a publication with a saved planned time and missing or empty apparitions
     When Calendar loads the store
     Then it shows one dashed plan using the same title and metadata-pending label as other events
-    And the plan can be inspected and opened in its workflow phase without changing the store
+    And the plan can be inspected and opened in the tab for what it still lacks without changing the store
     But the plan has no platform or actual URL action
 
   Scenario: An undated publication does not appear
-    Given a platformless picked publication with only its pick-time submission timestamp
+    Given a platformless publication with only its pick-time submission timestamp
     And another publication with neither a date override nor a submission timestamp
     When Calendar loads the store
     Then neither adds an event to the calendar
@@ -22,7 +22,7 @@ Feature: Read-only publication calendar
     And confirmed deliveries have a solid frame when current or future and are dimmed without a frame when past
 
   Scenario: Place a picked plan near midnight
-    Given a platformless picked publication with a saved date override on different days in UTC and the configured schedule timezone
+    Given a platformless publication with a saved date override on different days in UTC and the configured schedule timezone
     When Calendar places the plan
     Then both the cell and displayed time use the override in the configured schedule timezone, not the submission timestamp
 
@@ -52,4 +52,4 @@ Feature: Read-only publication calendar
     Given an event with a nearest prompt match but no valid stored URL
     When the user inspects the event and jumps to its publication
     Then the candidate prompt is not presented as exact and no URL is guessed
-    And the relevant workflow phase opens without reserving, approving or publishing anything
+    And the tab for what it still lacks opens without reserving, saving or publishing anything

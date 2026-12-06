@@ -82,31 +82,31 @@ per_slot = 1
 EOF
 
 rows=()
-row() { # row N STATE TITLE DESCRIPTION OFFSET_DAYS APPARITIONS
+row() { # row N PINNED TITLE DESCRIPTION OFFSET_DAYS APPARITIONS
   local name="art-$1.png"
   art "$dir/published/$name" "$((100 + $1))" 600 $((400 + $1 % 3 * 200))
   rows+=("$(jq -n --arg uuid "$(printf '00000000-0000-4000-8000-%012d' "$1")" \
-    --arg state "$2" --arg title "$3" --arg description "$4" --arg name "$name" \
+    --argjson pinned "$2" --arg title "$3" --arg description "$4" --arg name "$name" \
     --arg sha "$(sha512sum "$dir/published/$name" | cut -d' ' -f1)" \
     --argjson submitted "$((now - 30 * day))" --argjson at "$((now + $5 * day))" \
     --argjson apparitions "$6" \
-    '{uuid:$uuid, state:$state, title:$title, description:$description,
+    '{uuid:$uuid, title:$title, description:$description, scheduleIsManual:$pinned,
       submissionTimestamp:$submitted, apparitionTimestampIfDifferentThanSubmission:$at,
       files:[{basename:$name, sha512sum:$sha}], apparitions:$apparitions}')")
 }
 draft='[{"platformName":"deviantart","state":"unpublished","tiers":["Supporter"],"galleries":["Featured"]}]'
 live() { printf '[{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/art/%s"}]' "$1"; }
 
-row 1 DESCRIBED "Harbor at dusk" "Warm light over the old harbor." -24 "$(live 1)"
-row 2 DESCRIBED "Glass forest" "Refraction study." -17 "$(live 2)"
-row 3 DESCRIBED "Night market" "Neon and rain." -3 "$(live 3)"
-row 4 DESCRIBED "Copper dunes" "Desert at noon." 4 "$draft"
-row 5 DESCRIBED "Tidal bloom" "Algae under moonlight." 8 "$draft"
-row 6 SCHEDULED "Signal tower" "Radio mast in fog." 11 '[]'
-row 7 SCHEDULED "" "" 15 '[]'
-row 8 SCHEDULED "Paper moons" "" 18 '[]'
-row 9 PICKED "" "" 22 '[]'
-row 10 PICKED "" "" 25 '[]'
+row 1 true "Harbor at dusk" "Warm light over the old harbor." -24 "$(live 1)"
+row 2 true "Glass forest" "Refraction study." -17 "$(live 2)"
+row 3 true "Night market" "Neon and rain." -3 "$(live 3)"
+row 4 true "Copper dunes" "Desert at noon." 4 "$draft"
+row 5 true "Tidal bloom" "Algae under moonlight." 8 "$draft"
+row 6 true "Signal tower" "Radio mast in fog." 11 '[]'
+row 7 true "" "" 15 '[]'
+row 8 true "Paper moons" "" 18 '[]'
+row 9 false "" "" 22 '[]'
+row 10 false "" "" 25 '[]'
 
 printf '%s\n' "${rows[@]}" | jq -s . >"$dir/publications.json"
 echo "$dir"

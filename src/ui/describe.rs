@@ -1,7 +1,7 @@
 use super::{App, BatchProgress, GenerationState, Message, style};
 use crate::{
     metadata::{Source, VISION_MODELS},
-    model::{Phase, metadata_blank, phase},
+    model::{has_delivery_success, metadata_blank},
 };
 use iced::{
     Element, Length, Rectangle, Renderer, Size, Task, Theme,
@@ -195,27 +195,16 @@ pub fn view(state: &App) -> Element<'_, Message> {
 
 /// The listed publications' cards, the current batch's first.
 fn publication_cards(state: &App) -> Vec<Element<'_, Message>> {
-    let generated = |row: &Value| {
-        row.get("uuid")
-            .and_then(Value::as_str)
-            .and_then(|uuid| state.generation_state(uuid))
-            == Some(&GenerationState::Generated)
-    };
     let mut cards = Vec::new();
     for row in ordered_rows(
         state.publications.as_deref().unwrap_or_default(),
         state.batch_ids(),
         state.revealed_publication(),
-        generated,
     ) {
         let Some(uuid) = row.get("uuid").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
-        cards.push(if phase(row).ok() == Some(Phase::Scheduled) {
-            metadata_card(state, row, uuid)
-        } else {
-            generated_card(state, row, uuid)
-        });
+        cards.push(metadata_card(state, row, uuid));
     }
     cards
 }
@@ -318,23 +307,6 @@ fn layout_card<'a>(
     style::card(content).padding(8).into()
 }
 
-/// A card whose generation moved it on to DESCRIBED: read-only, it stays listed until Refresh
-/// so its `Generated` state remains in view; its actions belong to Publish now.
-fn generated_card<'a>(state: &'a App, row: &Value, uuid: String) -> Element<'a, Message> {
-    let saved = crate::workflow::Metadata::of(row);
-    let mut details = column![text(super::schedule::date_label(state, row))].spacing(8);
-    if let Some(line) = generation_line(state, &uuid, false) {
-        details = details.push(line);
-    }
-    let details = details
-        .push(text("Title"))
-        .push(text(saved.title))
-        .push(text("Description"))
-        .push(text(saved.description));
-    let status = text("Described; listed here until Refresh").color(style::MUTED);
-    layout_card(state, &uuid, details.push(status).into())
-}
-
 fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a, Message> {
     let compact = state.describe_layout == DescribeLayout::Rows;
     let draft = state.drafts.get(&uuid);
@@ -373,11 +345,6 @@ fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a
     let revealed = state.revealed_publication() == Some(uuid.as_str());
     let actions = [
         ("Generate one", Message::GenerateOne(uuid.clone())),
-        ("Approve metadata", Message::ApproveMetadata(uuid.clone())),
-        (
-            "Return to Schedule",
-            Message::ReturnToSchedule(uuid.clone()),
-        ),
         ("Save draft", Message::SaveDraft(uuid.clone())),
         ("Delete…", Message::AskDeletePublication(uuid.clone())),
     ];
@@ -592,17 +559,15 @@ impl Widget<Message, Theme, Renderer> for DescriptionPreview<'_> {
     }
 }
 
-/// SCHEDULED rows, plus those `kept` (cards whose generation just described them); the `batch`
-/// ones first, in its order, the others in store order.
+/// Undelivered rows; the `batch` ones first, in its order, the others in store order.
 pub(super) fn ordered_rows<'a>(
     rows: &'a [Value],
     batch: &[String],
     target: Option<&str>,
-    kept: impl Fn(&Value) -> bool,
 ) -> Vec<&'a Value> {
     let mut listed: Vec<_> = rows
         .iter()
-        .filter(|row| phase(row).ok() == Some(Phase::Scheduled) || kept(row))
+        .filter(|row| !has_delivery_success(row))
         .collect();
     // A stable sort: rows outside the batch keep their store order.
     listed.sort_by_key(|row| {
@@ -631,24 +596,24 @@ mod tests {
     #[test]
     fn revealed_scheduled_publication_is_first_without_reordering_saved_rows() {
         let rows = vec![
-            serde_json::json!({"uuid":"first", "state":"SCHEDULED"}),
-            serde_json::json!({"uuid":"target", "state":"SCHEDULED"}),
+            serde_json::json!({"uuid":"first"}),
+            serde_json::json!({"uuid":"target"}),
         ];
-        let ordered = ordered_rows(&rows, &[], Some("target"), |_| false);
+        let ordered = ordered_rows(&rows, &[], Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
         assert_eq!(rows[0]["uuid"], "first");
     }
 
     #[test]
-    fn only_kept_described_rows_join_the_scheduled_ones() {
+    fn only_undelivered_rows_are_listed() {
         let rows = vec![
-            serde_json::json!({"uuid":"scheduled", "state":"SCHEDULED"}),
-            serde_json::json!({"uuid":"generated", "state":"DESCRIBED"}),
-            serde_json::json!({"uuid":"other", "state":"DESCRIBED"}),
+            serde_json::json!({"uuid":"pending", "apparitions":[{"platformName":"deviantart","state":"unpublished"}]}),
+            serde_json::json!({"uuid":"delivered", "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]}),
+            serde_json::json!({"uuid":"bare"}),
         ];
-        let ordered = ordered_rows(&rows, &[], None, |row| row["uuid"] == "generated");
+        let ordered = ordered_rows(&rows, &[], None);
         let uuids: Vec<_> = ordered.iter().map(|row| row["uuid"].clone()).collect();
-        assert_eq!(uuids, ["scheduled", "generated"]);
+        assert_eq!(uuids, ["pending", "bare"]);
     }
 
     fn uuids(ordered: &[&Value]) -> Vec<String> {
@@ -661,16 +626,16 @@ mod tests {
     #[test]
     fn batch_rows_come_first_in_batch_order_and_the_rest_keep_store_order() {
         let rows: Vec<_> = ["a", "b", "c", "d", "e"]
-            .map(|uuid| serde_json::json!({"uuid": uuid, "state": "SCHEDULED"}))
+            .map(|uuid| serde_json::json!({"uuid": uuid}))
             .into();
         let batch = ["d".to_owned(), "b".to_owned()];
         assert_eq!(
-            uuids(&ordered_rows(&rows, &batch, None, |_| false)),
+            uuids(&ordered_rows(&rows, &batch, None)),
             ["d", "b", "a", "c", "e"]
         );
         // The Calendar-revealed row still swaps to the top.
         assert_eq!(
-            uuids(&ordered_rows(&rows, &batch, Some("e"), |_| false)),
+            uuids(&ordered_rows(&rows, &batch, Some("e"))),
             ["e", "b", "a", "c", "d"]
         );
     }

@@ -1,15 +1,25 @@
-Feature: Publish approved artwork to DeviantArt without sending twice
+Feature: Publish sendable artwork to DeviantArt without sending twice
 
-  Rule: Rust owns approval, the store and the durable record of each send
+  Rule: Rust owns the send gate, the store and the durable record of each send
 
     Scenario: Dispatch a selected batch
       Given the complete document, target options, tags, price, schedule and artwork pass validation
-      When a fresh read confirms approval and an unpublished DeviantArt target
+      When a fresh read confirms complete title and description, a planned date and an unpublished DeviantArt target
       Then Rust writes a durable intent before dispatching one staged, hash-verified artwork
-      And persists the result before the next send; delivery recorded since approval stops the batch
+      And persists the result before the next send; delivery recorded since the snapshot stops the batch
       And the worker never reads the mutable original, publication database or config
 
-    Scenario: Content or metadata no longer matches approval
+    Scenario Outline: A pending target is not sendable yet
+      Given a pending DeviantArt target with <gap>
+      When publishing runs
+      Then the target is skipped and no worker starts for it
+
+      Examples:
+        | gap                                                           |
+        | a blank title or description, or a title over 50 characters   |
+        | no saved apparitionTimestampIfDifferentThanSubmission         |
+
+    Scenario: Content or metadata no longer matches the snapshot
       When the title or description is unusable or no visible file matches the recorded SHA-512
       Then the artwork is not sent, even if another file has the same name
 

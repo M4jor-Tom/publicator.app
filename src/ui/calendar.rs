@@ -548,7 +548,7 @@ mod tests {
             .unwrap()
             .timestamp();
         let row = json!({
-            "uuid":"time-zone-fixture", "state":"DESCRIBED", "title":"Local day",
+            "uuid":"time-zone-fixture", "title":"Local day",
             "description":"d", "submissionTimestamp":timestamp,
             "files":[{"basename":"art.png","sha512sum":"a".repeat(128)}],
             "apparitions":[{"platformName":"deviantart","state":"unpublished"}]
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn picked_plan_uses_saved_override_in_the_configured_timezone() {
         let row = json!({
-            "uuid":"picked", "state":"PICKED",
+            "uuid":"picked",
             "submissionTimestamp":Utc.with_ymd_and_hms(2026, 1, 2, 12, 0, 0).unwrap().timestamp(),
             "apparitionTimestampIfDifferentThanSubmission":Utc.with_ymd_and_hms(2026, 1, 5, 23, 30, 0).unwrap().timestamp()
         });

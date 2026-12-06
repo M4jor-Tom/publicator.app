@@ -38,16 +38,16 @@ Feature: Review artwork in the native gallery
       When the user opens Delete on a Pick, Schedule or Describe tile
       Then the confirmation stays visible without moving the list
       And confirming in Pick deletes the unpicked file; in Schedule or Describe it removes only the entry and its unsaved draft
-      And a DESCRIBED row must use Return to Describe in Publish before tile deletion; the CLI can delete it directly
+      And Schedule and Describe list only undelivered publications, so a delivered one has no tile to delete
 
     Scenario: A draft changes while its save is in flight
       When the earlier save completes
       Then the newer revision saves next and lands last, with at most one save in flight for the draft
-      And phase changes flush drafts; a failed save stays visible for retry
+      And navigation and generation flush drafts; a failed save stays visible for retry
       And reload shows persisted text wherever no unsaved or in-flight field takes precedence
 
     Scenario: Refresh while a custom date is unsaved
-      Given date approval is refused while the row has unsaved custom input
+      Given a row has unsaved custom date input
       When the user refreshes
       Then workflow and history reload from disk, prompt labels resolve against a refreshed archive, and unsaved custom dates are discarded
       And saving a date also clears that row's custom input
@@ -73,10 +73,10 @@ Feature: Review artwork in the native gallery
       And the finished card and summary count one outcome for that publication, not one per attempt
 
     Scenario: Act on a busy or finished card
-      When the user edits, deletes or approves a queued or generating card
+      When the user edits, saves or deletes a queued or generating card
       Then nothing changes and the UI says "Wait for this image's generation to finish"
       And Generate marked during a batch says "A batch generation is already running"
-      And a generated DESCRIBED card stays read-only in Describe until Refresh; its actions belong to Publish
+      And a finished card stays editable in Describe and shows its Generated or Failed line until Refresh
 
     Scenario: Generate one publication
       When the user chooses Generate one
@@ -85,7 +85,7 @@ Feature: Review artwork in the native gallery
 
     Scenario: Switch the Describe layout during a batch
       When the user chooses Grid or Rows in the Describe controls
-      Then Grid shows the card grid and Rows shows one compact full-width card per publication with the existing generation states and all five labeled actions
+      Then Grid shows the card grid and Rows shows one compact full-width card per publication with the existing generation states and the labeled actions Generate one, Save draft and Delete…
       And at 1536×864 logical pixels, four complete editable Rows cards fit below the compact provider, model, layout and batch controls
       And at 560 logical pixels wide the controls and actions wrap without clipping
       And the resting description uses a fixed-height preview with an overflow cue only when text is hidden and no inner scrollbar
@@ -93,18 +93,46 @@ Feature: Review artwork in the native gallery
       And Describe opens in Rows; the choice is kept in memory through tab switches and Refresh, never saved, so a restart opens Rows again
       And in both layouts the batch cards are listed first, in batch order, until the Refresh that clears its summary
 
+  Rule: Title, description and date are edited freely until the first delivery
+
+    Scenario: Edit in Schedule and Describe
+      Given Schedule and Describe list every publication without a published_or_scheduled apparition
+      When the user saves a date in Schedule or a title or description in Describe, in any order
+      Then each save persists on its own and nothing is sent
+      And every Schedule card shows the preset picker, custom date and time, Save Custom, Use suggestion and Delete…
+      And every Describe card shows editable title and description with Generate one, Save draft and Delete…
+
+    Scenario: A delivered publication is read-only
+      Given a publication with a published_or_scheduled apparition
+      When the user views it
+      Then it is listed only in Publish, where its title and date are plain text
+      And any save of its title, description or date is refused as "locked after delivery"
+
+    Scenario Outline: Jump from Calendar to what the publication still lacks
+      Given a publication that <state>
+      When the user jumps to it from Calendar
+      Then <tab> opens with it revealed at the top
+
+      Examples:
+        | state                                                     | tab      |
+        | has a published_or_scheduled apparition                   | Publish  |
+        | has no saved date override                                | Schedule |
+        | is dated but has a blank title or description             | Describe |
+        | is dated with a complete title and description            | Publish  |
+
   Rule: Publish selection is not submission
 
-    Scenario: Choose platforms before approval or after delivery
+    Scenario: Choose platforms before editing is finished or after delivery
       When the user views Publish
-      Then the list and tab count include every picked artwork once, even after delivery or before approval
+      Then the list and tab count include every picked artwork once, even after delivery or before its title, description or date is set
       And DeviantArt and SubscribeStar (selection only) have independent checkboxes operable by keyboard
       And a selection saves across Refresh without submitting anything
 
     Scenario: See each platform's delivery status
       When the user views a Publish row
       Then one line under its date lists each platform it has an apparition for, DA first, then SubscribeStar, then others as stored
-      And each reads "<platform>: <status>" with status sent, ready, failed or unknown, joined by " · "
+      And each reads "<platform>: <status>" with status sent, ready, incomplete, failed or unknown, joined by " · "
+      And a pending DeviantArt target reads "incomplete" until Publish selected would send it
       And a row with no apparitions reads "No platform selected"
 
     Scenario: Select or clear an entire platform column
@@ -115,19 +143,19 @@ Feature: Review artwork in the native gallery
 
     Scenario: Explicitly publish eligible DeviantArt selections
       When the user presses Publish selected
-      Then only approved pending DeviantArt selections are sent, and SubscribeStar remains selection-only
+      Then only sendable pending DeviantArt selections are sent: complete title and description and a saved date
+      And SubscribeStar remains selection-only
       And each other checked pending DeviantArt image gets a line "<file> — skipped: <reasons>" under the button, in store order
-      And the reasons are "no publication date", "no title" and "no description" joined by ", ", else "title and description not approved"
+      And the reasons are "no publication date", "no title", "no description" and "title over 50 characters", joined by ", "
       And the lines stay until the next press or a Refresh that reloads
       And the button is enabled whenever a checked pending DeviantArt target exists; a press with nothing ready shows only the skip lines and starts no run
       And publishing is unavailable with no checked pending DeviantArt target or while an unresolved attempt requires reconciliation
 
-    Scenario: Return a pending row to Describe
-      Given a DESCRIBED row with a pending DeviantArt delivery
-      When the user clicks Return to Describe in Publish
-      Then rollback makes it SCHEDULED; it stays listed in Publish and shows in Describe with its saved title and description
-      And the button is disabled while another operation or a publish run is active, or an unresolved attempt locks the row
-      And unsaved options refuse it until saved; delivered rows have no such button
+    Scenario: Edit DeviantArt options
+      Given a row with a pending DeviantArt apparition
+      When the user views Publish
+      Then its price, tiers and galleries are editable
+      And they are locked while another operation or a publish run is active, or an unresolved attempt locks the row
 
     Scenario: Close, refresh or submit again during publishing
       When a close is requested, including after draft discard, save or status refresh

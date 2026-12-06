@@ -3,6 +3,7 @@ use publicator::config::Config;
 use publicator::model::Publications;
 use publicator::scheduling::{Profile, profiles, repack, resolve_wall_clock, slots};
 use serde_json::json;
+use std::collections::HashSet;
 
 fn config(text: &str) -> Config {
     Config {
@@ -118,11 +119,13 @@ fn repack_counts_each_historical_publication_once_and_preserves_manual_pins() {
         config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=1");
     let first = epoch("2026-01-06T20:00:00Z");
     let mut rows: Publications = vec![
-        json!({"state":"DESCRIBED", "submissionTimestamp":first, "apparitions":[{}, {}, {}]}),
-        json!({"state":"PICKED", "scheduleIsManual":true, "apparitionTimestampIfDifferentThanSubmission":first}),
-        json!({"state":"PICKED", "scheduleProfile":"default", "scheduleIsManual":false}),
+        json!({"submissionTimestamp":first, "apparitions":[
+            {"state":"published_or_scheduled"}, {"state":"published_or_scheduled"}, {"state":"published_or_scheduled"}
+        ]}),
+        json!({"scheduleIsManual":true, "apparitionTimestampIfDifferentThanSubmission":first}),
+        json!({"scheduleProfile":"default", "scheduleIsManual":false}),
     ];
-    repack(&mut rows, &cfg, first - 3600).unwrap();
+    repack(&mut rows, &cfg, first - 3600, &HashSet::new()).unwrap();
     assert_eq!(
         rows[2]["apparitionTimestampIfDifferentThanSubmission"],
         first + 7 * 86400
@@ -139,11 +142,11 @@ fn repack_keeps_explicit_overcapacity_pins_and_custom_profile_mismatch() {
         config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=1");
     let pin = epoch("2026-01-06T20:00:00Z");
     let mut rows: Publications = vec![
-        json!({"state":"PICKED", "scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
-        json!({"state":"PICKED", "scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
-        json!({"state":"PICKED", "scheduleIsManual":false}),
+        json!({"scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
+        json!({"scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
+        json!({"scheduleIsManual":false}),
     ];
-    repack(&mut rows, &cfg, pin - 3600).unwrap();
+    repack(&mut rows, &cfg, pin - 3600, &HashSet::new()).unwrap();
     assert_eq!(rows[0]["apparitionTimestampIfDifferentThanSubmission"], pin);
     assert_eq!(rows[1]["apparitionTimestampIfDifferentThanSubmission"], pin);
     assert_eq!(rows[0]["scheduleProfile"], "Custom");
@@ -160,12 +163,17 @@ fn repack_preserves_existing_timestamp_for_automatic_unknown_profile() {
         config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=1");
     let existing = epoch("2026-01-13T20:00:00Z");
     let mut rows: Publications = vec![json!({
-        "state":"PICKED",
         "scheduleProfile":"removed-profile",
         "scheduleIsManual":false,
         "apparitionTimestampIfDifferentThanSubmission":existing
     })];
-    repack(&mut rows, &cfg, epoch("2026-01-01T00:00:00Z")).unwrap();
+    repack(
+        &mut rows,
+        &cfg,
+        epoch("2026-01-01T00:00:00Z"),
+        &HashSet::new(),
+    )
+    .unwrap();
     assert_eq!(rows[0]["scheduleProfile"], "removed-profile");
     assert_eq!(rows[0]["scheduleIsManual"], false);
     assert_eq!(
@@ -195,10 +203,10 @@ fn repack_clears_automatic_suggestions_after_the_52_slot_horizon() {
     .unwrap();
     let mut rows: Publications = pinned
         .iter()
-        .map(|ts| json!({"state":"SCHEDULED", "apparitionTimestampIfDifferentThanSubmission":ts}))
+        .map(|ts| json!({"scheduleIsManual":true, "apparitionTimestampIfDifferentThanSubmission":ts}))
         .collect();
-    rows.push(json!({"state":"PICKED", "scheduleIsManual":false, "apparitionTimestampIfDifferentThanSubmission":1}));
-    repack(&mut rows, &cfg, now).unwrap();
+    rows.push(json!({"scheduleIsManual":false, "apparitionTimestampIfDifferentThanSubmission":1}));
+    repack(&mut rows, &cfg, now, &HashSet::new()).unwrap();
     assert!(
         rows.last()
             .unwrap()
@@ -211,7 +219,7 @@ fn repack_clears_automatic_suggestions_after_the_52_slot_horizon() {
 fn repack_rejects_an_invalid_timezone_type() {
     let cfg = config("timezone = 7");
     let mut rows = vec![];
-    assert!(repack(&mut rows, &cfg, 1).is_err());
+    assert!(repack(&mut rows, &cfg, 1, &HashSet::new()).is_err());
 }
 
 #[test]
@@ -224,19 +232,15 @@ fn resolve_wall_clock_ignores_embedded_offset() {
 }
 
 #[test]
-fn repack_reserves_partially_delivered_history_in_any_phase() {
+fn repack_reserves_partially_delivered_history() {
     let cfg =
         config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=2");
     let slot = epoch("2026-01-06T20:00:00Z");
-    let delivered = json!({"state":"PICKED", "submissionTimestamp":slot, "apparitions":[
+    let delivered = json!({"submissionTimestamp":slot, "apparitions":[
         {"state":"published_or_scheduled"}, {"state":"published_or_scheduled"}, {"state":"unpublished"}
     ]});
-    let mut rows: Publications = vec![
-        delivered.clone(),
-        json!({"state":"PICKED"}),
-        json!({"state":"PICKED"}),
-    ];
-    repack(&mut rows, &cfg, slot - 3600).unwrap();
+    let mut rows: Publications = vec![delivered.clone(), json!({}), json!({})];
+    repack(&mut rows, &cfg, slot - 3600, &HashSet::new()).unwrap();
     assert_eq!(rows[0], delivered);
     assert_eq!(
         rows[1]["apparitionTimestampIfDifferentThanSubmission"],
@@ -245,5 +249,51 @@ fn repack_reserves_partially_delivered_history_in_any_phase() {
     assert_eq!(
         rows[2]["apparitionTimestampIfDifferentThanSubmission"],
         slot + 7 * 86400
+    );
+}
+
+#[test]
+fn repack_keeps_a_held_automatic_rows_date_and_its_capacity() {
+    let cfg =
+        config("timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=1");
+    let first = epoch("2026-01-06T20:00:00Z");
+    let later = first + 7 * 86400;
+    let held_row = json!({"uuid":"held", "scheduleProfile":"default", "scheduleIsManual":false,
+        "apparitionTimestampIfDifferentThanSubmission":later});
+    let mut rows: Publications = vec![
+        held_row.clone(),
+        json!({"uuid":"free", "scheduleProfile":"default", "scheduleIsManual":false,
+            "apparitionTimestampIfDifferentThanSubmission":later}),
+    ];
+    let held = HashSet::from(["held".to_owned()]);
+    repack(&mut rows, &cfg, first - 3600, &held).unwrap();
+    assert_eq!(rows[0], held_row, "the held row keeps its later date");
+    assert_eq!(
+        rows[1]["apparitionTimestampIfDifferentThanSubmission"], first,
+        "the unheld row moves to the earlier free slot"
+    );
+
+    // Unheld, the same row would move to the earlier slot.
+    let mut rows: Publications = vec![held_row];
+    repack(&mut rows, &cfg, first - 3600, &HashSet::new()).unwrap();
+    assert_eq!(
+        rows[0]["apparitionTimestampIfDifferentThanSubmission"],
+        first
+    );
+
+    // The held row takes its slot's capacity: a second row cannot share it.
+    let mut rows: Publications = vec![
+        json!({"uuid":"held", "scheduleIsManual":false, "scheduleProfile":"default",
+            "apparitionTimestampIfDifferentThanSubmission":first}),
+        json!({"uuid":"free", "scheduleIsManual":false, "scheduleProfile":"default"}),
+    ];
+    repack(&mut rows, &cfg, first - 3600, &held).unwrap();
+    assert_eq!(
+        rows[0]["apparitionTimestampIfDifferentThanSubmission"],
+        first
+    );
+    assert_eq!(
+        rows[1]["apparitionTimestampIfDifferentThanSubmission"],
+        later
     );
 }

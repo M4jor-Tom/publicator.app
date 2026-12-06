@@ -77,7 +77,7 @@ fn edit_manual_metadata(app: &mut App) {
 }
 
 fn blank_row(n: u64) -> serde_json::Value {
-    with_blank_metadata(row(n, "SCHEDULED"))
+    with_blank_metadata(row(n))
 }
 
 fn fake_llmfit(f: &Fixture, level: &str, notes: &[&str]) -> std::path::PathBuf {
@@ -256,7 +256,6 @@ async fn installed_good_local_model_generates_without_pull_or_install_modal() {
     assert!(!calls.iter().any(|call| call["path"] == "/api/pull"));
     assert_eq!(calls.last().unwrap()["path"], "/api/chat");
     assert_eq!(f.read()[0]["title"], "Installed model");
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
 }
 
 #[tokio::test]
@@ -318,7 +317,6 @@ async fn missing_good_model_requires_confirmation_and_only_then_pulls() {
         1
     );
     assert_eq!(f.read()[0]["title"], "Installed after consent");
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
 }
 
 #[tokio::test]
@@ -556,7 +554,6 @@ async fn older_target_fit_result_cannot_authorize_newer_target_consent() {
     let _ = app.update(common::ui::first_output(generation).await);
     assert_eq!(f.read()[0]["title"], "");
     assert_eq!(f.read()[1]["title"], "Only second");
-    assert_eq!(f.read()[1]["state"], "DESCRIBED");
 }
 
 #[tokio::test]
@@ -700,7 +697,7 @@ fn selecting_local_source_does_not_itself_confirm_install() {
 #[tokio::test]
 async fn describe_dispatch_holds_only_target_until_provider_result_is_persisted() {
     let f = Fixture::new();
-    f.write(json!([f.marked_row(1), row(2, "SCHEDULED")]));
+    f.write(json!([f.marked_row(1), row(2)]));
     let (server, started_rx, release_tx) =
         common::http::Server::start_paused(completion("Generated"));
     let (mut app, _) = fixture_app(&f, server.url().to_owned());
@@ -733,9 +730,7 @@ async fn describe_dispatch_holds_only_target_until_provider_result_is_persisted(
     server.finish();
     let saved = f.read();
     assert_eq!(saved[0]["title"], "Generated");
-    assert_eq!(saved[0]["state"], "DESCRIBED");
     assert_eq!(saved[1]["title"], "unrelated");
-    assert_eq!(saved[1]["state"], "SCHEDULED");
 }
 
 /// What loads follows the placeholders actually on screen, not estimated row heights:
@@ -798,7 +793,7 @@ async fn row_previews_load_the_shown_rows_of_the_active_tab() {
     let mut digests = Vec::new();
     for n in 1..=10 {
         let image = f.image(&format!("{n}.png"), 3 + n as u32, 3);
-        let mut publication = row(n, "SCHEDULED");
+        let mut publication = row(n);
         let digest = publicator::images::file_sha512(&image).unwrap();
         publication["files"][0]["sha512sum"] = json!(digest);
         digests.push(publicator::images::thumb_name(&image, &digest).unwrap());
@@ -825,7 +820,7 @@ async fn row_preview_loads_for_a_hash_recorded_as_file_sha512sum() {
     let f = Fixture::new();
     let image = f.image("1.png", 4, 3);
     let digest = publicator::images::file_sha512(&image).unwrap();
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["files"][0] = json!({"basename": "1.png", "fileSha512sum": digest});
     f.write(json!([publication]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
@@ -843,7 +838,7 @@ async fn row_preview_loads_for_a_hash_recorded_as_file_sha512sum() {
 async fn row_without_recorded_hash_reports_an_error_not_an_unverified_preview() {
     let f = Fixture::new();
     f.image("1.png", 4, 3);
-    let mut publication = row(1, "SCHEDULED");
+    let mut publication = row(1);
     publication["files"][0] = json!({"basename": "1.png"});
     f.write(json!([publication]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
@@ -863,7 +858,7 @@ async fn row_without_recorded_hash_reports_an_error_not_an_unverified_preview() 
 #[tokio::test]
 async fn describe_rows_sharing_a_basename_each_preview_their_recorded_file() {
     let f = Fixture::new();
-    let (rows, _, mut expected) = f.namesake_rows("SCHEDULED");
+    let (rows, _, mut expected) = f.namesake_rows();
     expected.sort();
     f.write(json!(rows));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
@@ -892,7 +887,7 @@ async fn delayed_title_save_preserves_newer_same_and_other_field_edits() {
         expected_description: &str,
     ) {
         let f = Fixture::new();
-        let mut publication = row(1, "SCHEDULED");
+        let mut publication = row(1);
         publication["title"] = json!("Stored title");
         publication["description"] = json!("Stored description");
         f.write(json!([publication]));
@@ -963,7 +958,7 @@ async fn delayed_title_save_preserves_newer_same_and_other_field_edits() {
 #[tokio::test]
 async fn repeated_explicit_save_lands_the_newest_revision_last() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED"), row(2, "SCHEDULED")]));
+    f.write(json!([row(1), row(2)]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
     let edit = |app: &mut App, n, text: &str| {
         let _ = app.update(Message::Edited {
@@ -1050,7 +1045,6 @@ async fn failed_single_generation_can_be_retried_from_describe() {
         app.generation_state(&id(1)),
         Some(GenerationState::Failed(_))
     ));
-    assert_eq!(f.read()[0]["state"], "SCHEDULED");
     assert_eq!(f.read()[0]["title"], "");
     assert_eq!(f.read()[0]["description"], "");
 
@@ -1069,7 +1063,6 @@ async fn failed_single_generation_can_be_retried_from_describe() {
         f.read()[0]["description"],
         "A complete generated description."
     );
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
     assert_eq!(
         server
             .requests()
@@ -1110,7 +1103,6 @@ async fn batch_dispatch_uses_reverse_order_and_persists_each_record() {
     );
     for n in 1..=3 {
         assert_eq!(f.read()[n - 1]["title"], format!("title-{n}"));
-        assert_eq!(f.read()[n - 1]["state"], "DESCRIBED");
     }
 }
 
@@ -1142,7 +1134,7 @@ fn describe_view_constructs_from_loaded_state() {
 #[tokio::test]
 async fn describe_layout_starts_in_rows_and_keeps_the_choice_in_memory_only() {
     let f = Fixture::new();
-    f.write(json!([row(1, "SCHEDULED")]));
+    f.write(json!([row(1)]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
     assert_eq!(app.describe_layout(), describe::DescribeLayout::Rows);
     let _ = app.update(Message::SelectDescribeLayout(
@@ -1164,7 +1156,7 @@ async fn describe_layout_starts_in_rows_and_keeps_the_choice_in_memory_only() {
 #[tokio::test]
 async fn native_multiline_description_editor_keeps_unicode_and_literal_markup() {
     let fixture = Fixture::new();
-    let mut scheduled = row(900, "SCHEDULED");
+    let mut scheduled = row(900);
     scheduled["description"] = json!("");
     fixture.write(json!([scheduled]));
     let (mut app, _) = fixture_app(&fixture, "http://127.0.0.1:1".into());
@@ -1307,8 +1299,6 @@ async fn batch_reports_each_card_and_the_summary_in_processing_order() {
 async fn busy_card_refuses_every_action_with_a_message() {
     let blocked = [
         Message::GenerateOne(id(1)),
-        Message::ApproveMetadata(id(1)),
-        Message::ReturnToSchedule(id(1)),
         Message::SaveDraft(id(1)),
         Message::Edited {
             uuid: id(1),

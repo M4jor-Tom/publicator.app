@@ -1,12 +1,12 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::model::{Phase, Publications, effective_schedule, has_delivery_success, phase};
+use crate::model::{Publications, effective_schedule, has_delivery_success};
 use chrono::{
     DateTime, Datelike, Days, LocalResult, NaiveDateTime, Offset, TimeZone, Utc, Weekday,
 };
 use chrono_tz::Tz;
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use toml::Value;
 
 const SLOT_HORIZON_WEEKS: usize = 52;
@@ -297,14 +297,24 @@ pub fn timezone(config: &Config) -> Result<Tz> {
         .map_err(|_| config_error(format!("unknown timezone {name:?}")))
 }
 
-/// Approved, manually pinned or partially delivered rows keep their date and hold capacity.
-fn is_reserved(row: &JsonValue) -> bool {
-    phase(row).ok() != Some(Phase::Picked)
-        || row.get("scheduleIsManual").and_then(JsonValue::as_bool) == Some(true)
+/// Manually pinned, partially delivered or `held` rows keep their date and hold capacity.
+fn is_reserved(row: &JsonValue, held: &HashSet<String>) -> bool {
+    row.get("scheduleIsManual").and_then(JsonValue::as_bool) == Some(true)
         || has_delivery_success(row)
+        || row
+            .get("uuid")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|uuid| held.contains(uuid))
 }
 
-pub fn repack(rows: &mut Publications, config: &Config, now: i64) -> Result<()> {
+/// Moves every unreserved row to the first free slot of its profile; `held` names rows whose
+/// send is in flight or unresolved.
+pub fn repack(
+    rows: &mut Publications,
+    config: &Config,
+    now: i64,
+    held: &HashSet<String>,
+) -> Result<()> {
     let all_profiles = profiles(config)?;
     let zone = timezone(config)?;
     let profile_slots: Vec<_> = all_profiles
@@ -316,7 +326,7 @@ pub fn repack(rows: &mut Publications, config: &Config, now: i64) -> Result<()> 
         .ok_or_else(|| config_error("profiles is empty"))?;
     let mut occupancy: HashMap<i64, usize> = HashMap::new();
     for row in rows.iter().filter(|row| {
-        is_reserved(row)
+        is_reserved(row, held)
             || row
                 .get("scheduleProfile")
                 .and_then(JsonValue::as_str)
@@ -326,7 +336,7 @@ pub fn repack(rows: &mut Publications, config: &Config, now: i64) -> Result<()> 
             *occupancy.entry(ts).or_insert(0) += 1;
         }
     }
-    for row in rows.iter_mut().filter(|row| !is_reserved(row)) {
+    for row in rows.iter_mut().filter(|row| !is_reserved(row, held)) {
         let requested = row.get("scheduleProfile").and_then(JsonValue::as_str);
         let profile = requested.and_then(|name| {
             profile_slots

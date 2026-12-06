@@ -5,10 +5,9 @@
     "$defs": {
         "Publication": {
             "type": "object",
-            "required": ["files", "submissionTimestamp", "description", "title", "state", "uuid"],
+            "required": ["files", "submissionTimestamp", "description", "title", "uuid"],
             "properties": {
                 "uuid": { "type": "string", "minLength": 36, "maxLength": 36},
-                "state": { "type": "string", "enum": ["PICKED", "SCHEDULED", "DESCRIBED"] },
                 "title": { "type": "string" },
                 "submissionTimestamp": { "type": "integer" },
                 "description": { "type": "string" },

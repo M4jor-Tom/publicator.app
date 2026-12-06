@@ -3,40 +3,32 @@ use crate::error::{Error, Result};
 pub type Publications = Vec<serde_json::Value>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Picked,
-    Scheduled,
-    Described,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
     Unpublished,
     PublishedOrScheduled,
 }
 
-pub fn phase(row: &serde_json::Value) -> Result<Phase> {
-    match row.get("state").and_then(serde_json::Value::as_str) {
-        Some("PICKED") => Ok(Phase::Picked),
-        Some("SCHEDULED") => Ok(Phase::Scheduled),
-        Some("DESCRIBED") => Ok(Phase::Described),
-        _ => Err(Error::Validation(
-            "publication state is missing or invalid".into(),
-        )),
-    }
-}
 /// Whether either field of a (title, description) pair is blank after trimming.
 pub fn metadata_blank(title: &str, description: &str) -> bool {
     title.trim().is_empty() || description.trim().is_empty()
 }
-/// A `SCHEDULED` row with a missing or blank title or description awaits AI generation.
+fn text<'a>(row: &'a serde_json::Value, key: &str) -> &'a str {
+    row.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+/// An undelivered row with a missing or blank title or description awaits AI generation.
 pub fn needs_generation(row: &serde_json::Value) -> bool {
-    let field = |key| {
-        row.get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-    };
-    phase(row).ok() == Some(Phase::Scheduled)
-        && metadata_blank(field("title"), field("description"))
+    !has_delivery_success(row) && metadata_blank(text(row, "title"), text(row, "description"))
+}
+/// A planned date is saved: Pick's `submissionTimestamp` alone does not count.
+pub fn has_planned_date(row: &serde_json::Value) -> bool {
+    row.get("apparitionTimestampIfDifferentThanSubmission")
+        .is_some()
+}
+/// The saved title and description pass `validate_metadata`.
+pub fn metadata_complete(row: &serde_json::Value) -> bool {
+    validate_metadata(text(row, "title"), text(row, "description")).is_ok()
 }
 pub fn effective_schedule(row: &serde_json::Value) -> Option<i64> {
     row.get("apparitionTimestampIfDifferentThanSubmission")

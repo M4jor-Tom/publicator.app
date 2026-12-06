@@ -8,7 +8,7 @@ use serde_json::json;
 
 fn publish_fixture() -> Fixture {
     let f = Fixture::new();
-    let mut item = row(1, "DESCRIBED");
+    let mut item = row(1);
     item["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
     item["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]},{"platformName":"historical-platform","state":"unpublished"}]);
     let image = f.image("1.png", 3, 2);
@@ -71,7 +71,7 @@ fn snapshot_resolves_tag_file_under_data_dir_for_external_json() {
     let external = tempfile::tempdir().unwrap();
     let json_path = external.path().join("rows.json");
     let image = f.image("art.png", 4, 4);
-    let mut publication = row(1, "DESCRIBED");
+    let mut publication = row(1);
     publication["files"][0]["basename"] = json!("art.png");
     publication["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_700_002_800);
@@ -106,8 +106,8 @@ fn success_receipt_replay_does_not_need_a_browser() {
         "missing worker URL must not be invented"
     );
     assert_eq!(
-        f.read()[0]["state"],
-        "DESCRIBED",
+        f.read()[0]["apparitions"][1]["state"],
+        "unpublished",
         "historical pending platforms remain pending"
     );
 }
@@ -146,7 +146,6 @@ fn applied_delivery_leaves_the_row_described_even_once_every_target_succeeded() 
     j.begin(&job, &snap).unwrap();
     j.terminal(&scheduled(&job)).unwrap();
     j.apply_scheduled(&f.store, &job.attempt_id).unwrap();
-    assert_eq!(f.read()[0]["state"], "DESCRIBED");
 }
 
 #[test]
@@ -306,7 +305,6 @@ fn recorded_store_success_is_replayed_once_even_with_historical_pending_platform
         "published_or_scheduled"
     );
     assert_eq!(value[0]["apparitions"][1]["state"], "unpublished");
-    assert_eq!(value[0]["state"], "DESCRIBED");
 }
 
 #[test]
@@ -621,10 +619,117 @@ fn blocked_until_reconciled<R>(
     (f, store, result)
 }
 
-#[test]
-fn unresolved_attempt_blocks_rolling_back_its_publication_until_reconciled() {
-    let (_f, _, phase) = blocked_until_reconciled(|application| application.roll_back(&id(1)));
-    assert_eq!(phase, publicator::model::Phase::Scheduled);
+/// Publication 1's date while an unresolved attempt holds it, and the date an unheld row got.
+fn held_date(f: &Fixture, uuid: &str) -> (serde_json::Value, serde_json::Value) {
+    let rows = f.read();
+    let date = |uuid: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["uuid"] == uuid)
+            .unwrap()["apparitionTimestampIfDifferentThanSubmission"]
+            .clone()
+    };
+    (date(&id(1)), date(uuid))
+}
+
+#[tokio::test]
+async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
+    use publicator::{
+        error::Error,
+        workflow::{
+            DateEdit, Metadata, MetadataPatch, delete_publication, edit_date,
+            merge_generated_blanks, pick, save_generated_pair, save_metadata,
+        },
+    };
+    // Earlier than publication 1's unpinned 1_700_002_800, so a repack would move it there.
+    const NOW: i64 = 1_690_000_000;
+    let f = publish_fixture();
+    f.store
+        .mutate(|rows| {
+            rows.extend([row(2), row(3)]);
+            Ok(())
+        })
+        .unwrap();
+    let (job, snap) = job_for(&f);
+    let journal = PublishJournal::new(f.root.path()).unwrap();
+    journal.begin(&job, &snap).unwrap();
+
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    let patch = MetadataPatch {
+        title: Some("Changed".into()),
+        description: None,
+    };
+    let pair = Metadata {
+        title: "AI".into(),
+        description: "AI".into(),
+    };
+    let admitted = Metadata::of(&f.read()[0]);
+    for result in [
+        save_metadata(&f.store, &id(1), &patch),
+        edit_date(&f.store, &id(1), DateEdit::Epoch(1_800_000_000), NOW),
+        save_generated_pair(&f.store, &id(1), &admitted, &pair),
+        merge_generated_blanks(&f.store, &id(1), &admitted, &pair),
+    ] {
+        assert!(
+            matches!(result, Err(Error::ReconciliationRequired(_))),
+            "{result:?}"
+        );
+    }
+    let store = std::sync::Arc::new(
+        publicator::store::Store::new(f.store.paths().clone(), f.store.config().clone()).unwrap(),
+    );
+    let generated = common::offline_app(store)
+        .generate_one(
+            &id(1),
+            publicator::metadata::GenerationRequest {
+                source: publicator::metadata::Source::OpenRouter,
+                model: publicator::metadata::VISION_MODELS[0].clone(),
+                timeout: std::time::Duration::from_secs(2),
+                install_missing: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(generated, Err(Error::ReconciliationRequired(_))),
+        "{generated:?}"
+    );
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+
+    // While another process holds the publisher lock, edits are Busy and write nothing.
+    let lock = publicator::publish_journal::publisher_lock(f.root.path()).unwrap();
+    let busy = edit_date(&f.store, &id(3), DateEdit::Suggested, NOW);
+    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+    drop(lock);
+
+    let candidate = publicator::images::Candidate {
+        path: f.image("new.png", 5, 5),
+        sha512: publicator::images::file_sha512(&f.path("new.png")).unwrap(),
+    };
+    let picked = pick(&f.store, &candidate, NOW).unwrap();
+    let (held, moved) = held_date(&f, &picked);
+    assert_eq!(held, 1_700_002_800);
+    assert!(
+        moved.as_i64().unwrap() < 1_700_002_800,
+        "an earlier slot is free"
+    );
+    delete_publication(&f.store, &id(2), NOW).unwrap();
+    assert_eq!(held_date(&f, &picked).0, 1_700_002_800);
+    edit_date(&f.store, &id(3), DateEdit::Suggested, NOW).unwrap();
+    let (held, moved) = held_date(&f, &id(3));
+    assert_eq!(held, 1_700_002_800);
+    assert!(moved.as_i64().unwrap() < 1_700_002_800);
+
+    journal
+        .reconcile(
+            &f.store,
+            &job.attempt_id,
+            publicator::publish_journal::ReconcileOutcome::NotSubmitted,
+        )
+        .unwrap();
+    save_metadata(&f.store, &id(1), &patch).unwrap();
+    assert_eq!(f.read()[0]["title"], "Changed");
 }
 
 #[test]

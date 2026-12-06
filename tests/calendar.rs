@@ -9,9 +9,10 @@ use publicator::{
 };
 use serde_json::json;
 
+/// A row planned at `timestamp`: its date override equals its submission time.
 fn row(n: usize, title: &str, timestamp: i64) -> serde_json::Value {
-    json!({"uuid":format!("row-{n}"),"state":"DESCRIBED","title":title,"description":"d",
-        "submissionTimestamp":timestamp,"files":[{"basename":"art.png","sha512sum":"a".repeat(128)}],
+    json!({"uuid":format!("row-{n}"),"title":title,"description":"d",
+        "submissionTimestamp":timestamp,"apparitionTimestampIfDifferentThanSubmission":timestamp,"files":[{"basename":"art.png","sha512sum":"a".repeat(128)}],
         "apparitions":[]})
 }
 
@@ -61,11 +62,9 @@ fn calendar_replaces_the_plan_with_one_event_per_saved_apparition() {
 #[test]
 fn calendar_labels_pending_metadata_and_preserves_file_name() {
     let mut complete = row(2, "Stored title", 1700000000);
-    complete["state"] = json!("SCHEDULED");
     complete["apparitions"] = json!([{"platformName":"other","state":"unpublished"}]);
     assert_eq!(timeline(&[complete]).unwrap()[0].title, "Stored title");
     let mut p = row(1, "real", 1700000000);
-    p["state"] = json!("SCHEDULED");
     p["description"] = json!(" ");
     p["files"][0] = json!({"basename":"old.png"});
     let event = &timeline(&[p]).unwrap()[0];
@@ -171,9 +170,10 @@ fn calendar_projects_one_plan_for_missing_or_empty_apparitions() {
 #[test]
 fn calendar_omits_unslotted_picks_and_rows_without_timestamps() {
     let mut p = row(1, "Not planned", 1700000000);
-    p["state"] = json!("PICKED");
+    p.as_object_mut()
+        .unwrap()
+        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
     assert!(timeline(std::slice::from_ref(&p)).unwrap().is_empty());
-    p["state"] = json!("DESCRIBED");
     p.as_object_mut()
         .unwrap()
         .shift_remove("submissionTimestamp");
