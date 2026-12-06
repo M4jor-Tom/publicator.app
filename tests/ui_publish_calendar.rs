@@ -63,7 +63,12 @@ fn status_line_lists_each_platform_da_first_and_tolerates_unknown_platforms() {
         {"platformName":"historical-platform","state":"published_or_scheduled"},
         {"platformName":"pixiv","state":"unpublished"}
     ]);
-    let rows = vec![delivered, historical, common::row(3)];
+    let pending_da = serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
+    let mut sendable = common::dated(common::row(4));
+    sendable["apparitions"] = pending_da.clone();
+    let mut undated = common::row(5);
+    undated["apparitions"] = pending_da;
+    let rows = vec![delivered, historical, common::row(3), sendable, undated];
     f.write(serde_json::json!(rows));
     let (mut app, _) = offline_ui(&f);
     let _ = app.update(Message::LoadFinished(0, Ok(rows.clone().into())));
@@ -73,7 +78,9 @@ fn status_line_lists_each_platform_da_first_and_tolerates_unknown_platforms() {
         [
             "DA: sent · SubscribeStar: ready",
             "historical-platform: sent · pixiv: ready",
-            "No platform selected"
+            "No platform selected",
+            "DA: ready",
+            "DA: incomplete"
         ]
     );
     let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);

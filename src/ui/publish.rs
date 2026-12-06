@@ -287,15 +287,15 @@ pub fn status_line(state: &App, publication: &Value) -> String {
             _ => 2,
         },
     );
-    let uuid = publication["uuid"].as_str().unwrap_or_default();
     apparitions
         .into_iter()
-        .map(|app| platform_status(state, uuid, app))
+        .map(|app| platform_status(state, publication, app))
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
-fn platform_status(state: &App, uuid: &str, apparition: &Value) -> String {
+fn platform_status(state: &App, publication: &Value, apparition: &Value) -> String {
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
     let name = apparition
         .get("platformName")
         .and_then(Value::as_str)
@@ -308,7 +308,8 @@ fn platform_status(state: &App, uuid: &str, apparition: &Value) -> String {
             Some(PublishCellState::Success) => "sent",
             Some(PublishCellState::SafeFailed) => "failed",
             Some(PublishCellState::Unknown) => "unknown",
-            _ => "ready",
+            _ if pending_deviantart(publication) => "ready",
+            _ => "incomplete",
         }
     } else if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled") {
         "sent"

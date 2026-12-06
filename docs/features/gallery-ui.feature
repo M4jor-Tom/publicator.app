@@ -131,7 +131,8 @@ Feature: Review artwork in the native gallery
     Scenario: See each platform's delivery status
       When the user views a Publish row
       Then one line under its date lists each platform it has an apparition for, DA first, then SubscribeStar, then others as stored
-      And each reads "<platform>: <status>" with status sent, ready, failed or unknown, joined by " · "
+      And each reads "<platform>: <status>" with status sent, ready, incomplete, failed or unknown, joined by " · "
+      And a pending DeviantArt target reads "incomplete" until Publish selected would send it
       And a row with no apparitions reads "No platform selected"
 
     Scenario: Select or clear an entire platform column
