@@ -194,7 +194,7 @@ class GitHookTests(unittest.TestCase):
     def test_gate_checks_the_commit_not_later_edits_and_records_the_verdict(self):
         (self.repo / "file").write_text("uncommitted\n")
         worktree = self.gates / "worktree"
-        every = [f"{worktree}|committed||run .#quality", f"{worktree}|committed||run .#native-acceptance"]
+        every = [f"{worktree}|committed||develop -c quality", f"{worktree}|committed||develop -c native-acceptance"]
         self.assertEqual(self.gate(self.head).returncode, 0)
         self.assertEqual(self.verdict(self.head), "ok")
         self.assertEqual(self.calls_made(), every)

@@ -60,6 +60,7 @@
         pkgs.symlinkJoin {
           name = package.name;
           paths = [ package ];
+          meta.mainProgram = binary;
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
             wrapProgram $out/bin/${binary} \
@@ -113,7 +114,11 @@
           "$zeros" > publications.json
         clean ${rustCli}/bin/publicator validate --data-dir "$work" > validate.out
         grep -qx Valid validate.out
-        clean ${rustCli}/bin/publicator check-steps > steps.out
+        # The CLI wrapper's own worker and skill must agree.
+        sed '$s/^exec .*/exec "$PUBLICATOR_WORKER" --check-steps --skill "$PUBLICATOR_SKILL"/' \
+          ${rustCli}/bin/publicator > steps
+        chmod +x steps
+        clean ./steps > steps.out
         grep -q 'steps in sync with the skill' steps.out
         clean ${rustDesktop}/bin/publicator-ui --help > help.out
         grep -q -- --data-dir help.out
@@ -124,25 +129,12 @@
         chmod +x opener browser
         clean BROWSER="$work/browser" ./opener https://example.test/art/1
         grep -qx https://example.test/art/1 opened
-        # Without the wrapper's injected worker/skill the bare binary must not find them here.
-        if clean ${rustCliUnwrapped}/bin/publicator check-steps 2> missing.out; then
-          echo "unwrapped check-steps succeeded without its runtime assets" >&2
-          exit 1
-        fi
-        grep -q 'No such file or directory' missing.out
         touch $out
       '';
-      rustCommand = name: subcommand: extra: {
+      # `nix run .#NAME` is `publicator NAME`; the wrapper already supplies the runtime.
+      rustCommand = name: {
         type = "app";
-        program = "${pkgs.writeShellApplication {
-          name = name;
-          runtimeInputs = [ rustCli python rustWorker ] ++ extra;
-          text = ''
-            export PUBLICATOR_WORKER=${rustWorker}/bin/publicator-da-worker
-            export PUBLICATOR_SKILL=${rustSkill}
-            exec ${rustCli}/bin/publicator ${subcommand} "$@"
-          '';
-        }}/bin/${name}";
+        program = "${pkgs.writeShellScript name ''exec ${rustCli}/bin/publicator ${name} "$@"''}";
       };
       # A real, non-automated Firefox for one-time DeviantArt sign-in. Playwright
       # is blocked at login; the publisher copies this flake-pinned profile.
@@ -162,76 +154,52 @@
           '';
         }}/bin/login";
       };
+      # Developer tools run from the checkout: `nix develop -c NAME`. Not shipped as apps.
+      devTool = name: text: pkgs.writeShellScriptBin name ''
+        cd "$(${pkgs.git}/bin/git rev-parse --show-toplevel)"
+        ${text}
+      '';
     in {
       checks.${system}.package-smoke = packageSmoke;
       packages.${system} = {
         inherit jscpd;
         publicator-core = rustCli;
         publicator-desktop = rustDesktop;
-        publicator-rust-cli = rustCli;
-        publicator-rust-desktop = rustDesktop;
       };
       apps.${system} = {
-        quality = {
-          type = "app";
-          program = "${pkgs.writeShellApplication {
-            name = "quality";
-            runtimeInputs = [ pkgs.git pkgs.nix ];
-            text = ''
-              cd "$(git rev-parse --show-toplevel)"
-              exec nix develop --command bash scripts/quality.sh "$@"
-            '';
-          }}/bin/quality";
-        };
-        # Unattended native-window replay of the acceptance stories on a private Xvfb display
-        # (fake services only); scripts/native-ui-smoke.sh stays the supervised human tool.
-        native-acceptance = {
-          type = "app";
-          program = "${pkgs.writeShellApplication {
-            name = "native-acceptance";
-            runtimeInputs = [ pkgs.git pkgs.nix ];
-            text = ''
-              cd "$(git rev-parse --show-toplevel)"
-              exec nix develop --command python3 scripts/native-ui-replay.py "$@"
-            '';
-          }}/bin/native-acceptance";
-        };
         # `ui` is the native Iced frontend; browser publishing remains a CLI worker.
         ui = {
           type = "app";
-          program = "${pkgs.writeShellApplication {
-            name = "ui";
-            runtimeInputs = [ rustDesktop ];
-            text = ''exec ${rustDesktop}/bin/publicator-ui "$@"'';
-          }}/bin/ui";
+          program = pkgs.lib.getExe rustDesktop;
         };
         # Publish one pending entry by default, one by UUID, or all pending entries.
-        da-publish = rustCommand "da-publish" "da-publish" [ pkgs.imagemagick browsers ];
-        # Explicit Python-only DOM prober; not part of the publication pipeline.
-        pw-daemon = {
-          type = "app";
-          program = "${pkgs.writeShellApplication {
-            name = "pw-daemon";
-            runtimeInputs = [ python browsers ];
-            text = ''
-              export PYTHONPATH=${runtimeAssets}/python
-              ${playwrightEnv}
-              exec ${python}/bin/python -m publicator_da.pw_daemon "$@"
-            '';
-          }}/bin/pw-daemon";
-        };
-        generate-meta = rustCommand "generate-meta" "generate-meta" [ pkgs.llmfit pkgs.imagemagick ];
-        vision-models = rustCommand "vision-models" "vision-models" [ pkgs.llmfit ];
-        validate = rustCommand "validate" "validate" [ ];
-        echo-first = rustCommand "echo-first" "echo-first" [ ];
-        prompt-audit = rustCommand "prompt-audit" "prompt-audit" [ pkgs.git ];
-        check-steps = rustCommand "check-steps" "check-steps" [ ];
+        da-publish = rustCommand "da-publish";
+        generate-meta = rustCommand "generate-meta";
+        vision-models = rustCommand "vision-models";
+        validate = rustCommand "validate";
+        echo-first = rustCommand "echo-first";
+        prompt-audit = rustCommand "prompt-audit";
         login = login;
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          (pkgs.writeShellScriptBin "ui-sandbox" ''
-            exec bash "$(git rev-parse --show-toplevel)/scripts/ui-sandbox.sh" "$@"
+          (devTool "ui-sandbox" ''exec bash scripts/ui-sandbox.sh "$@"'')
+          # The full gate.
+          (devTool "quality" ''exec bash scripts/quality.sh "$@"'')
+          # Unattended native-window replay of the acceptance stories on a private Xvfb display
+          # (fake services only); scripts/native-ui-smoke.sh stays the supervised human tool.
+          (devTool "native-acceptance" ''exec python3 scripts/native-ui-replay.py "$@"'')
+          # The checkout's worker steps match the static skill.
+          (devTool "check-steps" ''
+            exec python/publicator-da-worker --check-steps \
+              --skill .claude/skills/publish-deviantart/SKILL.md
+          '')
+          # Python-only DOM prober; not part of the publication pipeline. Stays in the caller's
+          # directory: that is its default for `.deviantart-session/`.
+          (pkgs.writeShellScriptBin "pw-daemon" ''
+            export PYTHONPATH=${runtimeAssets}/python
+            ${playwrightEnv}
+            exec ${python}/bin/python -m publicator_da.pw_daemon "$@"
           '')
           devPython pkgs.git pkgs.imagemagick pkgs.playwright-driver.browsers
           pkgs.ollama pkgs.llmfit pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy

@@ -388,69 +388,6 @@ done
 }
 
 #[test]
-fn check_steps_is_check_only_even_with_submission_flags_or_bad_data() {
-    for malformed in [false, true] {
-        let root = tempdir().unwrap();
-        if malformed {
-            fs::write(root.path().join("publications.json"), b"{not-json").unwrap();
-        } else {
-            publication_batch(root.path());
-        }
-        let original = fs::read(root.path().join("publications.json")).unwrap();
-        let (worker, calls) = logging_worker(root.path());
-        let skill = root.path().join("skill.md");
-        fs::write(&skill, "fixture").unwrap();
-        for selection in [
-            vec!["--all"],
-            vec![
-                "--uuid",
-                "00000000-0000-4000-8000-000000000003",
-                "--headless",
-            ],
-        ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_publicator"))
-                .current_dir(root.path())
-                .env("PUBLICATOR_WORKER", &worker)
-                .env("PUBLICATOR_SKILL", &skill)
-                .arg("da-publish")
-                .arg("--check-steps")
-                .args(&selection)
-                .arg("--data-dir")
-                .arg(root.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("check-steps OK"));
-            assert_eq!(
-                fs::read(root.path().join("publications.json")).unwrap(),
-                original
-            );
-            assert!(!root.path().join(".publicator").exists());
-        }
-        let calls = fs::read_to_string(calls).unwrap();
-        assert_eq!(calls.lines().count(), 2);
-        assert!(calls.lines().all(|line| line.starts_with("--check-steps")));
-    }
-    let root = tempdir().unwrap();
-    let reconcile = cli(
-        root.path(),
-        &[
-            "da-publish",
-            "--check-steps",
-            "--reconcile-attempt",
-            "attempt",
-            "--outcome",
-            "not-submitted",
-        ],
-    );
-    assert!(!reconcile.status.success());
-}
-
-#[test]
 fn explicit_missing_uuid_is_an_error_after_steps_check() {
     let root = tempdir().unwrap();
     let worker = root.path().join("worker.sh");
@@ -1120,27 +1057,6 @@ fn unknown_publish_outcome_prints_reconcile_guidance_matching_the_skill() {
         "{}",
         String::from_utf8_lossy(&reconciled.stderr)
     );
-}
-
-#[test]
-fn checkout_check_steps_runs_the_default_worker_without_overrides() {
-    let output = common::bounded_output(
-        Command::new(env!("CARGO_BIN_EXE_publicator"))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env_remove("PUBLICATOR_WORKER")
-            .env_remove("PUBLICATOR_SKILL")
-            .env_remove("PYTHONPATH")
-            .arg("check-steps"),
-        std::time::Duration::from_secs(60),
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // The real worker compared its STEPS with the static skill, not just Rust's exit path.
-    assert!(stdout.contains("steps in sync with the skill"), "{stdout}");
 }
 
 const DUMMY_NOW: i64 = 1_800_000_000;

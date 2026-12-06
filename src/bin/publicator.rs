@@ -56,7 +56,6 @@ enum Command {
         #[arg(long)]
         json: Option<PathBuf>,
     },
-    CheckSteps,
 }
 #[derive(Args)]
 struct GenerateMetaArgs {
@@ -81,7 +80,7 @@ struct DaPublishArgs {
     uuid: Option<String>,
     #[arg(long, conflicts_with = "reconcile_attempt")]
     all: bool,
-    #[arg(long, conflicts_with_all = ["all", "uuid", "check_steps"]) ]
+    #[arg(long, conflicts_with_all = ["all", "uuid"]) ]
     reconcile_attempt: Option<String>,
     #[arg(long, value_enum, requires = "reconcile_attempt")]
     outcome: Option<OutcomeArg>,
@@ -89,8 +88,6 @@ struct DaPublishArgs {
     url: Option<String>,
     #[arg(long, conflicts_with = "reconcile_attempt")]
     headless: bool,
-    #[arg(long, conflicts_with = "reconcile_attempt")]
-    check_steps: bool,
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long)]
@@ -168,7 +165,6 @@ async fn run() -> Result<()> {
             data_dir,
             json,
         } => delete_publication(&uuid, data_dir, json),
-        Command::CheckSteps => until_interrupted(check_steps()).await,
     }
 }
 fn validate(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
@@ -353,14 +349,10 @@ async fn da_publish(args: DaPublishArgs) -> Result<()> {
         outcome,
         url,
         headless,
-        check_steps: check_only,
         data_dir,
         json,
         verbose,
     } = args;
-    if check_only {
-        return until_interrupted(check_steps()).await;
-    }
     let (paths, _, store) = paths(data_dir, json)?;
     let publisher = Publisher::from_env();
     if let Some(attempt) = reconcile_attempt {
@@ -479,11 +471,6 @@ fn print_publish_report(report: PublishReport, verbose: bool) -> Result<()> {
     if verbose {
         println!("publication run complete");
     }
-    Ok(())
-}
-async fn check_steps() -> Result<()> {
-    Publisher::from_env().check_steps().await?;
-    println!("check-steps OK");
     Ok(())
 }
 fn parse_install_consent(answer: &str, bytes_read: usize) -> bool {

@@ -33,8 +33,8 @@ cd "$wt" || exit 1
 
 status=0
 for app in quality native-acceptance; do
-    printf '\n=== nix run .#%s ===\n' "$app"
-    nix run ".#$app" || { code=$?; echo "quality-gate: $app failed ($code)"; ((status)) || status=$code; }
+    printf '\n=== nix develop -c %s ===\n' "$app"
+    nix develop -c "$app" || { code=$?; echo "quality-gate: $app failed ($code)"; ((status)) || status=$code; }
 done
 if ((status)); then echo "failed $status" > "$result"; else echo ok > "$result"; fi
 exit "$status"

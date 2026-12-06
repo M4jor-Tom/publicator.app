@@ -107,6 +107,19 @@ async fn publish(f: &Fixture, worker: &Path) -> Result<PublishReport> {
         .expect("publish run is bounded")
 }
 
+/// The checkout's default launcher runs the real worker, whose steps match the real skill.
+#[tokio::test]
+async fn checkout_default_worker_steps_match_the_skill() {
+    Publisher::from_env().check_steps().await.unwrap();
+}
+
+#[tokio::test]
+async fn step_check_fails_when_the_skill_asset_is_missing() {
+    let missing = tempfile::tempdir().unwrap().path().join("absent.md");
+    let publisher = Publisher::new("python/publicator-da-worker".into(), missing);
+    assert!(publisher.check_steps().await.is_err());
+}
+
 #[tokio::test]
 async fn valid_publication_is_scheduled_by_the_real_worker_with_one_zone_and_a_staged_copy() {
     let tools = tempfile::tempdir().unwrap();

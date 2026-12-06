@@ -66,7 +66,7 @@ stop and ask the owner; never upload another file.
 ## Manual fallback (safe failures only): finish in the #login Firefox, probe with the daemon
 
 ```sh
-nix run .#pw-daemon
+nix develop -c pw-daemon
 ```
 
 The daemon's Chromium (persistent context in `.deviantart-session/`) is NOT logged

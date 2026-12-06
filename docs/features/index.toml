@@ -8,7 +8,7 @@ verify = "nix develop -c cargo test --locked --features desktop --test metadata 
 code = ["src/calendar.rs", "src/ui/calendar.rs", "src/ui/mod.rs", "src/ui/style.rs"]
 tests = ["tests/calendar.rs", "tests/ui_publish_calendar.rs", "examples/ui_acceptance.rs", "scripts/native-ui-replay.py"]
 run = "nix run .#ui -- --data-dir DIR"
-verify = "nix develop -c cargo test --locked --features desktop --lib --test calendar --test ui_publish_calendar && nix run .#native-acceptance calendar_plans_and_delivery_frames calendar_zone_prompts_overflow_url_and_jumps"
+verify = "nix develop -c cargo test --locked --features desktop --lib --test calendar --test ui_publish_calendar && nix develop -c native-acceptance calendar_plans_and_delivery_frames calendar_zone_prompts_overflow_url_and_jumps"
 
 [config]
 code = ["src/config.rs", "src/model.rs", "src/scheduling.rs", "src/prompts.rs", "src/bin/publicator.rs"]
@@ -20,7 +20,7 @@ verify = "nix develop -c cargo test --locked --test config --test store --test c
 code = ["src/publishing.rs", "src/publish_journal.rs", "src/publish_protocol.rs", "src/artwork.rs", "python/publicator_da/worker.py", "python/publicator_da/browser.py", ".claude/skills/publish-deviantart/SKILL.md"]
 tests = ["tests/publishing.rs", "tests/publish_protocol.rs", "tests/publish_journal.rs", "tests/worker_integration.rs", "tests/cli.rs", "tests/python/test_worker.py", "tests/python/test_browser.py", "tests/python/test_browser_dom.py", "tests/python/test_pw_daemon.py"]
 run = "nix run .#da-publish -- --data-dir DIR"
-verify = "nix develop -c cargo test --locked --test publishing --test publish_protocol --test publish_journal --test worker_integration --test cli && nix develop -c env PYTHONPATH=python pytest tests/python -q && nix run .#check-steps"
+verify = "nix develop -c cargo test --locked --test publishing --test publish_protocol --test publish_journal --test worker_integration --test cli && nix develop -c env PYTHONPATH=python pytest tests/python -q && nix develop -c check-steps"
 
 [factory-model-routing]
 code = ["factory/config.json", "factory/bin/route", ".pi/settings.json", ".harnesses/skills/factory/SKILL.md", ".harnesses/agents/builder.md"]
@@ -38,7 +38,7 @@ verify = "nix develop -c pytest tests/python/test_factory_queue.py -q"
 code = ["src/ui/mod.rs", "src/ui/pick.rs", "src/ui/schedule.rs", "src/ui/describe.rs", "src/ui/publish.rs", "src/ui/drafts.rs", "src/application.rs", "src/workflow.rs"]
 tests = ["tests/ui_workflow.rs", "tests/ui_describe.rs", "tests/ui_drafts.rs", "tests/ui_publish_calendar.rs", "scripts/native-ui-replay.py", "examples/ui_acceptance.rs"]
 run = "nix run .#ui -- --data-dir DIR"
-verify = "nix develop -c cargo test --locked --features desktop --test ui_workflow --test ui_describe --test ui_drafts --test ui_publish_calendar && nix run .#native-acceptance"
+verify = "nix develop -c cargo test --locked --features desktop --test ui_workflow --test ui_describe --test ui_drafts --test ui_publish_calendar && nix develop -c native-acceptance"
 
 [images-thumbnails]
 code = ["src/images.rs", "src/artwork.rs", "src/ui/preview.rs", "src/publishing.rs", "src/store.rs"]

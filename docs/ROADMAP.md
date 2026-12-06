@@ -23,7 +23,7 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 
 ## Testing
 
-- The offline browser DOM tests (`tests/python/test_browser_dom.py`) skip silently when the host's `LD_LIBRARY_PATH` leaks into `nix develop` through the shellHook and Firefox fails to start, so `nix run .#quality` can pass without them; fail or clear the variable instead.
+- The offline browser DOM tests (`tests/python/test_browser_dom.py`) skip silently when the host's `LD_LIBRARY_PATH` leaks into `nix develop` through the shellHook and Firefox fails to start, so `nix develop -c quality` can pass without them; fail or clear the variable instead.
 - The native replay's `previews()` probe (`scripts/native-ui-replay.py`) can accept a frame where a visible card still shows "Loading preview…"; `schedule_custom_preset_refresh_and_persistence` failed once on that race and passed 3/3 in isolation.
 - Watch: one historical `publish_options_ui_persists_plural_allow_lists_zero_and_clear` failure was never explained; no current defect was found. Investigate if it recurs.
 

@@ -25,7 +25,7 @@ Feature-specific behavior belongs with its owner. Preserve historical ADR contex
 
 ## Rust quality checks
 
-Run `nix run .#quality` from this checkout. The same command runs on every GitHub
+Run `nix develop -c quality` from this checkout. The same command runs on every GitHub
 push and pull request. No Sonar account, server, container, or analysis history is
 needed. Nix pins Rustfmt, Clippy and rust-code-analysis through `flake.lock`, and
 jscpd through a versioned, hash-verified upstream static binary in `flake.nix`.
@@ -38,15 +38,15 @@ and complexity/duplication analysis. It runs every check even if an earlier chec
 Rust files under `src/`, `tests/`, and `examples/` are scanned, including inline tests;
 build output and external publication data are outside these roots.
 
-Pre-push and CI run three gates: `nix run .#quality`, `nix run .#native-acceptance`
+Pre-push and CI run three gates: `nix develop -c quality`, `nix develop -c native-acceptance`
 (see [testing](testing.md)) and `nix flake check -L`. The hook runs all three even after a
 failure and fails with the first failing status; CI runs each as its own job.
 
 `nix flake check -L` builds the CLI and desktop packages and runs
 `checks.x86_64-linux.package-smoke`. From an unrelated temporary directory with an empty
-environment, that check runs the wrapped `publicator validate` and `check-steps` and
-`publicator-ui --help`. It also has the desktop wrapper's own `xdg-open` hand a URL to a fake
-`$BROWSER`, and requires the unwrapped binary's `check-steps` to fail because its assets are missing.
+environment, that check runs the wrapped `publicator validate` and `publicator-ui --help`,
+has the CLI wrapper's injected worker check its steps against the injected skill, and has the
+desktop wrapper's own `xdg-open` hand a URL to a fake `$BROWSER`.
 
 - Cognitive complexity: maximum **15 per function/closure**.
 - Cyclomatic complexity: maximum **10 per function/closure**.

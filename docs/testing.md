@@ -1,7 +1,7 @@
 # Behaviour-to-gate map
 
 Which runnable check guards each retained safety transition. **Automated** rows run in
-`nix run .#quality` (Rust suites, `pytest tests/python`), `nix run .#native-acceptance` and `nix flake check`
+`nix develop -c quality` (Rust suites, `pytest tests/python`), `nix develop -c native-acceptance` and `nix flake check`
 (`checks.x86_64-linux.package-smoke`). **Supervised** rows need a human and real services; no
 test stands in for them. `tests/docs.rs` fails if a test named here no longer exists.
 
@@ -19,7 +19,7 @@ compilation and a green gate say nothing about unlisted paths (see [Unmeasured](
 | Admission: worker rejects bad jobs before touching the session | `tests/python/test_worker.py::test_worker_rejects_bad_submit_before_session_mutation`, `tests/python/test_worker.py::test_worker_refuses_same_name_foreign_root_and_forged_open_root` | automated |
 | Dispatch: selection, flags and data root reach the worker | `tests/cli.rs::default_publish_is_first_pending_and_all_uuid_remain_explicit_batches`, `tests/cli.rs::headless_flag_reaches_the_publish_worker_open_command`, `tests/cli.rs::browser_headless_config_reaches_the_publish_worker_open_command`, `tests/publishing.rs::ui_publish_takes_headless_from_config`, `src/publishing.rs::worker_launch_binds_store_data_root_outside_ndjson`, `tests/python/test_worker.py::test_worker_subprocess_preserves_json_line_framing` | automated |
 | Dispatch: one delivery at a time per target | `tests/ui_publish_calendar.rs::duplicate_publish_request_and_completion_change_nothing_through_the_reducer`, `tests/ui_describe.rs::describe_dispatch_holds_only_target_until_provider_result_is_persisted` | automated |
-| Dispatch: default development and packaged worker launch | `tests/cli.rs::checkout_check_steps_runs_the_default_worker_without_overrides`, `tests/packaging.rs::cli_uses_embedded_schema_and_injected_assets_outside_the_checkout`, flake check `package-smoke` | automated |
+| Dispatch: default development and packaged worker launch | `tests/worker_integration.rs::checkout_default_worker_steps_match_the_skill`, `tests/worker_integration.rs::step_check_fails_when_the_skill_asset_is_missing`, `tests/packaging.rs::cli_uses_embedded_schema_outside_the_checkout`, flake check `package-smoke` | automated |
 | Before commitment: the intent is durable before any send | `src/publish_journal.rs::intent_directory_creation_syncs_each_parent_before_the_attempt_directory`, `src/publish_journal.rs::failed_parent_sync_prevents_confirming_new_intent_directories`, `src/publish_journal.rs::approved_edit_after_hash_check_is_rejected_inside_the_fresh_store_mutation` | automated |
 | After commitment: each result is saved before the next send | `tests/publishing.rs::publisher_persists_success_before_next_and_retry_skips_completed_delivery`, `tests/python/test_worker.py::test_worker_stops_after_terminal_submission_error` | automated |
 | Persistence uncertainty: unknown or unapplied outcomes keep their receipt and are never resent | `tests/publishing.rs::unknown_worker_outcome_is_not_resent_on_retry`, `tests/publishing.rs::unusable_worker_terminals_are_unknown_and_never_resent`, `tests/publishing.rs::publisher_store_failure_after_terminal_keeps_unapplied_receipt`, `src/publishing.rs::terminal_read_timeout_keeps_attempt_unknown_and_blocks_retry`, `src/publish_journal.rs::store_pre_rename_failure_keeps_scheduled_receipt_for_recovery`, `src/publish_journal.rs::store_post_rename_durability_failure_keeps_receipt_and_recovers_idempotently`, `tests/store.rs::failed_staging_preserves_original_after_mutation_callback` | automated |
@@ -33,13 +33,13 @@ compilation and a green gate say nothing about unlisted paths (see [Unmeasured](
 | Real DeviantArt login (`nix run .#login`, human Firefox; PerimeterX blocks automation) | none | supervised |
 | Real publish against live DeviantArt (`nix run .#da-publish`): live DOM, remote draft/schedule effect | none | supervised |
 | Manual recovery and reconciliation evidence per `.claude/skills/publish-deviantart/SKILL.md` | none | supervised |
-| Native window replay (`nix run .#native-acceptance [STORY ...]` runs `scripts/native-ui-replay.py` on a private Xvfb against `examples/ui_acceptance.rs` fakes): focus, keyboard, scroll, visible images, long names kept inside cards, persisted edits, close routes, tile deletion, Describe layout, Calendar opens on today's week, Calendar plan/delivery frames and read-only inspection | replay stories; `scripts/native-ui-smoke.sh` stays the supervised human tool | automated: the post-commit gate and CI's `native-acceptance` job |
+| Native window replay (`nix develop -c native-acceptance [STORY ...]` runs `scripts/native-ui-replay.py` on a private Xvfb against `examples/ui_acceptance.rs` fakes): focus, keyboard, scroll, visible images, long names kept inside cards, persisted edits, close routes, tile deletion, Describe layout, Calendar opens on today's week, Calendar plan/delivery frames and read-only inspection | replay stories; `scripts/native-ui-smoke.sh` stays the supervised human tool | automated: the post-commit gate and CI's `native-acceptance` job |
 
 ## Development sandbox
 
 Run `nix develop -c ui-sandbox [SCENARIO]` to launch the native UI with fake AI and publishing services. The default is `mixed`; other fixtures are `gallery`, `calendar`, `calendar-plans`, `empty`, `history`, `publish`, `publish-selection`, `prompt-search`, `prompt-search-missing-archive` and `reopen`. Each launch prints a fresh temporary data directory and preserves it for inspection. This dev-shell command is not a production package. By contrast, `scripts/dummy-data.sh` creates disposable data but does **not** replace real services.
 
-For the publishing step check without Nix wrappers, run `nix develop -c cargo run --bin publicator -- check-steps` from the checkout. The default launcher is `python/publicator-da-worker` and the manual/recovery contract is `.claude/skills/publish-deviantart/SKILL.md`; `PUBLICATOR_WORKER` and `PUBLICATOR_SKILL` override those defaults. Use the step check and offline fixtures for validation, never a real login or submission.
+For the publishing step check without Nix wrappers, run `nix develop -c check-steps` from the checkout; `publicator da-publish` runs the same check before every send, and the shipped CLI has no separate step-check command. The default launcher is `python/publicator-da-worker` and the manual/recovery contract is `.claude/skills/publish-deviantart/SKILL.md`; `PUBLICATOR_WORKER` and `PUBLICATOR_SKILL` override those defaults. Use the step check and offline fixtures for validation, never a real login or submission.
 
 ## Maintenance limits
 

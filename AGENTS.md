@@ -17,12 +17,12 @@ nix run .#ui -- --data-dir DIR
 nix develop -c cargo fmt --check
 nix develop -c cargo test --all-targets --features desktop
 nix develop -c env PYTHONPATH=python pytest tests/python -q
-nix run .#check-steps
-nix run .#quality
+nix develop -c check-steps
+nix develop -c quality
 nix flake check
 ```
 
-Apps are Nix aliases backed by Rust binaries: `ui`, `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first`, `prompt-audit`, `check-steps`, `login`, and `pw-daemon`. Dev-only apps: `quality` (the full gate) and `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes). CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, `post-commit` gates the commit with `quality` and `native-acceptance` in the background (`.git/quality-gate/`), and `pre-push` only accepts commits whose gate passed; report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Do not run the real login/publisher for tests.
+User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, `post-commit` gates the commit with `quality` and `native-acceptance` in the background (`.git/quality-gate/`), and `pre-push` only accepts commits whose gate passed; report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Do not run the real login/publisher for tests.
 
 ## Code and data
 
@@ -49,7 +49,7 @@ See [docs/README.md](docs/README.md) for feature ownership and ADRs. Task plans/
 `/factory run` builds every open GitHub issue labeled `factory` through
 intake → spec → build → gate → review → approve, one PR per issue. State is in
 `factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh` (`nix run .#quality`, `nix run .#native-acceptance`,
+`factory/checks.sh` (`nix develop -c quality`, `nix develop -c native-acceptance`,
 `nix flake check -L`, as in CI). Dashboard: `cd factory && python3 -m http.server`,
 then open http://localhost:8000/dashboard.html.
 

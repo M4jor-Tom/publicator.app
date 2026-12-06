@@ -12,7 +12,7 @@ set -euo pipefail
 unset $(git rev-parse --local-env-vars)
 
 status=0
-for cmd in "nix flake check -L" "nix run .#quality" "nix run .#native-acceptance"; do
+for cmd in "nix flake check -L" "nix develop -c quality" "nix develop -c native-acceptance"; do
     printf '\n=== %s ===\n' "$cmd"
     $cmd || { code=$?; echo "checks.sh: $cmd failed ($code)"; ((status)) || status=$code; }
 done
