@@ -295,22 +295,12 @@ pub fn status_line(state: &App, publication: &Value) -> String {
 }
 
 fn platform_status(state: &App, publication: &Value, apparition: &Value) -> String {
-    let uuid = publication["uuid"].as_str().unwrap_or_default();
     let name = apparition
         .get("platformName")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let status = if name == "deviantart" {
-        match state
-            .publish_cell_outcome(uuid)
-            .map(|outcome| outcome.state)
-        {
-            Some(PublishCellState::Success) => "sent",
-            Some(PublishCellState::SafeFailed) => "failed",
-            Some(PublishCellState::Unknown) => "unknown",
-            _ if pending_deviantart(publication) => "ready",
-            _ => "incomplete",
-        }
+        deviantart_status(state, publication)
     } else if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled") {
         "sent"
     } else {
@@ -322,6 +312,20 @@ fn platform_status(state: &App, publication: &Value, apparition: &Value) -> Stri
         other => other,
     };
     format!("{label}: {status}")
+}
+
+fn deviantart_status(state: &App, publication: &Value) -> &'static str {
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
+    match state
+        .publish_cell_outcome(uuid)
+        .map(|outcome| outcome.state)
+    {
+        Some(PublishCellState::Success) => "sent",
+        Some(PublishCellState::SafeFailed) => "failed",
+        Some(PublishCellState::Unknown) => "unknown",
+        _ if pending_deviantart(publication) => "ready",
+        _ => "incomplete",
+    }
 }
 
 fn platform_cell<'a>(
