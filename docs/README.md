@@ -69,7 +69,8 @@ git config --local core.hooksPath .githooks
 - `post-commit` starts `.githooks/quality-gate` in the background: `quality` and
   `native-acceptance` on the new commit, in a private worktree
   (`.git/quality-gate/worktree`), so later edits cannot disguise failures in the
-  commit. A new commit cancels the previous commit's gate. The verdict
+  commit. The gate deletes that worktree when it ends (its `target/` reaches
+  ~60 GB), so every gate builds from scratch. A new commit cancels the previous commit's gate. The verdict
   (`running`, `ok`, `failed N`, `cancelled`) and log are
   `.git/quality-gate/<sha>[.log]`.
 - `pre-push` runs no checks: it accepts only commits whose gate passed, so the

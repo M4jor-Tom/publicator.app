@@ -19,16 +19,13 @@ echo running > "$result"
 trap 'echo cancelled > "$result"; exit 143' TERM INT HUP
 find "$dir" -maxdepth 1 -type f -mtime +30 ! -name lock ! -name latest ! -name pid -delete
 
+# Every gate builds from scratch and drops its worktree on exit: its target/ grows to ~60 GB, and
+# pre-push only reads the verdict file. A worktree left by a killed gate goes first.
 wt="$dir/worktree"
-if [[ ! -e "$wt/.git" ]]; then
-    git worktree prune
-    git worktree add --detach "$wt" "$sha" || { echo "failed worktree" > "$result"; exit 1; }
-fi
-# The worktree keeps its ignored target/ between gates so builds stay incremental.
-if ! { git -C "$wt" checkout -q --detach --force "$sha" && git -C "$wt" clean -ffdq; }; then
-    echo "failed checkout" > "$result"
-    exit 1
-fi
+drop_worktree() { cd "$dir" && rm -rf "$wt" && git worktree prune; }
+trap drop_worktree EXIT
+drop_worktree
+git worktree add -q --detach "$wt" "$sha" || { echo "failed worktree" > "$result"; exit 1; }
 cd "$wt" || exit 1
 
 status=0
@@ -36,5 +33,6 @@ for app in quality native-acceptance; do
     printf '\n=== nix develop -c %s ===\n' "$app"
     nix develop -c "$app" || { code=$?; echo "quality-gate: $app failed ($code)"; ((status)) || status=$code; }
 done
+drop_worktree  # before the verdict, so a finished gate has already freed the disk
 if ((status)); then echo "failed $status" > "$result"; else echo ok > "$result"; fi
 exit "$status"

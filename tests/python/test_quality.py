@@ -204,6 +204,11 @@ class GitHookTests(unittest.TestCase):
         self.assertEqual(self.verdict(self.head), "failed 7")
         self.assertEqual(self.calls_made(), every, "a failure skipped a later check")
         self.assertIn("native-acceptance failed (7)", (self.gates / f"{self.head}.log").read_text())
+        self.assert_worktree_dropped()
+
+    def assert_worktree_dropped(self):
+        self.assertFalse((self.gates / "worktree").exists(), "the gate kept its worktree")
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "the gate left a worktree entry")
 
     def test_superseded_gate_checks_nothing(self):
         self.assertEqual(self.gate(self.head, latest="f" * 40).returncode, 0)
@@ -222,6 +227,7 @@ class GitHookTests(unittest.TestCase):
         self.slow.unlink()
         self.wait_for(second, "ok")
         self.assertEqual([call.split("|")[1] for call in self.calls_made()], ["second", "second"])
+        self.assert_worktree_dropped()
 
     def test_pre_push_needs_a_passing_gate_for_every_pushed_commit(self):
         self.gates.mkdir()
