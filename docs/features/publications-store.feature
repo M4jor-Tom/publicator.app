@@ -45,6 +45,7 @@ Feature: Persist publication state in publications.json
       And each default "b" does not set is cleared
       And sent entries and other platforms' targets are unchanged
       And the caller is told the options were reset, while a move within "a" resets nothing
+      And after a preset that reset them, the Schedule tab shows "Tiers and price now follow b"
 
     Scenario: A delivery or unresolved attempt was recorded since the list loaded
       When a cell or column is changed under the publisher lock
