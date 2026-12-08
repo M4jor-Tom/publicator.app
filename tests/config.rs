@@ -495,6 +495,7 @@ exclusive_thursday = ["Exclusive Content"]
                 ),
             ]
             .into(),
+            inclusion_start: None,
         })
     );
 }
@@ -551,6 +552,86 @@ fn subscribestar_rejects_bad_settings_naming_the_key() {
         );
         for needle in needles {
             assert!(error.to_string().contains(needle), "{needle} in {error}");
+        }
+    }
+}
+
+fn load_starts(text: &str) -> publicator::error::Result<Config> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("publicator.toml"),
+        format!("[schedule]\ntimezone = \"Europe/Paris\"\n{text}"),
+    )
+    .unwrap();
+    Config::load(dir.path())
+}
+
+/// Both platforms' `inclusion_start_date`, in that order.
+fn starts(config: &Config) -> (Option<i64>, Option<i64>) {
+    (
+        config.deviantart_inclusion_start,
+        config
+            .subscribestar
+            .as_ref()
+            .and_then(|ss| ss.inclusion_start),
+    )
+}
+
+#[test]
+fn inclusion_start_date_accepts_local_date_time_or_date_in_the_schedule_timezone() {
+    let config = load_starts(
+        "[deviantart]\ninclusion_start_date = 2026-12-01T00:00:00\n\
+         [subscribestar]\nbase_url = \"https://example.test\"\ninclusion_start_date = 2026-12-01\n",
+    )
+    .unwrap();
+    assert_eq!(starts(&config), (Some(1_796_079_600), Some(1_796_079_600)));
+    let config =
+        load_starts("[deviantart]\n[subscribestar]\nbase_url = \"https://example.test\"\n")
+            .unwrap();
+    assert_eq!(starts(&config), (None, None));
+    assert_eq!(
+        starts(&Config::load(tempfile::tempdir().unwrap().path()).unwrap()),
+        (None, None)
+    );
+}
+
+#[test]
+fn inclusion_start_date_resolves_daylight_saving_like_schedule_slots() {
+    let start = |wall: &str| {
+        load_starts(&format!("[deviantart]\ninclusion_start_date = {wall}\n"))
+            .unwrap()
+            .deviantart_inclusion_start
+    };
+    // Spring-forward gap: the offset in force just before the change.
+    assert_eq!(start("2026-03-29T02:30:00"), Some(1_774_747_800));
+    // Repeated hour: the earlier instant.
+    assert_eq!(start("2026-10-25T02:30:00"), Some(1_792_888_200));
+}
+
+#[test]
+fn inclusion_start_date_rejects_any_other_value_naming_the_key() {
+    for value in [
+        "\"2026-12-01\"",
+        "20261201",
+        "true",
+        "[2026-12-01]",
+        "2026-12-01T00:00:00+01:00",
+        "00:00:00",
+    ] {
+        for (table, extra) in [
+            ("deviantart", ""),
+            ("subscribestar", "base_url = \"https://example.test\"\n"),
+        ] {
+            let error = load_starts(&format!(
+                "[{table}]\n{extra}inclusion_start_date = {value}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, publicator::error::Error::Config(_)),
+                "{table} {value}: {error}"
+            );
+            let key = format!("[{table}].inclusion_start_date");
+            assert!(error.to_string().contains(&key), "{key} in {error}");
         }
     }
 }
