@@ -885,7 +885,8 @@ def launch_and_close_every_scenario(ctx):
                 app.look(lambda img: not cards(img, content(img)), f"an empty {scenario} {tab}")
         elif scenario == "calendar":
             navigate(app, "Calendar")
-            app.look(lambda img: len(img.boxes(DAY, content(img), 40, 40)) > 20, "calendar month grid")
+            # Today's week of image cards can fill the window: a week of day cells is the grid.
+            app.look(lambda img: len(img.boxes(DAY, content(img), 40, 40)) >= 7, "calendar month grid")
         check(app.digest() == before, f"{scenario}: rendering changed publications.json")
         close_and_wait(app)
 
@@ -1864,12 +1865,14 @@ def select_card(app, palette, name):
 
 
 def reveal(app, palette, names, what):
-    """Scroll the board until every image in `names` shows whole; return that capture."""
+    """From the end of the board (panel closed), scroll up until every image in `names` shows
+    whole; return that capture."""
     def whole(img):
         region, _ = list_view(img)
         found = [thumbs(img, palette).get(name) for name in names]
         return all(b and b[1] > region[1] + 2 and b[1] + b[3] < region[3] - 2 for b in found) and img
 
+    jump(app, 1.0)
     for _ in range(12):
         try:
             return app.look(whole, what, 5)
@@ -1930,7 +1933,6 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
     navigate(app, "Calendar")
     # First opening: scrolled past the history to today's week.
     app.look(on_today, "Calendar to open on today's week")
-    jump(app, 1.0)
     # Zone boundary: local day 1 holds the 00:xx publications that are the previous month in UTC,
     # one card each, the two-apparition boundary row included, stacked in time order.
     local = lambda e: datetime.datetime.fromtimestamp(e["timestamp"], KIRITIMATI)
@@ -1969,6 +1971,9 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
           and not img.boxes(NOTICE, area(side), 20, 20), "no unknown prompt state in the panel")
     # Jump: open the complete, dated pending target; Publish shows it first, on screen and marked.
     target = manifest["Calendar jump target pending"]
+    app.park()
+    app.key("Escape")  # the board's scrollbar is at the window's edge only without the panel
+    app.look(lambda img: not panel(img), "Escape to close the panel")
     reveal(app, palette, [target["basename"]], "the jump target's card")
     img, side, _ = select_card(app, palette, target["basename"])
     app.click(center(buttons(img, area(side), 40)[-1]))  # Open publication
