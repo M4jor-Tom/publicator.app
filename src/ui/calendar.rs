@@ -205,14 +205,17 @@ pub(super) fn board<'e, 'r>(
 ) -> crate::error::Result<Board<'e, 'r>> {
     let zone = scheduling::timezone(config)?;
     let profiles = scheduling::profiles(config)?;
-    let mut slots = upcoming(&profiles, zone, now)?
-        .into_iter()
-        .map(|(at, date, profile)| (at, (date, profile, Vec::new())))
+    let slots = upcoming(&profiles, zone, now)?;
+    // Two profiles can share an instant across a DST gap (02:00 resolves like 03:00): each
+    // keeps its slot, and the first profile's takes the cards dated there.
+    let first = (slots.iter().enumerate().rev())
+        .map(|(index, (at, ..))| (*at, index))
         .collect::<HashMap<_, _>>();
+    let mut members = vec![Vec::new(); slots.len()];
     let mut days = BTreeMap::<_, Vec<_>>::new();
     for card in cards(rows, events) {
-        match slots.get_mut(&card.0.timestamp) {
-            Some((_, _, members)) => members.push(card),
+        match first.get(&card.0.timestamp) {
+            Some(&index) => members[index].push(card),
             None => {
                 if let Some(date) = local_date(card.0.timestamp, zone) {
                     days.entry(date).or_default().push(Item::Card(card));
@@ -220,7 +223,7 @@ pub(super) fn board<'e, 'r>(
             }
         }
     }
-    for (at, (date, profile, mut members)) in slots {
+    for ((at, date, profile), mut members) in slots.into_iter().zip(members) {
         // A stable sort: each group keeps its stored order.
         members.sort_by_key(|(_, row)| !scheduling::holds_reserved_place(row, &profiles, held));
         days.entry(date).or_default().push(Item::Slot {
@@ -230,6 +233,7 @@ pub(super) fn board<'e, 'r>(
             cards: members,
         });
     }
+    // A stable sort: slots sharing an instant stay in profile order.
     for items in days.values_mut() {
         items.sort_by_key(Item::at);
     }
@@ -1092,6 +1096,40 @@ mod tests {
                 (*day, items.collect())
             })
             .collect()
+    }
+
+    /// Across Paris's spring-forward gap, 02:00 and 03:00 profiles share an instant: both show
+    /// their slot, and the first profile's holds the card.
+    #[test]
+    fn profiles_sharing_an_instant_each_show_their_slot() {
+        let config = Config {
+            schedule: toml::from_str(
+                "timezone = 'Europe/Paris'\n\
+                 [[profiles]]\nname = 'early'\nday = 'sunday'\nhour = 2\n\
+                 [[profiles]]\nname = 'late'\nday = 'sunday'\nhour = 3",
+            )
+            .unwrap(),
+            ..Config::default()
+        };
+        let shared = utc(2026, 3, 29, 1, 0); // 03:00 CEST, the first instant after the gap
+        let rows = [row(1, Some(shared), true)];
+        let events = timeline(&rows).unwrap();
+        let now = utc(2026, 3, 28, 12, 0);
+        let board = board(&rows, &events, &config, &Default::default(), now).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let slots = board.days[&day]
+            .iter()
+            .map(|item| match item {
+                Item::Slot {
+                    at,
+                    profile,
+                    cards,
+                    free,
+                } => (*at, profile.as_str(), cards.len(), *free),
+                Item::Card(_) => panic!("the card is in a slot"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots, [(shared, "early", 1, 1), (shared, "late", 0, 2)]);
     }
 
     /// Slots hold the cards at their exact instant, reserved (locked or held) first in stored
