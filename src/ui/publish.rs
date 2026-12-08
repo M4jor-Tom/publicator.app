@@ -1,8 +1,10 @@
 use super::{App, Message, style};
 use crate::{
+    config::Config,
     model::has_planned_date,
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{PublishCellOutcome, PublishCellState, pending_deviantart},
+    workflow::{listed_in_publish, owed},
 };
 use iced::{
     Element, Length,
@@ -51,6 +53,7 @@ pub fn view(state: &App) -> Element<'_, Message> {
 
     let rows = ordered_rows(
         state.publications.as_deref().unwrap_or_default(),
+        state.application.store().config(),
         state.revealed_publication(),
     );
     let mut list = column![
@@ -97,24 +100,28 @@ pub fn view(state: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn platform_header(
-    state: &App,
-    rows: &[&Value],
-    platform: &'static str,
-) -> Element<'static, Message> {
-    let selections: Vec<bool> = rows
-        .iter()
+/// Whether each of the column's editable cells is checked; none leaves the header disabled.
+pub(super) fn column_selections(state: &App, rows: &[&Value], platform: &str) -> Vec<bool> {
+    rows.iter()
         .filter_map(|row| {
             let uuid = row["uuid"].as_str()?;
             if state.selection_locked(Some(uuid)) {
                 return None;
             }
-            match delivery(row, platform) {
+            match delivery(state.application.store().config(), row, platform) {
                 Delivery::Pending(app) => Some(app.is_some()),
                 _ => None,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn platform_header(
+    state: &App,
+    rows: &[&Value],
+    platform: &'static str,
+) -> Element<'static, Message> {
+    let selections = column_selections(state, rows, platform);
     let selection = selection_state(&selections);
     let control = checkbox(selection == SelectionState::All).label(platform_label(platform));
     column![
@@ -179,22 +186,23 @@ fn publish_actions<'a>(
     content
 }
 
-/// Whether the row's DeviantArt target is checked and not yet delivered.
-pub(super) fn checked_deviantart(publication: &Value) -> bool {
-    publication
-        .get("apparitions")
-        .and_then(Value::as_array)
-        .is_some_and(|apps| {
-            apps.iter().any(|a| {
-                a.get("platformName").and_then(Value::as_str) == Some("deviantart")
-                    && a.get("state").and_then(Value::as_str) == Some("unpublished")
+/// Whether the row's DeviantArt target is checked, not yet delivered, and owed.
+pub(super) fn checked_deviantart(config: &Config, publication: &Value) -> bool {
+    owed(config, publication, "deviantart")
+        && publication
+            .get("apparitions")
+            .and_then(Value::as_array)
+            .is_some_and(|apps| {
+                apps.iter().any(|a| {
+                    a.get("platformName").and_then(Value::as_str) == Some("deviantart")
+                        && a.get("state").and_then(Value::as_str) == Some("unpublished")
+                })
             })
-        })
 }
 
 /// `<file> — skipped: <reasons>` for a checked DeviantArt row that Publish selected does not send.
-pub(super) fn skip_line(publication: &Value) -> Option<String> {
-    if !checked_deviantart(publication) || pending_deviantart(publication) {
+pub(super) fn skip_line(config: &Config, publication: &Value) -> Option<String> {
+    if !checked_deviantart(config, publication) || pending_deviantart(config, publication) {
         return None;
     }
     let blank = |key| {
@@ -231,10 +239,16 @@ pub(super) fn skip_line(publication: &Value) -> Option<String> {
 pub(super) enum Delivery<'a> {
     Locked,
     Pending(Option<&'a Value>),
+    /// Undelivered and before the platform's start date: no cell, status or keyboard stop.
+    NotOwed,
     Other,
 }
 
-pub(super) fn delivery<'a>(publication: &'a Value, platform: &str) -> Delivery<'a> {
+pub(super) fn delivery<'a>(
+    config: &Config,
+    publication: &'a Value,
+    platform: &str,
+) -> Delivery<'a> {
     let target = publication
         .get("apparitions")
         .and_then(Value::as_array)
@@ -245,6 +259,7 @@ pub(super) fn delivery<'a>(publication: &'a Value, platform: &str) -> Delivery<'
         });
     match target.and_then(|apparition| apparition.get("state").and_then(Value::as_str)) {
         Some("published_or_scheduled") => Delivery::Locked,
+        _ if !owed(config, publication, platform) => Delivery::NotOwed,
         Some("unpublished") | None => Delivery::Pending(target),
         Some(_) => Delivery::Other,
     }
@@ -270,12 +285,21 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
 }
 
 /// One line of per-platform delivery: DA, then SubscribeStar, then others in record order.
+/// Undelivered entries of a platform that is not owed the publication are left out.
 pub fn status_line(state: &App, publication: &Value) -> String {
+    let config = state.application.store().config();
     let mut apparitions: Vec<&Value> = publication
         .get("apparitions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|app| {
+            let name = app.get("platformName").and_then(Value::as_str);
+            !matches!(
+                delivery(config, publication, name.unwrap_or_default()),
+                Delivery::NotOwed
+            )
+        })
         .collect();
     if apparitions.is_empty() {
         return "No platform selected".into();
@@ -323,7 +347,7 @@ fn deviantart_status(state: &App, publication: &Value) -> &'static str {
         Some(PublishCellState::Success) => "sent",
         Some(PublishCellState::SafeFailed) => "failed",
         Some(PublishCellState::Unknown) => "unknown",
-        _ if pending_deviantart(publication) => "ready",
+        _ if pending_deviantart(state.application.store().config(), publication) => "ready",
         _ => "incomplete",
     }
 }
@@ -351,7 +375,8 @@ fn platform_cell<'a>(
         )));
     }
     cell = cell.push(selection_view(state, publication, uuid, platform));
-    if is_da && let Delivery::Pending(pending) = delivery(publication, platform) {
+    let config = state.application.store().config();
+    if is_da && let Delivery::Pending(pending) = delivery(config, publication, platform) {
         cell = cell.push(deviantart_actions(state, uuid, pending));
     }
     cell.into()
@@ -363,8 +388,9 @@ fn selection_view<'a>(
     uuid: &'a str,
     platform: &'static str,
 ) -> Element<'a, Message> {
-    let pending = match delivery(publication, platform) {
+    let pending = match delivery(state.application.store().config(), publication, platform) {
         Delivery::Pending(apparition) => apparition,
+        Delivery::NotOwed => return column![].into(),
         Delivery::Locked => return checkbox(true).label("Published (locked)").into(),
         Delivery::Other => return checkbox(false).label("Unavailable").into(),
     };
@@ -397,8 +423,16 @@ fn deviantart_actions<'a>(
     cell.into()
 }
 
-pub(super) fn ordered_rows<'a>(rows: &'a [Value], target: Option<&str>) -> Vec<&'a Value> {
-    super::revealed_rows(rows.iter(), target)
+/// The rows a selection platform is owed, the Calendar-revealed one first.
+pub(super) fn ordered_rows<'a>(
+    rows: &'a [Value],
+    config: &Config,
+    target: Option<&str>,
+) -> Vec<&'a Value> {
+    super::revealed_rows(
+        rows.iter().filter(|row| listed_in_publish(config, row)),
+        target,
+    )
 }
 
 fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, Message> {
@@ -630,7 +664,7 @@ mod tests {
             serde_json::json!({"uuid":"first"}),
             serde_json::json!({"uuid":"target"}),
         ];
-        let ordered = ordered_rows(&rows, Some("target"));
+        let ordered = ordered_rows(&rows, &Config::default(), Some("target"));
         assert_eq!(ordered[0]["uuid"], "target");
     }
 
@@ -641,6 +675,9 @@ mod tests {
             serde_json::json!({"uuid":"dated", "apparitionTimestampIfDifferentThanSubmission": 1}),
             serde_json::json!({"uuid":"delivered", "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]}),
         ];
-        assert_eq!(ordered_rows(&rows, None), rows.iter().collect::<Vec<_>>());
+        assert_eq!(
+            ordered_rows(&rows, &Config::default(), None),
+            rows.iter().collect::<Vec<_>>()
+        );
     }
 }

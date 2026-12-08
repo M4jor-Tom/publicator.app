@@ -10,7 +10,7 @@ use git_fixture::{git, git_command};
 use chrono::{Datelike, TimeZone};
 use publicator::{
     application::Application,
-    config::{Config, Paths, PromptConfig, PromptGrammar},
+    config::{Config, Paths, PromptConfig, PromptGrammar, SubscribeStarConfig},
     metadata::{Endpoints, MetadataClient},
     publishing::Publisher,
     store::Store,
@@ -94,7 +94,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|calendar|calendar-plans|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -201,6 +201,36 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
         }
         _ => usage(),
     }
+}
+
+/// The issue's second example: only SubscribeStar starts on 2026-12-01T00:00:00 Europe/Paris.
+/// A row sent to DeviantArt on 24 November, one planned for 8 December, and one from 23
+/// November with an existing unsent SubscribeStar entry, which stays hidden.
+fn publish_start_date_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let planned = |mut row: Value, at: i64| {
+        row["apparitionTimestampIfDifferentThanSubmission"] = json!(at);
+        row
+    };
+    let mut early = pinned(row(32, [60, 30, 190], art));
+    early["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
+    (
+        vec![
+            planned(delivered(30, [220, 180, 50], art), 1_795_546_800),
+            planned(pending(row(31, [100, 100, 220], art)), 1_796_756_400),
+            planned(early, 1_795_460_400),
+        ],
+        Config {
+            publicable: vec!["art".into()],
+            subscribestar: Some(SubscribeStarConfig {
+                base_url: "https://example.test".into(),
+                tiers: Vec::new(),
+                tags: Vec::new(),
+                profile_tiers: Default::default(),
+                inclusion_start: Some(1_796_079_600),
+            }),
+            ..Config::default()
+        },
+    )
 }
 
 fn initialize_prompt_archive(archive: &Path) {
@@ -1534,6 +1564,7 @@ fn main() -> iced::Result {
     let (rows, mut config) = match scenario.as_str() {
         "calendar" => calendar_fixture(&dir),
         "calendar-plans" => calendar_plans_fixture(&art),
+        "publish-start-date" => publish_start_date_fixture(&art),
         "prompt-search" => prompt_search_fixture(&dir),
         "prompt-search-missing-archive" => prompt_search_missing_archive_fixture(&dir),
         "gallery" => gallery_fixture(&dir),

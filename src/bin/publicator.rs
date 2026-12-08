@@ -177,7 +177,7 @@ fn echo_first(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
     let (paths, config, store) = paths(data_dir, json)?;
     let zone = publicator::scheduling::timezone(&config)?;
     let rows = store.read()?;
-    let first = first_pending_uuid(&rows)?;
+    let first = first_pending_uuid(&config, &rows)?;
     if let Some(row) = first.and_then(|uuid| rows.iter().find(|r| r["uuid"] == uuid.as_str())) {
         let schedule = publicator::model::effective_schedule(row)
             .ok_or_else(|| Error::Validation("schedule missing".into()))?;
@@ -452,7 +452,11 @@ fn publication_ids(store: &Store, uuid: Option<String>, all: bool) -> Result<Opt
         None
     } else {
         let rows = store.read()?;
-        Some(first_pending_uuid(&rows)?.into_iter().collect())
+        Some(
+            first_pending_uuid(store.config(), &rows)?
+                .into_iter()
+                .collect(),
+        )
     })
 }
 fn print_publish_report(report: PublishReport, verbose: bool) -> Result<()> {

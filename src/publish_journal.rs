@@ -4,6 +4,7 @@ use crate::{
     model::{has_planned_date, recorded_sha512, validate_metadata},
     publish_protocol::{PublishJob, WorkerEvent},
     store::{Flock, Store, write_atomic},
+    workflow::owed,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -133,8 +134,8 @@ pub fn publisher_lock(data_dir: &Path) -> Result<PublisherLock> {
 }
 
 /// Fresh approval of a DeviantArt target that is still pending, with the verified artwork it
-/// was derived from; `None` once the delivery is recorded. Recovery uses `snapshot_row`, which
-/// also accepts an already-applied delivery.
+/// was derived from; `None` once the delivery is recorded or DeviantArt is not owed the row.
+/// Recovery uses `snapshot_row`, which also accepts an already-applied delivery.
 pub fn pending_approval(store: &Store, uuid: &str) -> Result<Option<(ApprovedSnapshot, Artwork)>> {
     let rows = store.read()?;
     let row = find(&rows, uuid)?;
@@ -142,6 +143,7 @@ pub fn pending_approval(store: &Store, uuid: &str) -> Result<Option<(ApprovedSna
         .get("state")
         .and_then(Value::as_str)
         != Some("unpublished")
+        || !owed(store.config(), row, "deviantart")
     {
         return Ok(None);
     }

@@ -38,7 +38,7 @@ verify = "nix develop -c pytest tests/python/test_factory_queue.py -q"
 code = ["src/ui/mod.rs", "src/ui/pick.rs", "src/ui/schedule.rs", "src/ui/describe.rs", "src/ui/publish.rs", "src/ui/drafts.rs", "src/application.rs", "src/workflow.rs"]
 tests = ["tests/ui_workflow.rs", "tests/ui_describe.rs", "tests/ui_drafts.rs", "tests/ui_publish_calendar.rs", "scripts/native-ui-replay.py", "examples/ui_acceptance.rs"]
 run = "nix run .#ui -- --data-dir DIR"
-verify = "nix develop -c cargo test --locked --features desktop --test ui_workflow --test ui_describe --test ui_drafts --test ui_publish_calendar && nix develop -c native-acceptance"
+verify = "nix develop -c cargo test --locked --features desktop --lib --test ui_workflow --test ui_describe --test ui_drafts --test ui_publish_calendar && nix develop -c native-acceptance"
 
 [images-thumbnails]
 code = ["src/images.rs", "src/artwork.rs", "src/ui/preview.rs", "src/publishing.rs", "src/store.rs"]
