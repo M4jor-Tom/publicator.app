@@ -1694,7 +1694,8 @@ impl App {
         let Some(row) = self.publication(&uuid) else {
             return Task::none();
         };
-        let publish::Delivery::Pending(pending) = publish::delivery(row, platform) else {
+        let config = self.application.store().config();
+        let publish::Delivery::Pending(pending) = publish::delivery(config, row, platform) else {
             return Task::none();
         };
         self.change_platform_selection(Some(uuid), platform.to_owned(), pending.is_none())
@@ -2000,7 +2001,7 @@ impl App {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .any(publish::checked_deviantart)
+            .any(|row| publish::checked_deviantart(self.application.store().config(), row))
         {
             Some("No pending registered deliveries selected")
         } else {
@@ -2363,6 +2364,14 @@ impl App {
         } else {
             Tab::Publish
         };
+        if target == Tab::Publish
+            && !workflow::listed_in_publish(self.application.store().config(), row)
+        {
+            self.result = Some(format!(
+                "Not listed in Publish: {uuid} is dated before every platform's start date"
+            ));
+            return Task::none();
+        }
         self.pending_jump = Some(uuid.clone());
         if self.any_dirty() {
             self.pending_navigation = Some(target);
@@ -2433,8 +2442,10 @@ impl App {
     }
 
     fn keyboard_publish_cells(&self) -> Vec<(String, &'static str)> {
+        let config = self.application.store().config();
         publish::ordered_rows(
             self.publications.as_deref().unwrap_or_default(),
+            config,
             self.revealed_publication(),
         )
         .into_iter()
@@ -2445,7 +2456,7 @@ impl App {
                 .filter(move |platform| {
                     !self.selection_locked(Some(uuid))
                         && matches!(
-                            publish::delivery(publication, platform),
+                            publish::delivery(config, publication, platform),
                             publish::Delivery::Pending(_)
                         )
                 })
@@ -2458,7 +2469,7 @@ impl App {
         self.selection_locked(Some(uuid))
             || !self.publication(uuid).is_some_and(|row| {
                 matches!(
-                    publish::delivery(row, "deviantart"),
+                    publish::delivery(self.application.store().config(), row, "deviantart"),
                     publish::Delivery::Pending(Some(_))
                 )
             })
@@ -2610,10 +2621,14 @@ impl App {
             return Task::none();
         }
         let rows = self.publications.as_deref().unwrap_or_default();
-        self.publish_skips = rows.iter().filter_map(publish::skip_line).collect();
+        let config = self.application.store().config();
+        self.publish_skips = rows
+            .iter()
+            .filter_map(|row| publish::skip_line(config, row))
+            .collect();
         let cells: Vec<_> = rows
             .iter()
-            .filter(|row| pending_deviantart(row))
+            .filter(|row| pending_deviantart(config, row))
             .filter_map(|row| {
                 Some(PublishCell {
                     uuid: row["uuid"].as_str()?.to_owned(),
@@ -2944,19 +2959,25 @@ impl App {
         ])
     }
 
-    fn loaded_view(&self, rows: &[Value]) -> Element<'_, Message> {
-        let count = |tab| match tab {
+    /// The count a tab's label shows, if any.
+    fn tab_count(&self, rows: &[Value], tab: Tab) -> Option<usize> {
+        match tab {
             Tab::Pick => Some(self.candidates.len()),
             Tab::Schedule => Some(schedule::ordered_rows(rows, None).len()),
             Tab::Describe => Some(describe::ordered_rows(rows, &[], None).len()),
-            Tab::Publish => Some(rows.len()),
+            Tab::Publish => {
+                Some(publish::ordered_rows(rows, self.application.store().config(), None).len())
+            }
             Tab::Calendar => None,
-        };
+        }
+    }
+
+    fn loaded_view(&self, rows: &[Value]) -> Element<'_, Message> {
         let mut header = row![text("Publish next").font(style::BOLD)]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         for (tab, label) in Tab::ALL {
-            let label = match count(tab) {
+            let label = match self.tab_count(rows, tab) {
                 Some(n) => format!("{label} ({n})"),
                 None => label.to_owned(),
             };
@@ -4396,5 +4417,148 @@ done
             app.prompt_matches.is_empty(),
             "Refresh resolves prompts again"
         );
+    }
+
+    /// 2026-12-01T00:00:00 Europe/Paris.
+    const INCLUSION_START: i64 = 1_796_079_600;
+
+    /// An app over `rows`, publish status loaded, whose DeviantArt and SubscribeStar
+    /// `inclusion_start_date` is `INCLUSION_START` where asked.
+    fn start_date_app(
+        rows: &[Value],
+        deviantart: bool,
+        subscribestar: bool,
+    ) -> (App, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let start = |set: bool| set.then_some(INCLUSION_START);
+        let config = Config {
+            deviantart_inclusion_start: start(deviantart),
+            subscribestar: Some(crate::config::SubscribeStarConfig {
+                base_url: "https://example.test".into(),
+                tiers: vec![],
+                tags: vec![],
+                profile_tiers: Default::default(),
+                inclusion_start: start(subscribestar),
+            }),
+            ..Config::default()
+        };
+        let (mut app, _task) = offline_app(root.path(), rows, config);
+        app.publications = Some(rows.to_vec());
+        app.publish_locks = Some(HashSet::new());
+        (app, root)
+    }
+
+    fn planned_row(n: u64, at: i64, apparitions: Value) -> Value {
+        serde_json::json!({
+            "uuid": uuid(n), "title": "Title", "description": "Description",
+            "submissionTimestamp": at, "apparitionTimestampIfDifferentThanSubmission": at,
+            "files": [], "apparitions": apparitions,
+        })
+    }
+
+    /// The issue's rows: sent to DeviantArt on 24 November 2026, and planned for 8 December.
+    fn november_and_december() -> [Value; 2] {
+        [
+            planned_row(
+                1,
+                1_795_546_800,
+                serde_json::json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/november"}]),
+            ),
+            planned_row(
+                2,
+                1_796_756_400,
+                serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn publish_lists_and_counts_only_rows_a_platform_is_owed() {
+        let rows = november_and_december();
+        let [november, december] = &rows;
+        let december_cells = [(uuid(2), "deviantart"), (uuid(2), "subscribestar")];
+
+        // Both platforms start on 1 December.
+        let (app, _root) = start_date_app(&rows, true, true);
+        let config = app.application.store().config();
+        assert_eq!(publish::ordered_rows(&rows, config, None), [december]);
+        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(1));
+        let timeline = crate::calendar::timeline(&rows).unwrap();
+        assert!(timeline.iter().any(|event| event.uuid == uuid(1)));
+        assert_eq!(app.keyboard_publish_cells(), december_cells);
+
+        // Only SubscribeStar starts on 1 December.
+        let (app, _root) = start_date_app(&rows, false, true);
+        let config = app.application.store().config();
+        assert_eq!(
+            publish::ordered_rows(&rows, config, None),
+            [november, december]
+        );
+        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(2));
+        assert_eq!(publish::status_line(&app, november), "DA: sent");
+        assert_eq!(app.keyboard_publish_cells(), december_cells);
+        let _: Element<'_, Message> = publish::view(&app);
+    }
+
+    #[test]
+    fn a_pending_cell_before_the_start_has_no_status_keyboard_stop_or_header_vote() {
+        let early = planned_row(
+            1,
+            INCLUSION_START - 1,
+            serde_json::json!([{"platformName":"subscribestar","state":"unpublished"}]),
+        );
+        let rows = [early];
+        let (app, _root) = start_date_app(&rows, false, true);
+        assert_eq!(publish::status_line(&app, &rows[0]), "No platform selected");
+        assert_eq!(app.keyboard_publish_cells(), [(uuid(1), "deviantart")]);
+        let listed = publish::ordered_rows(&rows, app.application.store().config(), None);
+        assert!(publish::column_selections(&app, &listed, "subscribestar").is_empty());
+        assert_eq!(
+            publish::column_selections(&app, &listed, "deviantart"),
+            [false]
+        );
+        let _: Element<'_, Message> = publish::view(&app);
+    }
+
+    #[test]
+    fn a_checked_deviantart_cell_before_the_start_neither_enables_publish_nor_skips() {
+        let mut early = planned_row(
+            1,
+            INCLUSION_START - 1,
+            serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]),
+        );
+        early["title"] = serde_json::json!("");
+        let (mut app, _root) = start_date_app(std::slice::from_ref(&early), true, false);
+        assert_eq!(
+            publish::skip_line(&Config::default(), &early).as_deref(),
+            Some("00000000-0000-4000-8000-000000000001 — skipped: no title")
+        );
+        assert_eq!(
+            publish::skip_line(app.application.store().config(), &early),
+            None
+        );
+        let refusal = Some("No pending registered deliveries selected");
+        assert_eq!(app.publish_admission_error(), refusal);
+        let task = app.update(Message::PublishSelected);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.publish_skips().is_empty());
+        assert!(!app.publish_active);
+        assert_eq!(app.publish_result.as_deref(), refusal);
+    }
+
+    #[test]
+    fn calendar_jump_to_a_publication_before_every_start_stays_on_calendar() {
+        let rows = november_and_december();
+        let (mut app, _root) = start_date_app(&rows, true, true);
+        app.active_tab = Tab::Calendar;
+        let _ = app.update(Message::JumpToPublication(uuid(1)));
+        assert_eq!(app.current_tab(), Tab::Calendar);
+        let message = app.status_message().unwrap();
+        assert!(
+            message.contains("before every platform's start date"),
+            "{message}"
+        );
+        let _ = app.update(Message::JumpToPublication(uuid(2)));
+        assert_eq!(app.current_tab(), Tab::Publish);
     }
 }

@@ -3,7 +3,7 @@ use common::{Fixture, id, row, with_blank_metadata};
 use publicator::{
     config::Config,
     error::Error,
-    workflow::{PlatformOptions, save_options, select},
+    workflow::{PlatformOptions, listed_in_publish, owed, save_options, select},
 };
 use serde_json::json;
 
@@ -303,4 +303,95 @@ fn absent_apparitions_behave_like_an_empty_collection() {
     malformed["apparitions"] = json!({});
     f.write(json!([malformed]));
     assert!(select(&f.store, None, "deviantart", true).is_err());
+}
+
+/// 2026-12-01T00:00:00 Europe/Paris.
+const START: i64 = 1_796_079_600;
+
+fn deviantart_from(start: i64) -> Config {
+    Config {
+        deviantart_inclusion_start: Some(start),
+        ..Config::default()
+    }
+}
+
+/// `row(n)` planned for `at`.
+fn planned(n: u64, at: i64) -> serde_json::Value {
+    let mut publication = row(n);
+    publication["apparitionTimestampIfDifferentThanSubmission"] = json!(at);
+    publication
+}
+
+#[test]
+fn a_platform_is_owed_rows_dated_from_its_start_instant_or_undated() {
+    let config = deviantart_from(START);
+    let mut picked_before = row(3);
+    picked_before["submissionTimestamp"] = json!(START - 1);
+    let undated = json!({"uuid": id(4)});
+    for (publication, deviantart) in [
+        (planned(1, START), true),
+        (planned(2, START - 1), false),
+        (picked_before, false),
+        (undated, true),
+    ] {
+        assert_eq!(
+            owed(&config, &publication, "deviantart"),
+            deviantart,
+            "{publication}"
+        );
+        assert!(
+            owed(&config, &publication, "subscribestar"),
+            "{publication}"
+        );
+        assert!(owed(&config, &publication, "pixiv"), "{publication}");
+        assert!(listed_in_publish(&config, &publication));
+    }
+    let both = Config {
+        subscribestar: Some(publicator::config::SubscribeStarConfig {
+            base_url: "https://example.test".into(),
+            tiers: vec![],
+            tags: vec![],
+            profile_tiers: Default::default(),
+            inclusion_start: Some(START),
+        }),
+        ..deviantart_from(START)
+    };
+    assert!(!owed(&both, &planned(1, START - 1), "subscribestar"));
+    assert!(!listed_in_publish(&both, &planned(1, START - 1)));
+    assert!(listed_in_publish(&both, &planned(1, START)));
+}
+
+#[test]
+fn a_platform_not_owed_a_row_refuses_its_cell_and_the_column_skips_it() {
+    let f = Fixture::with_config(deviantart_from(START));
+    f.write(json!([planned(1, START - 1), planned(2, START)]));
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    let refused = select(&f.store, Some(&id(1)), "deviantart", true);
+    assert!(
+        matches!(refused, Err(Error::InvalidState(_))),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+
+    let pending = json!([{"platformName":"deviantart","state":"unpublished","priceIfNotFree":2.5}]);
+    let (mut early, mut late) = (planned(1, START - 1), planned(2, START));
+    early["apparitions"] = pending.clone();
+    late["apparitions"] = pending.clone();
+    f.write(json!([early, late]));
+    let refused = select(&f.store, Some(&id(1)), "deviantart", false);
+    assert!(
+        matches!(refused, Err(Error::InvalidState(_))),
+        "{refused:?}"
+    );
+    assert_eq!(f.read()[0]["apparitions"], pending);
+    select(&f.store, None, "deviantart", false).unwrap();
+    let saved = f.read();
+    assert_eq!(saved[0]["apparitions"], pending);
+    assert_eq!(saved[1]["apparitions"], json!([]));
+    select(&f.store, None, "deviantart", true).unwrap();
+    assert_eq!(f.read()[0]["apparitions"], pending);
+    assert_eq!(
+        f.read()[1]["apparitions"],
+        json!([{"platformName":"deviantart","state":"unpublished"}])
+    );
 }

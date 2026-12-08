@@ -62,6 +62,21 @@ fn scheduled(job: &PublishJob) -> WorkerEvent {
 }
 
 #[test]
+fn fresh_read_refuses_a_pending_target_deviantart_is_not_owed() {
+    let f = publish_fixture();
+    // The row is planned for 1_700_002_800.
+    for (start, sendable) in [(1_700_002_801, false), (1_700_002_800, true)] {
+        let config = publicator::config::Config {
+            deviantart_inclusion_start: Some(start),
+            ..f.store.config().clone()
+        };
+        let store = publicator::store::Store::new(f.store.paths().clone(), config).unwrap();
+        let approval = pending_approval(&store, &id(1)).unwrap();
+        assert_eq!(approval.is_some(), sendable, "start {start}");
+    }
+}
+
+#[test]
 fn snapshot_resolves_tag_file_under_data_dir_for_external_json() {
     let f = Fixture::new();
     std::fs::create_dir(f.path("sub")).unwrap();
