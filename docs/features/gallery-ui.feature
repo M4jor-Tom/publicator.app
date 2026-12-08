@@ -21,7 +21,7 @@ Feature: Review artwork in the native gallery
     Scenario: Scroll to unseen previews
       When pending placeholders come within one thumbnail of the viewport
       Then at most four previews load concurrently and more load as places free up
-      And Calendar cards follow the same rule with their own four
+      And Calendar cards, Unscheduled strip cards included, follow the same rule with their own four
 
     Scenario: Inspect a loaded thumbnail
       When the user clicks a loaded thumbnail in any workflow tab or the Calendar panel
