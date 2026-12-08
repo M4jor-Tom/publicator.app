@@ -307,6 +307,27 @@ fn is_reserved(row: &JsonValue, held: &HashSet<String>) -> bool {
             .is_some_and(|uuid| held.contains(uuid))
 }
 
+/// How many reserved or unknown-profile rows each timestamp holds: the places `repack` fills first.
+fn reserved_occupancy(
+    rows: &[JsonValue],
+    all_profiles: &[Profile],
+    held: &HashSet<String>,
+) -> HashMap<i64, usize> {
+    let mut occupancy = HashMap::new();
+    for row in rows.iter().filter(|row| {
+        is_reserved(row, held)
+            || row
+                .get("scheduleProfile")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|name| !all_profiles.iter().any(|profile| profile.name == name))
+    }) {
+        if let Some(ts) = effective_schedule(row) {
+            *occupancy.entry(ts).or_insert(0) += 1;
+        }
+    }
+    occupancy
+}
+
 /// Moves every unreserved row to the first free slot of its profile; `held` names rows whose
 /// send is in flight or unresolved.
 pub fn repack(
@@ -324,18 +345,7 @@ pub fn repack(
     let fallback = all_profiles
         .first()
         .ok_or_else(|| config_error("profiles is empty"))?;
-    let mut occupancy: HashMap<i64, usize> = HashMap::new();
-    for row in rows.iter().filter(|row| {
-        is_reserved(row, held)
-            || row
-                .get("scheduleProfile")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|name| !all_profiles.iter().any(|profile| profile.name == name))
-    }) {
-        if let Some(ts) = effective_schedule(row) {
-            *occupancy.entry(ts).or_insert(0) += 1;
-        }
-    }
+    let mut occupancy = reserved_occupancy(rows, &all_profiles, held);
     for row in rows.iter_mut().filter(|row| !is_reserved(row, held)) {
         let requested = row.get("scheduleProfile").and_then(JsonValue::as_str);
         let profile = requested.and_then(|name| {
@@ -369,5 +379,185 @@ pub fn repack(
                 .shift_remove("apparitionTimestampIfDifferentThanSubmission");
         }
     }
+    Ok(())
+}
+
+/// Where a move puts a publication: a place (0-based) in one of `slots(profile, ..)`, or a
+/// calendar day in the schedule timezone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveTarget {
+    Place {
+        profile: String,
+        slot: i64,
+        place: usize,
+    },
+    Day(chrono::NaiveDate),
+}
+
+pub(crate) fn position_of(rows: &[JsonValue], uuid: &str) -> Result<usize> {
+    rows.iter()
+        .position(|row| row.get("uuid").and_then(JsonValue::as_str) == Some(uuid))
+        .ok_or_else(|| Error::NotFound(uuid.to_owned()))
+}
+
+fn is_locked(row: &JsonValue) -> bool {
+    row.get("scheduleIsManual").and_then(JsonValue::as_bool) == Some(true)
+}
+
+fn planned(row: &JsonValue) -> Option<i64> {
+    row.get("apparitionTimestampIfDifferentThanSubmission")
+        .and_then(JsonValue::as_i64)
+}
+
+/// A member of `profile`'s queue; a row without a profile belongs to `fallback`'s.
+fn in_queue(row: &JsonValue, profile: &str, fallback: &str, held: &HashSet<String>) -> bool {
+    !is_reserved(row, held)
+        && row
+            .get("scheduleProfile")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(fallback)
+            == profile
+}
+
+/// Moves the publication `uuid` to `target`, then repacks; `held` is as for `repack`. A locked
+/// publication stays locked at its new date, even over capacity.
+pub fn move_publication(
+    rows: &mut Publications,
+    uuid: &str,
+    target: &MoveTarget,
+    config: &Config,
+    now: i64,
+    held: &HashSet<String>,
+) -> Result<()> {
+    let index = position_of(rows, uuid)?;
+    match target {
+        MoveTarget::Day(day) => move_to_day(&mut rows[index], *day, timezone(config)?, now)?,
+        MoveTarget::Place {
+            profile,
+            slot,
+            place,
+        } => {
+            check_place(config, profile, *slot, *place, now)?;
+            if !is_locked(&rows[index]) {
+                return move_to_place(rows, index, profile, (*slot, *place), config, now, held);
+            }
+            rows[index]["scheduleProfile"] = JsonValue::from(profile.as_str());
+            rows[index]["apparitionTimestampIfDifferentThanSubmission"] = JsonValue::from(*slot);
+        }
+    }
+    repack(rows, config, now, held)
+}
+
+fn check_place(config: &Config, name: &str, slot: i64, place: usize, now: i64) -> Result<()> {
+    let profile = profiles(config)?
+        .into_iter()
+        .find(|profile| profile.name == name)
+        .ok_or_else(|| Error::Validation(format!("unknown schedule profile {name:?}")))?;
+    if !slots(&profile, timezone(config)?, now)?.contains(&slot) {
+        return Err(Error::Validation(format!(
+            "{slot} is not an upcoming slot of {name:?}"
+        )));
+    }
+    if place >= profile.per_slot {
+        return Err(Error::Validation(format!(
+            "{name:?} has {} places per slot",
+            profile.per_slot
+        )));
+    }
+    Ok(())
+}
+
+/// A custom locked date on `day` at the row's current planned time of day.
+fn move_to_day(row: &mut JsonValue, day: chrono::NaiveDate, zone: Tz, now: i64) -> Result<()> {
+    let current = effective_schedule(row)
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+        .ok_or_else(|| Error::Validation("publication has no planned time".into()))?;
+    let ts = resolve_naive(day.and_time(current.with_timezone(&zone).time()), zone)?;
+    if ts <= now {
+        return Err(Error::Validation(
+            "a publication cannot be moved into the past".into(),
+        ));
+    }
+    row["apparitionTimestampIfDifferentThanSubmission"] = JsonValue::from(ts);
+    row["scheduleIsManual"] = JsonValue::Bool(true);
+    Ok(())
+}
+
+/// Puts the unlocked `rows[index]` before the first `profile` queue member at or after `at`
+/// (slot, place) in the layout without it, and locks it on the slot if packing pulls it earlier.
+fn move_to_place(
+    rows: &mut Publications,
+    index: usize,
+    profile: &str,
+    at: (i64, usize),
+    config: &Config,
+    now: i64,
+    held: &HashSet<String>,
+) -> Result<()> {
+    let uuid = rows[index]["uuid"].clone();
+    let mut layout = rows.clone();
+    layout.remove(index);
+    repack(&mut layout, config, now, held)?;
+    let occupancy = reserved_occupancy(&layout, &profiles(config)?, held);
+    let mut members: HashMap<i64, usize> = HashMap::new();
+    // Repacking wrote every member's profile, so no fallback applies.
+    let before = layout.iter().position(|row| {
+        // A member with no date sorts after every position.
+        in_queue(row, profile, profile, held)
+            && planned(row).is_none_or(|date| {
+                let count = members.entry(date).or_insert(0);
+                let place = occupancy.get(&date).copied().unwrap_or(0) + *count;
+                *count += 1;
+                (date, place) >= at
+            })
+    });
+    let mut row = rows.remove(index);
+    row["scheduleProfile"] = JsonValue::from(profile);
+    rows.insert(before.unwrap_or(rows.len()), row);
+    repack(rows, config, now, held)?;
+    let row = rows
+        .iter_mut()
+        .find(|row| row["uuid"] == uuid)
+        .expect("the moved row stays in rows");
+    if planned(row).is_some_and(|date| date < at.0) {
+        row["apparitionTimestampIfDifferentThanSubmission"] = JsonValue::from(at.0);
+        row["scheduleIsManual"] = JsonValue::Bool(true);
+        repack(rows, config, now, held)?;
+    }
+    Ok(())
+}
+
+/// Clears the lock and puts the row back in its profile's queue before the first member dated
+/// at or after it. A row of an unknown profile only loses its lock; the caller repacks.
+pub fn unlock(
+    rows: &mut Publications,
+    uuid: &str,
+    config: &Config,
+    held: &HashSet<String>,
+) -> Result<()> {
+    let index = position_of(rows, uuid)?;
+    if !is_locked(&rows[index]) {
+        return Ok(());
+    }
+    rows[index]["scheduleIsManual"] = JsonValue::Bool(false);
+    let all_profiles = profiles(config)?;
+    let fallback = all_profiles
+        .first()
+        .ok_or_else(|| config_error("profiles is empty"))?;
+    let profile = rows[index]
+        .get("scheduleProfile")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&fallback.name)
+        .to_owned();
+    if !all_profiles.iter().any(|known| known.name == profile) {
+        return Ok(());
+    }
+    let row = rows.remove(index);
+    let date = planned(&row);
+    let before = rows.iter().position(|other| {
+        in_queue(other, &profile, &fallback.name, held)
+            && date.is_some_and(|date| planned(other).is_none_or(|other| other >= date))
+    });
+    rows.insert(before.unwrap_or(rows.len()), row);
     Ok(())
 }

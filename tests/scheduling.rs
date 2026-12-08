@@ -1,9 +1,11 @@
 use chrono::{Timelike, Weekday};
 use publicator::config::Config;
 use publicator::model::Publications;
-use publicator::scheduling::{Profile, profiles, repack, resolve_wall_clock, slots};
-use serde_json::json;
-use std::collections::HashSet;
+use publicator::scheduling::{
+    MoveTarget, Profile, move_publication, profiles, repack, resolve_wall_clock, slots,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 
 fn config(text: &str) -> Config {
     Config {
@@ -296,4 +298,181 @@ fn repack_keeps_a_held_automatic_rows_date_and_its_capacity() {
         rows[1]["apparitionTimestampIfDifferentThanSubmission"],
         later
     );
+}
+
+/// Tuesdays and Thursdays at 20:00 UTC, two places each; `now` is Friday Dec 4.
+fn queues() -> Config {
+    config(
+        "timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=2\n\
+         [[profiles]]\nname='other'\nday='thursday'\nhour=20\nper_slot=2",
+    )
+}
+
+const NOW: &str = "2026-12-04T00:00:00Z";
+
+/// Rows named by `names` on `profile`, in stored order; a pin locks the row on that date.
+fn queue(profile: &str, names: &[(&str, Option<&str>)]) -> Vec<Value> {
+    names
+        .iter()
+        .map(|(name, pin)| match pin {
+            None => json!({"uuid": name, "scheduleProfile": profile, "scheduleIsManual": false}),
+            Some(at) => json!({"uuid": name, "scheduleProfile": profile, "scheduleIsManual": true,
+                "apparitionTimestampIfDifferentThanSubmission": epoch(at)}),
+        })
+        .collect()
+}
+
+fn packed(rows: Vec<Value>) -> Publications {
+    let mut rows = rows;
+    repack(&mut rows, &queues(), epoch(NOW), &HashSet::new()).unwrap();
+    rows
+}
+
+/// Each dated slot's rows, locked (`*`) first, then in stored order: `Dec 08 [E A] Dec 15 [C* B]`.
+fn plan(rows: &Publications) -> String {
+    let mut days: BTreeMap<i64, Vec<(bool, String)>> = BTreeMap::new();
+    for row in rows {
+        if let Some(ts) = row["apparitionTimestampIfDifferentThanSubmission"].as_i64() {
+            let locked = row["scheduleIsManual"] == true;
+            let name = format!(
+                "{}{}",
+                row["uuid"].as_str().unwrap(),
+                if locked { "*" } else { "" }
+            );
+            days.entry(ts).or_default().push((!locked, name));
+        }
+    }
+    days.into_iter()
+        .map(|(ts, mut names)| {
+            names.sort_by_key(|(unlocked, _)| *unlocked);
+            let day = chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .format("%b %d");
+            let names: Vec<_> = names.into_iter().map(|(_, name)| name).collect();
+            format!("{day} [{}]", names.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn moved(mut rows: Publications, uuid: &str, target: MoveTarget) -> Publications {
+    move_publication(
+        &mut rows,
+        uuid,
+        &target,
+        &queues(),
+        epoch(NOW),
+        &HashSet::new(),
+    )
+    .unwrap();
+    rows
+}
+
+fn place(profile: &str, at: &str, place: usize) -> MoveTarget {
+    MoveTarget::Place {
+        profile: profile.into(),
+        slot: epoch(at),
+        place,
+    }
+}
+
+const DEC_15: &str = "2026-12-15T20:00:00Z";
+
+fn letters() -> Vec<(&'static str, Option<&'static str>)> {
+    ["A", "B", "C", "D", "E"].map(|name| (name, None)).to_vec()
+}
+
+#[test]
+fn moving_to_a_place_shifts_the_publications_between_by_one() {
+    let start = packed(queue("default", &letters()));
+    assert_eq!(plan(&start), "Dec 08 [A B] Dec 15 [C D] Dec 22 [E]");
+    let rows = moved(start, "E", place("default", "2026-12-08T20:00:00Z", 0));
+    assert_eq!(plan(&rows), "Dec 08 [E A] Dec 15 [B C] Dec 22 [D]");
+}
+
+#[test]
+fn a_locked_publication_keeps_its_place_while_others_flow_around_it() {
+    let mut names = letters();
+    names[2].1 = Some(DEC_15);
+    let start = packed(queue("default", &names));
+    assert_eq!(plan(&start), "Dec 08 [A B] Dec 15 [C* D] Dec 22 [E]");
+    let rows = moved(start, "E", place("default", "2026-12-08T20:00:00Z", 0));
+    assert_eq!(plan(&rows), "Dec 08 [E A] Dec 15 [C* B] Dec 22 [D]");
+}
+
+#[test]
+fn moving_to_a_day_locks_a_custom_date_at_the_same_time_of_day() {
+    let start = packed(queue("default", &letters()));
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let rows = moved(start, "A", MoveTarget::Day(day));
+    assert_eq!(plan(&rows), "Dec 08 [B C] Dec 12 [A*] Dec 15 [D E]");
+    assert_eq!(
+        rows[0]["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-12T20:00:00Z")
+    );
+    assert_eq!(rows[0]["scheduleProfile"], "default");
+}
+
+#[test]
+fn a_slot_beyond_the_queue_end_locks_the_publication_there() {
+    let start = packed(queue("default", &letters()));
+    let rows = moved(start, "A", place("default", "2027-01-05T20:00:00Z", 0));
+    assert_eq!(plan(&rows), "Dec 08 [B C] Dec 15 [D E] Jan 05 [A*]");
+    let a = rows.iter().find(|row| row["uuid"] == "A").unwrap();
+    assert_eq!(a["scheduleProfile"], "default");
+}
+
+#[test]
+fn moving_to_another_profiles_slot_changes_queue() {
+    let mut rows = queue("default", &letters());
+    rows.extend(queue("other", &[("P", None), ("Q", None), ("R", None)]));
+    let start = packed(rows);
+    assert_eq!(
+        plan(&start),
+        "Dec 08 [A B] Dec 10 [P Q] Dec 15 [C D] Dec 17 [R] Dec 22 [E]"
+    );
+    let rows = moved(start, "B", place("other", "2026-12-10T20:00:00Z", 1));
+    assert_eq!(
+        plan(&rows),
+        "Dec 08 [A C] Dec 10 [P B] Dec 15 [D E] Dec 17 [Q R]"
+    );
+    let b = rows.iter().find(|row| row["uuid"] == "B").unwrap();
+    assert_eq!(b["scheduleProfile"], "other");
+    assert_eq!(b["scheduleIsManual"], false);
+}
+
+#[test]
+fn a_place_held_by_a_publication_that_cannot_move_gives_the_next_place() {
+    let mut names = letters();
+    names[2].1 = Some(DEC_15);
+    let start = packed(queue("default", &names));
+    let rows = moved(start, "E", place("default", DEC_15, 0));
+    assert_eq!(plan(&rows), "Dec 08 [A B] Dec 15 [C* E] Dec 22 [D]");
+
+    // A slot full of locked rows sends it to the next slot, unlocked.
+    let mut names = letters();
+    names.insert(3, ("X", Some(DEC_15)));
+    names[2].1 = Some(DEC_15);
+    let start = packed(queue("default", &names));
+    assert_eq!(plan(&start), "Dec 08 [A B] Dec 15 [C* X*] Dec 22 [D E]");
+    let rows = moved(start, "E", place("default", DEC_15, 0));
+    assert_eq!(plan(&rows), "Dec 08 [A B] Dec 15 [C* X*] Dec 22 [E D]");
+}
+
+#[test]
+fn a_locked_publication_moved_onto_a_full_slot_stays_locked_over_capacity() {
+    let dec_8 = "2026-12-08T20:00:00Z";
+    let start = packed(queue(
+        "default",
+        &[
+            ("A", Some(dec_8)),
+            ("B", Some(dec_8)),
+            ("C", None),
+            ("D", None),
+            ("X", Some("2026-12-29T20:00:00Z")),
+        ],
+    ));
+    assert_eq!(plan(&start), "Dec 08 [A* B*] Dec 15 [C D] Dec 29 [X*]");
+    let rows = moved(start, "X", place("default", dec_8, 1));
+    assert_eq!(plan(&rows), "Dec 08 [A* B* X*] Dec 15 [C D]");
 }

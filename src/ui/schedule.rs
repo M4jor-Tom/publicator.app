@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn edit_date(application: &Application, uuid: &str, edit: DateEdit, now: i64) -> Result<()> {
     application.mutate(Some(uuid), |store| {
-        workflow::edit_date(store, uuid, edit, now)
+        workflow::edit_date(store, uuid, edit, now).map(|_reset| ())
     })
 }
 

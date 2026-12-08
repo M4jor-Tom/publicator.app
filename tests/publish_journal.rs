@@ -665,9 +665,16 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
         description: "AI".into(),
     };
     let admitted = Metadata::of(&f.read()[0]);
+    let day = publicator::scheduling::MoveTarget::Day(
+        chrono::NaiveDate::from_ymd_opt(2030, 1, 1).unwrap(),
+    );
+    let date = |edit| edit_date(&f.store, &id(1), edit, NOW).map(|_reset| ());
     for result in [
         save_metadata(&f.store, &id(1), &patch),
-        edit_date(&f.store, &id(1), DateEdit::Epoch(1_800_000_000), NOW),
+        date(DateEdit::Epoch(1_800_000_000)),
+        date(DateEdit::Move(day.clone())),
+        date(DateEdit::Lock),
+        date(DateEdit::Unlock),
         save_generated_pair(&f.store, &id(1), &admitted, &pair),
         merge_generated_blanks(&f.store, &id(1), &admitted, &pair),
     ] {
@@ -698,8 +705,15 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
 
     // While another process holds the publisher lock, edits are Busy and write nothing.
     let lock = publicator::publish_journal::publisher_lock(f.root.path()).unwrap();
-    let busy = edit_date(&f.store, &id(3), DateEdit::Suggested, NOW);
-    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    for edit in [
+        DateEdit::Suggested,
+        DateEdit::Move(day.clone()),
+        DateEdit::Lock,
+        DateEdit::Unlock,
+    ] {
+        let busy = edit_date(&f.store, &id(3), edit, NOW);
+        assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    }
     assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
     drop(lock);
 
