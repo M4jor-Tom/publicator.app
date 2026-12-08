@@ -1,5 +1,5 @@
 mod common;
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::{America::Los_Angeles, Europe::Paris, Tz, UTC};
 use common::epoch;
 use publicator::{
@@ -114,11 +114,15 @@ fn calendar_orders_events_and_months_include_now() {
             NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
             NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
             NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
         ]
     );
     assert_eq!(
         months(&[], Paris, now).unwrap(),
-        vec![NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()]
+        vec![
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
+        ]
     );
 }
 
@@ -221,32 +225,48 @@ fn months_of(pairs: &[(i32, u32)]) -> Vec<NaiveDate> {
     pairs.iter().map(|&(year, m)| month(year, m)).collect()
 }
 
-/// The month bucket of a single event, with now at the same instant.
-fn bucket(timestamp: i64, zone: Tz) -> publicator::error::Result<Vec<NaiveDate>> {
-    months(&[at(timestamp)], zone, timestamp)
+/// The month bucket of a single event, with now at the same instant: the first month shown.
+fn bucket(timestamp: i64, zone: Tz) -> publicator::error::Result<NaiveDate> {
+    months(&[at(timestamp)], zone, timestamp).map(|shown| shown[0])
+}
+
+#[test]
+fn months_end_the_month_after_the_last_event_or_now() {
+    let now = epoch("2026-01-15T12:00:00Z");
+    assert_eq!(
+        months(&[], UTC, now).unwrap(),
+        months_of(&[(2026, 1), (2026, 2)])
+    );
+    let later = at(epoch("2026-03-10T12:00:00Z"));
+    assert_eq!(
+        months(&[later], UTC, now).unwrap(),
+        months_of(&[(2026, 1), (2026, 2), (2026, 3), (2026, 4)])
+    );
+    let december = at(epoch("2026-12-10T12:00:00Z"));
+    assert_eq!(
+        months(&[december], UTC, epoch("2026-12-01T00:00:00Z")).unwrap(),
+        months_of(&[(2026, 12), (2027, 1)])
+    );
 }
 
 #[test]
 fn leap_february_ends_at_local_midnight_after_the_29th() {
     let late_29th = epoch("2028-02-29T22:30:00Z"); // 23:30 in Paris
     let after = epoch("2028-02-29T23:30:00Z"); // 00:30 on 1 March in Paris
-    assert_eq!(bucket(late_29th, Paris).unwrap(), [month(2028, 2)]);
-    assert_eq!(bucket(after, Paris).unwrap(), [month(2028, 3)]);
-    assert_eq!(bucket(after, UTC).unwrap(), [month(2028, 2)]);
+    assert_eq!(bucket(late_29th, Paris).unwrap(), month(2028, 2));
+    assert_eq!(bucket(after, Paris).unwrap(), month(2028, 3));
+    assert_eq!(bucket(after, UTC).unwrap(), month(2028, 2));
 }
 
 #[test]
 fn year_rollover_follows_the_configured_zone() {
     let instant = epoch("2026-12-31T23:30:00Z");
-    assert_eq!(bucket(instant, Paris).unwrap(), [month(2027, 1)]);
-    assert_eq!(bucket(instant, UTC).unwrap(), [month(2026, 12)]);
-    assert_eq!(bucket(instant, Los_Angeles).unwrap(), [month(2026, 12)]);
+    assert_eq!(bucket(instant, Paris).unwrap(), month(2027, 1));
+    assert_eq!(bucket(instant, UTC).unwrap(), month(2026, 12));
+    assert_eq!(bucket(instant, Los_Angeles).unwrap(), month(2026, 12));
     let new_year_utc = epoch("2027-01-01T05:00:00Z"); // 21:00 on 31 December in Los Angeles
-    assert_eq!(bucket(new_year_utc, UTC).unwrap(), [month(2027, 1)]);
-    assert_eq!(
-        bucket(new_year_utc, Los_Angeles).unwrap(),
-        [month(2026, 12)]
-    );
+    assert_eq!(bucket(new_year_utc, UTC).unwrap(), month(2027, 1));
+    assert_eq!(bucket(new_year_utc, Los_Angeles).unwrap(), month(2026, 12));
 }
 
 #[test]
@@ -258,11 +278,18 @@ fn month_span_crosses_the_year_boundary_in_order() {
     let now = epoch("2026-12-31T23:30:00Z"); // January 2027 in Paris
     assert_eq!(
         months(&events, Paris, now).unwrap(),
-        months_of(&[(2026, 11), (2026, 12), (2027, 1), (2027, 2), (2027, 3)])
+        months_of(&[
+            (2026, 11),
+            (2026, 12),
+            (2027, 1),
+            (2027, 2),
+            (2027, 3),
+            (2027, 4)
+        ])
     );
     assert_eq!(
         months(&events, UTC, now).unwrap(),
-        months_of(&[(2026, 11), (2026, 12), (2027, 1), (2027, 2)])
+        months_of(&[(2026, 11), (2026, 12), (2027, 1), (2027, 2), (2027, 3)])
     );
 }
 
@@ -296,6 +323,10 @@ fn out_of_range_timestamps_are_rejected_instead_of_panicking() {
             "{zone}: {event:?}"
         );
     }
-    let last = DateTime::<Utc>::MAX_UTC.date_naive();
-    assert_eq!(bucket(max, UTC).unwrap(), [month(last.year(), 12)]);
+    // The last representable month has no month after it to show.
+    let current = bucket(max, UTC);
+    assert!(
+        matches!(&current, Err(Error::Validation(message)) if message == "calendar month range overflow"),
+        "{current:?}"
+    );
 }

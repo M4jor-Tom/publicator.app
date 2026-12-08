@@ -1469,7 +1469,10 @@ fn calendar_projection_keeps_every_apparition_and_includes_current_configured_zo
     );
     assert_eq!(
         months(&events, Honolulu, common::epoch("2024-02-01T02:00:00Z")).unwrap(),
-        vec![NaiveDate::from_ymd_opt(2024, 1, 1).unwrap()]
+        vec![
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
+        ]
     );
 }
 

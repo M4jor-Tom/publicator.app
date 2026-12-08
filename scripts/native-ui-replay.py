@@ -1866,21 +1866,22 @@ def select_card(app, palette, name):
 
 def reveal(app, palette, names, what):
     """From the end of the board (panel closed), scroll up until every image in `names` shows
-    whole; return that capture."""
+    whole, with room for its card's time line above; return that capture. Upcoming slots make
+    months tall: it takes up to 30 steps of 200 px."""
     def whole(img):
         region, _ = list_view(img)
         found = [thumbs(img, palette).get(name) for name in names]
-        return all(b and b[1] > region[1] + 2 and b[1] + b[3] < region[3] - 2 for b in found) and img
+        return all(b and b[1] > region[1] + 24 and b[1] + b[3] < region[3] - 2 for b in found) and img
 
     jump(app, 1.0)
-    for _ in range(12):
+    for _ in range(30):
         try:
             return app.look(whole, what, 5)
         except Failure:
             pass
         region, _ = list_view(app.last)
         known = [b for b in (thumbs(app.last, palette).get(n) for n in names) if b]
-        scroll_by(app, -200 if not known or min(b[1] for b in known) <= region[1] + 2 else 200)
+        scroll_by(app, -200 if not known or min(b[1] for b in known) <= region[1] + 24 else 200)
     raise Failure(f"{what} never all in view")
 
 
@@ -1910,8 +1911,9 @@ def card_frame(img, card):
 
 
 def focus_edge(img):
-    """The top edge of the keyboard focus's accent outline (badge outlines are narrower)."""
-    edges = img.boxes(ACCENT, board(img), 50, 2)
+    """The top edge of the keyboard focus's accent outline (badge outlines are narrower). At a
+    fractional y only one of its rows is the exact accent."""
+    edges = img.boxes(ACCENT, board(img), 50, 1)
     return edges[0] if edges else None
 
 
@@ -1997,8 +1999,8 @@ def calendar_cards_and_frames(ctx):
     colors = {name: rgb for rgb, name in palette.name.items()}
     names = [f"plan-fixture-{index}.png" for index in range(3)]  # past sent, future plan, future mixed
     navigate(app, "Calendar")
-    img = app.look(lambda img: all(n in thumbs(img, palette) for n in names) and img,
-                   "the past and two future cards' thumbnails")
+    # Upcoming slots can push the past week out of view: bring all three in.
+    img = reveal(app, palette, names, "the past and two future cards' thumbnails")
     for name in names:
         shown = len(img.boxes(colors[name], board(img), 20, 20))
         check(shown == 1, f"{name} shows on {shown} cards")
@@ -2028,11 +2030,24 @@ BOARD = [f"board-{index}-{name}.png" for index, name in
          enumerate(("not-owed", "ready", "sent", "incomplete", "failed", "unknown"))]
 
 
-def paired(img, palette, minimum):
-    """The day's first two thumbnails side by side, each at least `minimum` px wide."""
+def paired(img, palette, minimum, pair=BOARD[:2]):
+    """The pair's thumbnails (by default the day's first two) side by side, in that order, each
+    at least `minimum` px wide."""
     found = thumbs(img, palette)
-    a, b = found.get(BOARD[0]), found.get(BOARD[1])
+    a, b = found.get(pair[0]), found.get(pair[1])
     return a and b and abs(a[1] - b[1]) <= 2 and b[0] >= a[0] + a[2] and min(a[2], b[2]) >= minimum
+
+
+def stacked_pair(img, palette, pair):
+    """The pair's thumbnails one above the other, in that order, in one column."""
+    found = thumbs(img, palette)
+    a, b = found.get(pair[0]), found.get(pair[1])
+    return a and b and b[1] >= a[1] + a[3] and abs(a[0] - b[0]) <= 2
+
+
+def strip_height(img):
+    """How far below the content's top the Calendar's list starts: the Unscheduled strip's band."""
+    return list_view(img)[0][1] - content(img)[1]
 
 
 def board_loaded(app, palette):
@@ -2050,6 +2065,7 @@ def calendar_board_layout_and_badges(ctx):
     navigate(app, "Calendar")
     img = board_loaded(app, palette)
     check(paired(img, palette, 88), f"the day's first thumbnails are not paired ≥ 88 px: {thumbs(img, palette)}")
+    check(strip_height(img) < 30, f"a board without undated rows shows a {strip_height(img)} px strip")
     right = max(x + w for x, _, w, _ in img.boxes(DAY, content(img), 40, 40))
     check(right > img.w - 60, f"the month grid ends at x={right} of {img.w}")
     img.save(ctx.root / "board-1440x900.png")
@@ -2064,12 +2080,8 @@ def calendar_board_layout_and_badges(ctx):
 
     app.resize(900, 900)
 
-    def stacked_pair(img):
-        found = thumbs(img, palette)
-        a, b = found.get(BOARD[0]), found.get(BOARD[1])
-        return a and b and b[1] >= a[1] + a[3] and abs(a[0] - b[0]) <= 2 and img
-
-    img = app.look(stacked_pair, "the day's cards stacked in a 900 px window")
+    img = app.look(lambda img: stacked_pair(img, palette, BOARD[:2]) and img,
+                   "the day's cards stacked in a 900 px window")
     img.save(ctx.root / "narrow.png")
     check(app.json_path.read_bytes() == before, "viewing the board changed publications.json")
     close_and_wait(app)
@@ -2118,6 +2130,201 @@ def calendar_panel_url_viewer_keyboard_and_jump(ctx):
     app.look(lambda img: tabs(img)[3][1], "Publish to open from the panel")
     check(app.json_path.read_bytes() == before, "the Calendar changed publications.json")
     close_and_wait(app)
+
+
+# The `calendar-slots` images by role (see `calendar_slots_fixture`), in stored order.
+SLOTS = {name: f"slots-{index}-{name}.png" for index, name in enumerate(
+    ("full-queue", "full-locked", "custom", "partly", "over-1", "over-2", "over-3",
+     "unscheduled-1", "unscheduled-2"), 1)}
+FULL = [SLOTS["full-locked"], SLOTS["full-queue"]]  # place order: the locked row first
+WEEK = FULL + [SLOTS["custom"], SLOTS["partly"]]
+OVER = [SLOTS[f"over-{n}"] for n in (1, 2, 3)]
+STRIP = [SLOTS["unscheduled-1"], SLOTS["unscheduled-2"]]
+
+
+def dashed_edges(img, region):
+    """Horizontal dashed edges (x0, x1, y) in `region`: six or more short frame dashes 8 px
+    apart in a row, as `DashedFrame` paints a top or bottom edge."""
+    x0, y0, x1, y1 = clip(region, img)
+    edges = []
+    for y in range(y0, y1):
+        runs = [run for run in img.runs(FRAME, y, x0, x1) if run[1] - run[0] <= 7]
+        start = 0
+        for index in range(1, len(runs) + 1):
+            if index == len(runs) or runs[index][0] - runs[index - 1][1] > 4:
+                if index - start >= 6:
+                    edges.append((runs[start][0], runs[index - 1][1], y))
+                start = index
+    return edges
+
+
+def free_places(img, region):
+    """Free slot places (x, y, w, h) in `region`: dashed frames 120 px tall (the tallest
+    thumbnail) around the day's own background, where a pending card shows its own."""
+    edges = dashed_edges(img, region)
+    found = []
+    for x0, x1, y in edges:
+        bottom = any(abs(e[0] - x0) <= 2 and abs(e[1] - x1) <= 2 and abs(e[2] - y - 118) <= 2 for e in edges)
+        if not bottom or any(abs(f[0] - x0) <= 3 and abs(f[1] - y) <= 3 for f in found):
+            continue
+        if img.px((x0 + x1) // 2, y + 12) == DAY:
+            found.append((x0 - 3, y, x1 - x0 + 6, 120))
+    return found
+
+
+def day_cell(img, box):
+    """The day cell (its background's box) holding `box`'s centre."""
+    x, y = center(box)
+    cells = [cell for cell in img.boxes(DAY, board(img), 40, 40) if within((x, y, 0, 0), area(cell))]
+    check(cells, f"no day cell holds {box}")
+    return cells[0]
+
+
+def week_cell(img, cell, offset):
+    """The day cell `offset` days after `cell` in its week row."""
+    x = center(cell)[0] + offset * cell[2]
+    found = [c for c in img.boxes(DAY, board(img), 40, 40)
+             if abs(c[1] - cell[1]) <= 2 and c[0] <= x <= c[0] + c[2]]
+    check(found, f"no day cell {offset} days after {cell}")
+    return found[0]
+
+
+def outlined(img, palette, name):
+    """Whether the focus outline frames `name`'s card; None while that card is not wholly in view
+    (in the strip above the list, or inside the list)."""
+    box, edge = thumbs(img, palette).get(name), focus_edge(img)
+    top, bottom = list_view(img)[0][1::2]
+    if not box or not (box[1] + box[3] < top or top + 2 < box[1] and box[1] + box[3] < bottom - 2):
+        return None
+    return bool(edge and edge[0] <= box[0] and edge[0] + edge[2] >= box[0] + box[2] and 0 < box[1] - edge[1] < 40)
+
+
+@story
+def calendar_slots_places_and_range(ctx):
+    """Each upcoming slot shows `HH:MM profile`, then its places: the full slot's locked card
+    left of its queue card, one free dashed place beside the partly free slot's card, two in
+    the fully free slot, three cards and no free place over capacity, a custom-dated card with
+    its own time above the full slot. The long profile name wraps inside its day, the month
+    after the last publication shows only free slots, and the full slot pairs ≥ 88 px (≥ 64 px
+    beside the panel) and stacks at 900 px. publications.json never changes."""
+    app = ctx.launch("calendar-slots", size=(1440, 900))
+    before = app.json_path.read_bytes()
+    palette = Palette.files(app.fixture.glob("art/slots-*.png"))
+    navigate(app, "Calendar")
+    img = reveal(app, palette, WEEK, "week W's cards")
+    found = thumbs(img, palette)
+    check(paired(img, palette, 88, FULL), f"the full slot is not locked-then-queue, paired ≥ 88 px: {found}")
+    custom, locked = found[SLOTS["custom"]], found[SLOTS["full-locked"]]
+    check(custom[1] + custom[3] < locked[1] and card_top(img, custom),
+          f"the 15:30 card {custom} is not above the full slot {locked} with its own time")
+    tuesday = day_cell(img, locked)
+    check(day_cell(img, custom) == tuesday, "the 15:30 card is not on the full slot's day")
+    check(not free_places(img, area(tuesday)), "the full slot shows a free place")
+    thursday, saturday = week_cell(img, tuesday, 2), week_cell(img, tuesday, 4)
+    check(day_cell(img, found[SLOTS["partly"]]) == thursday, "the partly free card is not on Thursday")
+    partly, free = free_places(img, area(thursday)), free_places(img, area(saturday))
+    check(len(partly) == 1 and len(free) == 2, f"free places: Thursday {partly}, Saturday {free}")
+    # Both headers start at their cell's top: the wrapped long name pushes its places lower.
+    check(partly[0][1] >= free[0][1] + 10, f"Thursday's long header does not wrap: {partly} vs {free}")
+    check(abs(thursday[2] - tuesday[2]) <= 2 and abs(saturday[2] - tuesday[2]) <= 2,
+          f"day widths differ: {tuesday}, {thursday}, {saturday}")
+    img.save(ctx.root / "slots-week.png")
+
+    app.click(center(free[0]))
+    app.park()
+    stays(lambda: not panel(app.shot()), "the board after clicking a free place", 2)
+
+    img = reveal(app, palette, OVER, "the over-capacity slot's cards")
+    over = day_cell(img, thumbs(img, palette)[OVER[0]])
+    check(all(day_cell(img, thumbs(img, palette)[n]) == over for n in OVER), "the three cards are not one day's")
+    check(not free_places(img, area(over)), "the over-capacity slot shows a free place")
+    img.save(ctx.root / "over-capacity.png")
+
+    jump(app, 1.0)
+    img = app.look(lambda img: len({c[1] for c in img.boxes(DAY, list_view(img)[0], 40, 40)}) >= 2 and img,
+                   "the last month's weeks")
+    region = list_view(img)[0]
+    rows = sorted({c[1] for c in img.boxes(DAY, region, 40, 40)})
+    last_weeks = (region[0], rows[-2], region[2], region[3])
+    check(not palette.blocks(img, last_weeks), "the month after the last publication shows a card")
+    check(len(free_places(img, last_weeks)) >= 2, "the month after the last publication shows no free slot")
+    img.save(ctx.root / "next-month.png")
+
+    img = reveal(app, palette, WEEK, "week W's cards again")
+    app.click(center(thumbs(img, palette)[FULL[0]]))
+    img = app.look(lambda img: preview_in_panel(img, palette, FULL[0]) and paired(img, palette, 64, FULL) and img,
+                   "the full slot paired ≥ 64 px beside the panel")
+    img.save(ctx.root / "panel.png")
+    app.park()
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+
+    app.resize(900, 900)
+    img = reveal(app, palette, FULL, "the full slot at 900 px")
+    check(stacked_pair(img, palette, FULL), f"the full slot does not stack at 900 px: {thumbs(img, palette)}")
+    img.save(ctx.root / "narrow.png")
+    check(app.json_path.read_bytes() == before, "viewing the slots changed publications.json")
+    close_and_wait(app)
+
+
+@story
+def calendar_unscheduled_strip_and_keyboard(ctx):
+    """The undated publications show in a strip above the months that stays while they scroll;
+    Tab visits the strip first, then the board's cards, never a free place, and Enter opens the
+    focused card. A board without undated rows has no strip. publications.json never changes."""
+    app = ctx.launch("calendar-slots", size=(1440, 900))
+    before = app.json_path.read_bytes()
+    palette = Palette.files(app.fixture.glob("art/slots-*.png"))
+    navigate(app, "Calendar")
+
+    def strip(img):
+        found = [thumbs(img, palette).get(name) for name in STRIP]
+        top = list_view(img)[0][1]
+        return all(box and box[1] + box[3] < top for box in found) and found
+
+    shown = app.look(strip, "the strip's thumbnails above the months")
+    check(shown[0][0] + shown[0][2] < shown[1][0] and abs(shown[0][1] - shown[1][1]) <= 2,
+          f"the strip's cards are not one row in stored order: {shown}")
+    app.last.save(ctx.root / "strip.png")
+    jump(app, 1.0)
+    app.look(lambda img: strip(img) == shown and list_view(img)[1], "the strip in place after scrolling")
+    app.last.save(ctx.root / "strip-scrolled.png")
+
+    app.park()
+    app.key("Tab")
+    img = app.look(lambda img: focus_edge(img) and img, "Tab to outline a card")
+    edge, first = focus_edge(img), thumbs(img, palette)[STRIP[0]]
+    check(edge[0] <= first[0] and edge[0] + edge[2] >= first[0] + first[2] and edge[1] < first[1],
+          f"Tab outlined {edge}, not the first strip card {first}")
+    img.save(ctx.root / "strip-focused.png")
+    app.key("Return")
+    app.look(lambda img: preview_in_panel(img, palette, STRIP[0]), "Enter to open the strip card's panel")
+    app.last.save(ctx.root / "strip-panel.png")
+    app.park()
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+
+    # The rest of the order, with the board's week W in view: strip, then dates, then places.
+    reveal(app, palette, WEEK, "week W's cards")
+    order = [STRIP[1], SLOTS["custom"]] + FULL + [SLOTS["partly"]] + OVER + [STRIP[0]]
+    seen = 0
+    for name in order:
+        app.key("Tab")
+        img = app.look(lambda img: outlined(img, palette, name) is not False and img, f"Tab to outline {name}")
+        edge = focus_edge(img)
+        check(not (edge and any(abs(f[0] - edge[0]) <= 3 and abs(f[1] - edge[1]) <= 3
+                                for f in free_places(img, board(img)))), f"Tab outlined a free place at {edge}")
+        seen += bool(outlined(img, palette, name))
+    check(seen >= 6, f"Tab outlined only {seen} cards in view")
+    check(app.json_path.read_bytes() == before, "the strip and keyboard changed publications.json")
+    close_and_wait(app)
+
+    other = ctx.launch("calendar-board", fixture="board", size=(1440, 900))
+    navigate(other, "Calendar")
+    img = board_loaded(other, Palette.files(other.fixture.glob("art/board-*.png")))
+    check(strip_height(img) < 30, f"calendar-board shows a {strip_height(img)} px strip")
+    img.save(ctx.root / "no-strip.png")
+    close_and_wait(other)
 
 
 @story

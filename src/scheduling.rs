@@ -307,6 +307,20 @@ fn is_reserved(row: &JsonValue, held: &HashSet<String>) -> bool {
             .is_some_and(|uuid| held.contains(uuid))
 }
 
+/// Whether `row` holds its place before its slot's queue members: it is reserved or names an
+/// unknown profile. `repack` fills these places first, in stored order.
+pub fn holds_reserved_place(
+    row: &JsonValue,
+    all_profiles: &[Profile],
+    held: &HashSet<String>,
+) -> bool {
+    is_reserved(row, held)
+        || row
+            .get("scheduleProfile")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|name| !all_profiles.iter().any(|profile| profile.name == name))
+}
+
 /// How many reserved or unknown-profile rows each timestamp holds: the places `repack` fills first.
 fn reserved_occupancy(
     rows: &[JsonValue],
@@ -314,13 +328,10 @@ fn reserved_occupancy(
     held: &HashSet<String>,
 ) -> HashMap<i64, usize> {
     let mut occupancy = HashMap::new();
-    for row in rows.iter().filter(|row| {
-        is_reserved(row, held)
-            || row
-                .get("scheduleProfile")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|name| !all_profiles.iter().any(|profile| profile.name == name))
-    }) {
+    for row in rows
+        .iter()
+        .filter(|row| holds_reserved_place(row, all_profiles, held))
+    {
         if let Some(ts) = effective_schedule(row) {
             *occupancy.entry(ts).or_insert(0) += 1;
         }

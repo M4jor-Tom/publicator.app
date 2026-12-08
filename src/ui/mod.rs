@@ -1143,7 +1143,7 @@ impl App {
     fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PublishKeyboardNext { reverse } => {
-                let cards = calendar::card_order(self.publications.as_deref().unwrap_or_default());
+                let cards = calendar::card_order(self, calendar::now());
                 self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
                 Task::none()
             }
@@ -4399,9 +4399,10 @@ done
             })
             .collect::<Vec<_>>();
         let events = crate::calendar::timeline(&rows).unwrap();
-        let cards = calendar::cards(&rows, &events);
+        let config = app.application.store().config();
+        let board = calendar::board(&rows, &events, config, &HashSet::new(), 0).unwrap();
         let month = chrono::NaiveDate::from_ymd_opt(2023, 11, 1).unwrap();
-        let mut view = calendar::month_view(&app, &cards, month, None, 0, chrono_tz::UTC);
+        let mut view = calendar::month_view(&app, &board.days, month, None, 0, chrono_tz::UTC);
         let mut renderer = <iced::Renderer as renderer::Headless>::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),
@@ -4835,5 +4836,35 @@ done
         let _ = app.update(Message::PublishKeyboardEnter);
         assert_eq!(app.calendar_selected, Some(uuid(1)));
         assert!(!app.publish_keyboard_mode);
+    }
+
+    /// Tab visits the Unscheduled strip in stored order, then the board in on-screen order: a
+    /// day's items by time and a slot's cards in place order, locked before the queue.
+    #[test]
+    fn calendar_card_order_is_the_strip_then_the_board_with_slot_cards_in_place_order() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.schedule.insert("timezone".into(), "UTC".into());
+        let (mut app, _task) = offline_app(root.path(), &[], config);
+        let now = 1_767_614_400; // Monday 5 January 2026, 12:00 UTC
+        let slot = 1_767_729_600; // Tuesday 6 January 2026, 20:00 UTC: `default`'s next slot
+        let row = |n, at: Option<i64>, locked: bool| {
+            let mut row = calendar_row(n, "art.png");
+            row["scheduleIsManual"] = locked.into();
+            row["scheduleProfile"] = "default".into();
+            match at {
+                Some(at) => row["apparitionTimestampIfDifferentThanSubmission"] = at.into(),
+                None => row["apparitions"] = serde_json::json!([]),
+            }
+            row
+        };
+        app.publications = Some(vec![
+            row(1, Some(slot), false),
+            row(2, Some(slot), true),
+            row(3, None, false),
+            row(4, Some(slot - 5 * 3600), true),
+            row(5, None, false),
+        ]);
+        assert_eq!(calendar::card_order(&app, now), [3, 5, 4, 2, 1].map(uuid));
     }
 }

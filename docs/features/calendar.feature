@@ -7,11 +7,48 @@ Feature: Read-only publication calendar
     And a card shows its time, its thumbnail without any click and its badges, but no title
     And a card whose artwork cannot be resolved shows Artwork unavailable where its thumbnail would be
 
-  Scenario: An undated publication does not appear
+  Scenario: List undated publications in the Unscheduled strip
     Given a platformless publication with only its pick-time submission timestamp
     And another publication with neither a date override nor a submission timestamp
     When Calendar loads the store
-    Then neither adds a card to the calendar
+    Then neither adds a card to a day
+    And both show, in stored order, in an Unscheduled strip above the months that stays in view while they scroll
+    And a strip card shows its thumbnail and badges but no time, opens the panel like any card, and is never dimmed
+    And the strip scrolls sideways when its cards do not fit, and is absent when every publication is dated
+
+  Scenario: Show each upcoming slot with its places
+    Given schedule profiles, or the default profile when none is configured
+    When Calendar shows a day holding an upcoming slot of a profile
+    Then the slot shows a header with its local time and profile name, like 20:00 tuesday, wrapping inside its day
+    And then as many places as the profile's per_slot: its cards first, then dashed free placeholders reading free
+    And a slot's cards are those dated at exactly its instant, and show no time of their own
+    And a free placeholder is never pressed, outlined or visited by Tab
+
+  Scenario: Order a slot's cards like the scheduler
+    Given a slot holding a queue member stored before a locked publication
+    When Calendar shows the slot
+    Then the locked publication takes the first place
+    And as the scheduler packs places, locked, delivered, held or unknown-profile publications come first, then the queue, each in stored order
+
+  Scenario: Show every card of an over-capacity slot
+    Given a slot of two places holding three locked publications
+    When Calendar shows the slot
+    Then it shows all three cards and no free placeholder
+
+  Scenario: Keep a custom-dated card beside a slot
+    Given a locked publication at 15:30 on a day with a 20:00 slot
+    When Calendar shows the day
+    Then its card shows its own time outside the slot's places, before the slot in time order
+
+  Scenario: Show past days without slots
+    Given a past day, and a slot of today whose time has passed
+    When Calendar shows them
+    Then their cards show their own times, with no slot header or free placeholder
+
+  Scenario: Reach a free slot after the last publication
+    When Calendar lists its months
+    Then they run from the earliest publication's month through the month after the later of the last publication's and the current month
+    And with no dated publication they are the current and the next month
 
   Scenario: Read a card's badges without colour
     Given a dated publication
@@ -34,6 +71,8 @@ Feature: Read-only publication calendar
     When Calendar shows the board
     Then it spans the window width, or the width left of an open panel
     And a day pairs its cards when each thumbnail can be at least 88 pixels wide, or 64 beside the panel, and otherwise stacks them
+    And a slot's places pair or stack by the same rule, a third place starting a new row and a lone last place keeping its half
+    And an Unscheduled strip card keeps a fixed width with a thumbnail at least 88 pixels wide
     And a crowded day grows its whole week, blank cells included, to the tallest day's height
 
   Scenario: Inspect a publication in the panel
@@ -52,11 +91,12 @@ Feature: Read-only publication calendar
 
   Scenario: Use the board from the keyboard
     When the user presses Tab or Shift+Tab on the Calendar
-    Then an accent outline moves through the cards in board order
+    Then an accent outline moves through the Unscheduled strip's cards, then the board's in on-screen order
+    And the board's order is days by date, a day's items by time and a slot's cards in place order, never a free placeholder
     And Enter or Space opens the outlined card's panel
 
   Scenario: Load card thumbnails near the viewport
-    When cards come within one thumbnail of the viewport
+    When cards, Unscheduled strip cards included, come within one thumbnail of the viewport
     Then at most four Calendar thumbnails load at once and more load as places free up
     And other tabs' loaders never load a Calendar card
 

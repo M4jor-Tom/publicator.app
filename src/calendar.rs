@@ -120,8 +120,19 @@ fn local_month(timestamp: i64, zone: Tz) -> Option<NaiveDate> {
     utc.checked_add_offset(offset)?.date().with_day(1)
 }
 
-/// Inclusive month starts from the earliest event through the later of the last event and now.
+/// The first day of the month after `month`'s, or None past chrono's range.
+pub fn next_month(month: NaiveDate) -> Option<NaiveDate> {
+    if month.month() == 12 {
+        NaiveDate::from_ymd_opt(month.year().checked_add(1)?, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(month.year(), month.month() + 1, 1)
+    }
+}
+
+/// Inclusive month starts from the earliest event through the month after the later of the
+/// last event and now, so a free slot is always in view.
 pub fn months(events: &[Event], zone: Tz, now: i64) -> Result<Vec<NaiveDate>> {
+    let overflow = || Error::Validation("calendar month range overflow".into());
     let mut first = local_month(now, zone)
         .ok_or_else(|| Error::Validation("calendar timestamp is outside supported range".into()))?;
     let mut last = first;
@@ -132,26 +143,10 @@ pub fn months(events: &[Event], zone: Tz, now: i64) -> Result<Vec<NaiveDate>> {
         first = first.min(month);
         last = last.max(month);
     }
-    let mut output = Vec::new();
-    let mut month = first;
-    loop {
-        output.push(month);
-        if month >= last {
-            break;
-        }
-        month = if month.month() == 12 {
-            NaiveDate::from_ymd_opt(
-                month
-                    .year()
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Validation("calendar month range overflow".into()))?,
-                1,
-                1,
-            )
-        } else {
-            NaiveDate::from_ymd_opt(month.year(), month.month() + 1, 1)
-        }
-        .ok_or_else(|| Error::Validation("calendar month range overflow".into()))?;
+    let last = next_month(last).ok_or_else(overflow)?;
+    let mut output = vec![first];
+    while output[output.len() - 1] < last {
+        output.push(next_month(output[output.len() - 1]).ok_or_else(overflow)?);
     }
     Ok(output)
 }

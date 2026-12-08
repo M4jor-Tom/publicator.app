@@ -6,6 +6,7 @@ use super::{
 use crate::{
     artwork,
     calendar::{self, Event},
+    config::Config,
     model::{deliveries_complete, has_delivery_success, metadata_complete, needs_generation},
     prompts::PromptMatch,
     scheduling,
@@ -13,13 +14,13 @@ use crate::{
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use iced::{
-    Element, Length, Rectangle, Renderer, Size, Task, Theme, Vector,
+    Element, Length, Padding, Rectangle, Renderer, Size, Task, Theme, Vector,
     advanced::{
         Layout, Widget, layout, renderer,
         widget::{Id, Operation, Tree, operation},
     },
     mouse,
-    widget::{button, column, container, row, scrollable, space, stack, text},
+    widget::{Column, button, column, container, row, scrollable, space, stack, text},
 };
 
 /// The id of the current month's week row that contains today.
@@ -27,17 +28,24 @@ const TODAY_WEEK: &str = "calendar-today-week";
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug)]
 pub struct Preparation {
-    /// Per row UUID with events: `artwork::preview_source` (the file and its recorded SHA-512),
-    /// or why it has no artwork.
+    /// Per row UUID: `artwork::preview_source` (the file and its recorded SHA-512), or why it
+    /// has no artwork.
     pub artwork: HashMap<String, Result<(PathBuf, String), String>>,
     pub prompts: Vec<(PathBuf, PromptMatch)>,
+}
+
+pub(super) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 pub fn view(state: &App) -> Element<'_, Message> {
@@ -52,41 +60,66 @@ pub fn view(state: &App) -> Element<'_, Message> {
         Ok(events) => events,
         Err(error) => return column![text("Calendar unavailable"), text(error.to_string())].into(),
     };
-    let zone = match scheduling::timezone(state.application.store().config()) {
-        Ok(zone) => zone,
-        Err(error) => {
-            return column![
-                text("Calendar timezone unavailable"),
-                text(error.to_string())
-            ]
-            .into();
-        }
+    let config = state.application.store().config();
+    let now = now();
+    let empty = HashSet::new();
+    let held = state.publish_locks.as_ref().unwrap_or(&empty);
+    let board = match board(rows, &events, config, held, now) {
+        Ok(board) => board,
+        Err(error) => return column![text("Calendar unavailable"), text(error.to_string())].into(),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let today = DateTime::<Utc>::from_timestamp(now, 0)
-        .map(|instant| instant.with_timezone(&zone).date_naive());
+    let zone = board.zone;
+    let today = local_date(now, zone);
     content = content.push(text(format!("Publication dates — {zone}")).color(style::MUTED));
-    let cards = cards(rows, &events);
     match calendar::months(&events, zone, now) {
         Ok(months) => {
             for month in months {
-                content = content.push(month_view(state, &cards, month, today, now, zone));
+                content = content.push(month_view(state, &board.days, month, today, now, zone));
             }
         }
         Err(error) => content = content.push(text(error.to_string())),
     }
-    // The board keeps its tree slot whether or not the panel follows it, so no scroll resets.
+    // The board keeps its tree slot whether or not the panel follows it, and the list keeps its
+    // own whether or not the strip shows, so no scroll resets.
     let panel = state
         .calendar_selected
         .as_deref()
         .and_then(|uuid| panel_view(state, uuid));
-    row![super::tab_scrollable(super::Tab::Calendar, content)]
-        .push(panel)
-        .spacing(PANEL_GAP)
-        .into()
+    let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip));
+    row![column![
+        column![].push(strip),
+        super::tab_scrollable(super::Tab::Calendar, content)
+    ]]
+    .push(panel)
+    .spacing(PANEL_GAP)
+    .into()
+}
+
+/// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
+/// scrolling months and scrolls sideways when its cards do not fit.
+fn strip_view<'a>(state: &'a App, rows: &[&'a Value]) -> Element<'a, Message> {
+    let cards = rows.iter().filter_map(|publication| {
+        let uuid = publication.get("uuid")?.as_str()?;
+        Some(
+            container(card_view(state, uuid, publication, None, false))
+                .width(STRIP_CARD_WIDTH)
+                .into(),
+        )
+    });
+    container(
+        column![
+            text("Unscheduled").size(12).color(style::MUTED),
+            scrollable(row(cards).spacing(CARD_GAP))
+                .horizontal()
+                .width(Length::Fill),
+        ]
+        .spacing(4),
+    )
+    .padding(Padding {
+        bottom: 8.0,
+        ..Padding::ZERO
+    })
+    .into()
 }
 
 /// The selected publication's panel width, right of the board.
@@ -99,10 +132,14 @@ const CARD_PADDING: f32 = 2.0;
 const CARD_GAP: f32 = 4.0;
 /// The tallest card thumbnail; it is as wide as its card.
 const THUMB_HEIGHT: f32 = 120.0;
+/// An Unscheduled strip card: its thumbnail is at least 88 px wide.
+const STRIP_CARD_WIDTH: f32 = 100.0;
 
-/// One card per dated publication, in board order (`timeline`'s stable timestamp order): the
-/// publication's first event, which carries its shared date, and its row.
-pub(super) fn cards<'e, 'r>(rows: &'r [Value], events: &'e [Event]) -> Vec<(&'e Event, &'r Value)> {
+/// A dated publication's card: its first event, which carries its shared date, and its row.
+pub(super) type Card<'e, 'r> = (&'e Event, &'r Value);
+
+/// One card per dated publication, in board order (`timeline`'s stable timestamp order).
+pub(super) fn cards<'e, 'r>(rows: &'r [Value], events: &'e [Event]) -> Vec<Card<'e, 'r>> {
     let by_uuid = rows
         .iter()
         .filter_map(|row| Some((row.get("uuid")?.as_str()?, row)))
@@ -115,13 +152,154 @@ pub(super) fn cards<'e, 'r>(rows: &'r [Value], events: &'e [Event]) -> Vec<(&'e 
         .collect()
 }
 
-/// The card uuids in board order, as Tab moves through them.
-pub(super) fn card_order(rows: &[Value]) -> Vec<String> {
-    let events = calendar::timeline(rows).unwrap_or_default();
-    cards(rows, &events)
-        .into_iter()
-        .map(|(event, _)| event.uuid.clone())
+/// What a day shows, in time order.
+pub(super) enum Item<'e, 'r> {
+    /// A card outside every slot, with its own time.
+    Card(Card<'e, 'r>),
+    /// An upcoming slot of `profile`: its cards in place order, then `free` free places.
+    Slot {
+        at: i64,
+        profile: String,
+        cards: Vec<Card<'e, 'r>>,
+        free: usize,
+    },
+}
+
+impl<'e, 'r> Item<'e, 'r> {
+    fn at(&self) -> i64 {
+        match self {
+            Item::Card((event, _)) => event.timestamp,
+            Item::Slot { at, .. } => *at,
+        }
+    }
+
+    /// The item's cards in on-screen order.
+    pub(super) fn cards(&self) -> &[Card<'e, 'r>] {
+        match self {
+            Item::Card(card) => std::slice::from_ref(card),
+            Item::Slot { cards, .. } => cards,
+        }
+    }
+}
+
+/// The Calendar's one layout, shared by the view and Tab.
+pub(super) struct Board<'e, 'r> {
+    /// The schedule timezone: the board's days and times are local to it.
+    pub zone: chrono_tz::Tz,
+    /// The publications without a Calendar event, in stored order.
+    pub strip: Vec<&'r Value>,
+    /// Each day's items in time order.
+    pub days: BTreeMap<NaiveDate, Vec<Item<'e, 'r>>>,
+}
+
+/// Lays the board out: every upcoming slot of each profile on its local day, holding the cards
+/// dated at its exact instant in the scheduler's place order (rows that hold a reserved place
+/// first, stored order kept), then its free places; every other card on its own day; and every
+/// publication without an event in the strip. `held` is as for `scheduling::repack`.
+pub(super) fn board<'e, 'r>(
+    rows: &'r [Value],
+    events: &'e [Event],
+    config: &Config,
+    held: &HashSet<String>,
+    now: i64,
+) -> crate::error::Result<Board<'e, 'r>> {
+    let zone = scheduling::timezone(config)?;
+    let profiles = scheduling::profiles(config)?;
+    let slots = upcoming(&profiles, zone, now)?;
+    // Two profiles can share an instant across a DST gap (02:00 resolves like 03:00): each
+    // keeps its slot, and the first profile's takes the cards dated there.
+    let first = (slots.iter().enumerate().rev())
+        .map(|(index, (at, ..))| (*at, index))
+        .collect::<HashMap<_, _>>();
+    let mut members = vec![Vec::new(); slots.len()];
+    let mut days = BTreeMap::<_, Vec<_>>::new();
+    for card in cards(rows, events) {
+        match first.get(&card.0.timestamp) {
+            Some(&index) => members[index].push(card),
+            None => {
+                if let Some(date) = local_date(card.0.timestamp, zone) {
+                    days.entry(date).or_default().push(Item::Card(card));
+                }
+            }
+        }
+    }
+    for ((at, date, profile), mut members) in slots.into_iter().zip(members) {
+        // A stable sort: each group keeps its stored order.
+        members.sort_by_key(|(_, row)| !scheduling::holds_reserved_place(row, &profiles, held));
+        days.entry(date).or_default().push(Item::Slot {
+            at,
+            profile: profile.name.clone(),
+            free: profile.per_slot.saturating_sub(members.len()),
+            cards: members,
+        });
+    }
+    // A stable sort: slots sharing an instant stay in profile order.
+    for items in days.values_mut() {
+        items.sort_by_key(Item::at);
+    }
+    Ok(Board {
+        zone,
+        strip: undated(rows, events),
+        days,
+    })
+}
+
+/// Every profile's upcoming slots: instant, local day and profile.
+fn upcoming(
+    profiles: &[scheduling::Profile],
+    zone: chrono_tz::Tz,
+    now: i64,
+) -> crate::error::Result<Vec<(i64, NaiveDate, &scheduling::Profile)>> {
+    let mut slots = Vec::new();
+    for profile in profiles {
+        let instants = scheduling::slots(profile, zone, now)?;
+        slots.extend(
+            instants
+                .into_iter()
+                .filter_map(|at| Some((at, local_date(at, zone)?, profile))),
+        );
+    }
+    Ok(slots)
+}
+
+/// The publications without a Calendar event, in stored order.
+fn undated<'r>(rows: &'r [Value], events: &[Event]) -> Vec<&'r Value> {
+    let dated = events
+        .iter()
+        .map(|event| event.uuid.as_str())
+        .collect::<HashSet<_>>();
+    rows.iter()
+        .filter(|row| {
+            row.get("uuid")
+                .and_then(Value::as_str)
+                .is_some_and(|uuid| !dated.contains(uuid))
+        })
         .collect()
+}
+
+/// The card uuids in on-screen order, as Tab moves through them: the strip, then the board's
+/// days in date order, each day's items in time order and a slot's cards in place order.
+pub(super) fn card_order(state: &App, now: i64) -> Vec<String> {
+    let rows = state.publications.as_deref().unwrap_or_default();
+    let Ok(events) = calendar::timeline(rows) else {
+        return Vec::new();
+    };
+    let empty = HashSet::new();
+    let held = state.publish_locks.as_ref().unwrap_or(&empty);
+    let Ok(board) = board(rows, &events, state.application.store().config(), held, now) else {
+        return Vec::new();
+    };
+    let strip = board
+        .strip
+        .iter()
+        .filter_map(|row| row.get("uuid")?.as_str());
+    let days = board
+        .days
+        .values()
+        .flatten()
+        .flat_map(Item::cards)
+        .map(|(event, _)| event.uuid.as_str());
+    strip.chain(days).map(str::to_owned).collect()
 }
 
 /// Whether a day's cards fit two to a row: each thumbnail at least 88 px wide, or 64 px
@@ -143,7 +321,7 @@ pub(super) fn preview_key(uuid: &str) -> String {
 
 pub(super) fn month_view<'a>(
     state: &'a App,
-    cards: &[(&Event, &'a Value)],
+    days: &BTreeMap<NaiveDate, Vec<Item<'_, 'a>>>,
     month: NaiveDate,
     today: Option<NaiveDate>,
     now: i64,
@@ -155,7 +333,7 @@ pub(super) fn month_view<'a>(
     } else {
         month.format("%B %Y").to_string()
     };
-    let days = days_in_month(month);
+    let length = days_in_month(month);
     let first_weekday = month.weekday().num_days_from_monday() as usize;
     let pairs = paired(state.window_width, state.calendar_selected.is_some());
     // A grid cell is its background and, laid out apart, its content (see the week stack below).
@@ -179,27 +357,10 @@ pub(super) fn month_view<'a>(
     ]
     .spacing(4);
     let mut cells = (0..first_weekday).map(|_| blank()).collect::<Vec<_>>();
-    for day in 1..=days {
+    for day in 1..=length {
         let date = month.with_day(day).unwrap();
-        let day_cards = cards
-            .iter()
-            .filter(|(event, _)| event_date(event, zone) == Some(date))
-            .map(|(event, publication)| card_view(state, event, publication, now, zone))
-            .collect::<Vec<_>>();
-        let mut cell =
-            column![text(day.to_string()).size(11).color(iced::color!(0x777777))].spacing(CARD_GAP);
-        let mut day_cards = day_cards.into_iter();
-        while let Some(first) = day_cards.next() {
-            cell = cell.push(if pairs {
-                // A lone last card keeps its half, so every thumbnail of the day is as wide.
-                let second = day_cards
-                    .next()
-                    .unwrap_or_else(|| space().width(Length::Fill).into());
-                row![first, second].spacing(CARD_GAP).into()
-            } else {
-                first
-            });
-        }
+        let items = days.get(&date).map(Vec::as_slice).unwrap_or_default();
+        let cell = day_view(state, day, items, pairs, now, zone);
         // Like the web's 78px table cell: a minimum that grows to show every card.
         cells.push((
             background().style(style::day(Some(date) == today)).into(),
@@ -235,12 +396,92 @@ pub(super) fn month_view<'a>(
     section.push(weeks).into()
 }
 
+/// A day's number, then its items in time order.
+fn day_view<'a>(
+    state: &'a App,
+    day: u32,
+    items: &[Item<'_, 'a>],
+    pairs: bool,
+    now: i64,
+    zone: chrono_tz::Tz,
+) -> Column<'a, Message> {
+    let mut cell =
+        column![text(day.to_string()).size(11).color(iced::color!(0x777777))].spacing(CARD_GAP);
+    // Consecutive cards outside slots pair up like a slot's places.
+    let mut loose = Vec::new();
+    for item in items {
+        match item {
+            Item::Card((event, publication)) => {
+                let time =
+                    local_time(event.timestamp, zone).unwrap_or_else(|| "time unavailable".into());
+                let finished = event.timestamp < now && deliveries_complete(publication);
+                loose.push(card_view(
+                    state,
+                    &event.uuid,
+                    publication,
+                    Some(time),
+                    finished,
+                ));
+            }
+            Item::Slot {
+                at,
+                profile,
+                cards,
+                free,
+            } => {
+                cell = places(cell, loose.drain(..), pairs);
+                let time = local_time(*at, zone).unwrap_or_default();
+                cell = cell.push(
+                    text(format!("{time} {profile}"))
+                        .size(11)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+                // An upcoming slot's cards are never finished; its header carries the time.
+                let cards = cards.iter().map(|(event, publication)| {
+                    card_view(state, &event.uuid, publication, None, false)
+                });
+                cell = places(cell, cards.chain((0..*free).map(|_| free_place())), pairs);
+            }
+        }
+    }
+    places(cell, loose, pairs)
+}
+
+/// Pushes `places` onto `cell`, two to a row when `pairs`, else one per row.
+fn places<'a>(
+    mut cell: Column<'a, Message>,
+    places: impl IntoIterator<Item = Element<'a, Message>>,
+    pairs: bool,
+) -> Column<'a, Message> {
+    let mut places = places.into_iter();
+    while let Some(first) = places.next() {
+        cell = cell.push(if pairs {
+            // A lone last place keeps its half, so every thumbnail of the day is as wide.
+            let second = places
+                .next()
+                .unwrap_or_else(|| space().width(Length::Fill).into());
+            row![first, second].spacing(CARD_GAP).into()
+        } else {
+            first
+        });
+    }
+    cell
+}
+
+/// A slot's free place: it is never pressed, focused or in `card_order`.
+fn free_place<'a>() -> Element<'a, Message> {
+    stack![
+        container(text("free").size(11).color(style::MUTED))
+            .center(Length::Fill)
+            .height(THUMB_HEIGHT)
+    ]
+    .push(Element::new(DashedFrame))
+    .into()
+}
+
 fn days_in_month(month: NaiveDate) -> u32 {
-    let next = if month.month() == 12 {
-        NaiveDate::from_ymd_opt(month.year() + 1, 1, 1).unwrap()
-    } else {
-        NaiveDate::from_ymd_opt(month.year(), month.month() + 1, 1).unwrap()
-    };
+    // `calendar::months` only lists months whose following month exists.
+    let next = calendar::next_month(month).unwrap();
     (next - month).num_days() as u32
 }
 
@@ -265,22 +506,24 @@ fn prompt_path(artwork: Option<&Path>, data_dir: &Path, basename: Option<&str>) 
         .or_else(|| basename.map(|name| data_dir.join(name)))
 }
 
-fn event_date(event: &Event, zone: chrono_tz::Tz) -> Option<NaiveDate> {
-    DateTime::<Utc>::from_timestamp(event.timestamp, 0)
+fn local_date(timestamp: i64, zone: chrono_tz::Tz) -> Option<NaiveDate> {
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
         .map(|instant| instant.with_timezone(&zone).date_naive())
 }
 
+fn local_time(timestamp: i64, zone: chrono_tz::Tz) -> Option<String> {
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|instant| instant.with_timezone(&zone).format("%H:%M").to_string())
+}
+
+/// A publication's card, with its `time` line when given; a `finished` one is dimmed.
 fn card_view<'a>(
     state: &'a App,
-    event: &Event,
+    uuid: &str,
     publication: &'a Value,
-    now: i64,
-    zone: chrono_tz::Tz,
+    time: Option<String>,
+    finished: bool,
 ) -> Element<'a, Message> {
-    let uuid = event.uuid.as_str();
-    let local_time = DateTime::<Utc>::from_timestamp(event.timestamp, 0)
-        .map(|instant| instant.with_timezone(&zone).format("%H:%M").to_string())
-        .unwrap_or_else(|| "time unavailable".into());
     let thumbnail = match state.calendar_artwork.get(uuid) {
         Some(Err(_)) => text("Artwork unavailable")
             .size(11)
@@ -297,18 +540,18 @@ fn card_view<'a>(
         ),
     };
     let sent = has_delivery_success(publication);
-    let finished = event.timestamp < now && deliveries_complete(publication);
     let focused = state.calendar_focus.as_deref() == Some(uuid);
     let card = button(
-        column![
-            text(local_time).size(11),
-            thumbnail,
-            row(badges(state, publication).into_iter().map(badge_view))
-                .spacing(2)
-                .wrap()
-                .vertical_spacing(2),
-        ]
-        .spacing(2),
+        column![]
+            .push(time.map(|time| text(time).size(11)))
+            .push(thumbnail)
+            .push(
+                row(badges(state, publication).into_iter().map(badge_view))
+                    .spacing(2)
+                    .wrap()
+                    .vertical_spacing(2),
+            )
+            .spacing(2),
     )
     .padding(CARD_PADDING)
     .width(Length::Fill)
@@ -619,15 +862,12 @@ pub(super) fn prepare_task(state: &mut App) -> Task<Message> {
     }
     let generation = state.rows_generation;
     let rows = state.publications.as_deref().unwrap_or_default().to_vec();
-    let events = match calendar::timeline(&rows) {
-        Ok(events) => events,
-        Err(error) => {
-            return Task::done(Message::CalendarPrepared(
-                generation,
-                Err(error.to_string()),
-            ));
-        }
-    };
+    if let Err(error) = calendar::timeline(&rows) {
+        return Task::done(Message::CalendarPrepared(
+            generation,
+            Err(error.to_string()),
+        ));
+    }
     let data_dir = state.application.store().paths().data_dir.clone();
     let index = state.artwork_index.clone();
     let archive = state.prompt_archive.clone();
@@ -637,27 +877,25 @@ pub(super) fn prepare_task(state: &mut App) -> Task<Message> {
         async move {
             tokio::task::spawn_blocking(move || {
                 let index = super::artwork_index(&index, &data_dir)?;
-                let with_events = events
-                    .iter()
-                    .map(|event| event.uuid.as_str())
-                    .collect::<HashSet<_>>();
+                // Every row: the strip's undated cards show artwork and prompts too.
                 let artwork = rows
                     .iter()
                     .filter_map(|row| {
                         let uuid = row.get("uuid")?.as_str()?;
-                        if !with_events.contains(uuid) {
-                            return None;
-                        }
                         let source = artwork::preview_source(index, row);
                         Some((uuid.to_owned(), source.map_err(|error| error.to_string())))
                     })
                     .collect::<HashMap<_, _>>();
-                let paths = events
+                let paths = rows
                     .iter()
-                    .filter_map(|event| {
-                        let found = artwork.get(&event.uuid).and_then(|art| art.as_ref().ok());
-                        let basename = event.basename.as_deref();
-                        prompt_path(found.map(|(path, _)| path.as_path()), &data_dir, basename)
+                    .filter_map(|row| {
+                        let uuid = row.get("uuid")?.as_str()?;
+                        let found = artwork.get(uuid).and_then(|art| art.as_ref().ok());
+                        prompt_path(
+                            found.map(|(path, _)| path.as_path()),
+                            &data_dir,
+                            basename(row),
+                        )
                     })
                     .collect();
                 let prompts = super::resolve_prompt_matches(
@@ -772,8 +1010,8 @@ pub(super) fn system_open_url(value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::event_date;
-    use crate::calendar::timeline;
+    use super::{Item, board, local_date};
+    use crate::{calendar::timeline, config::Config};
     use chrono::{NaiveDate, TimeZone, Utc};
     use chrono_tz::Europe::Paris;
     use serde_json::json;
@@ -791,7 +1029,7 @@ mod tests {
             "apparitions":[{"platformName":"deviantart","state":"unpublished"}]
         });
         let event = timeline(&[row]).unwrap().remove(0);
-        let cell_date = event_date(&event, Paris);
+        let cell_date = local_date(event.timestamp, Paris);
         assert_eq!(
             cell_date,
             Some(NaiveDate::from_ymd_opt(2026, 1, 6).unwrap())
@@ -812,8 +1050,142 @@ mod tests {
         let event = timeline(&[row]).unwrap().remove(0);
         assert_eq!(event.apparition, None);
         assert_eq!(
-            event_date(&event, Paris),
+            local_date(event.timestamp, Paris),
             Some(NaiveDate::from_ymd_opt(2026, 1, 6).unwrap())
         );
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
+        Utc.with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    /// A `default`-profile row at `at` (undated and platformless without one).
+    fn row(n: u32, at: Option<i64>, locked: bool) -> serde_json::Value {
+        let mut row = json!({"uuid": format!("row-{n}"), "submissionTimestamp": 0,
+            "scheduleProfile": "default", "scheduleIsManual": locked, "apparitions": []});
+        if let Some(at) = at {
+            row["apparitionTimestampIfDifferentThanSubmission"] = at.into();
+        }
+        row
+    }
+
+    /// Each shown day's items: `HH:MM uuid` for a card, `HH:MM profile [uuids] +free` for a slot.
+    fn days(board: &super::Board) -> Vec<(NaiveDate, Vec<String>)> {
+        let time = |at: i64| super::local_time(at, chrono_tz::UTC).unwrap();
+        board
+            .days
+            .iter()
+            .map(|(day, items)| {
+                let items = items.iter().map(|item| match item {
+                    Item::Card((event, _)) => format!("{} {}", time(event.timestamp), event.uuid),
+                    Item::Slot {
+                        at,
+                        profile,
+                        cards,
+                        free,
+                    } => {
+                        let uuids = cards
+                            .iter()
+                            .map(|(e, _)| e.uuid.as_str())
+                            .collect::<Vec<_>>();
+                        format!("{} {profile} [{}] +{free}", time(*at), uuids.join(" "))
+                    }
+                });
+                (*day, items.collect())
+            })
+            .collect()
+    }
+
+    /// Across Paris's spring-forward gap, 02:00 and 03:00 profiles share an instant: both show
+    /// their slot, and the first profile's holds the card.
+    #[test]
+    fn profiles_sharing_an_instant_each_show_their_slot() {
+        let config = Config {
+            schedule: toml::from_str(
+                "timezone = 'Europe/Paris'\n\
+                 [[profiles]]\nname = 'early'\nday = 'sunday'\nhour = 2\n\
+                 [[profiles]]\nname = 'late'\nday = 'sunday'\nhour = 3",
+            )
+            .unwrap(),
+            ..Config::default()
+        };
+        let shared = utc(2026, 3, 29, 1, 0); // 03:00 CEST, the first instant after the gap
+        let rows = [row(1, Some(shared), true)];
+        let events = timeline(&rows).unwrap();
+        let now = utc(2026, 3, 28, 12, 0);
+        let board = board(&rows, &events, &config, &Default::default(), now).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let slots = board.days[&day]
+            .iter()
+            .map(|item| match item {
+                Item::Slot {
+                    at,
+                    profile,
+                    cards,
+                    free,
+                } => (*at, profile.as_str(), cards.len(), *free),
+                Item::Card(_) => panic!("the card is in a slot"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots, [(shared, "early", 1, 1), (shared, "late", 0, 2)]);
+    }
+
+    /// Slots hold the cards at their exact instant, reserved (locked or held) first in stored
+    /// order, all of them over capacity; a custom time, a past slot time and undated rows stay
+    /// out, and every upcoming slot shows its free places.
+    #[test]
+    fn board_places_slot_cards_in_scheduler_order_with_free_places_and_a_strip() {
+        let mut config = Config::default();
+        config.schedule.insert("timezone".into(), "UTC".into());
+        let now = utc(2026, 1, 5, 12, 0); // a Monday; `default` is Tuesday 20:00, two places
+        let slot = utc(2026, 1, 6, 20, 0);
+        let rows = [
+            row(1, Some(slot), false),
+            row(2, Some(slot), true),
+            row(3, Some(slot), false),
+            row(4, Some(utc(2026, 1, 6, 15, 30)), true),
+            row(5, Some(utc(2026, 1, 13, 20, 0)), false),
+            row(6, Some(utc(2025, 12, 30, 20, 0)), true),
+            row(7, None, false),
+            row(8, None, true),
+        ];
+        let events = timeline(&rows).unwrap();
+        let held = std::collections::HashSet::from(["row-3".to_owned()]);
+        let board = board(&rows, &events, &config, &held, now).unwrap();
+        let date = |d| NaiveDate::from_ymd_opt(2026, 1, d).unwrap();
+        let shown = days(&board);
+        assert_eq!(
+            shown[..4],
+            [
+                (
+                    NaiveDate::from_ymd_opt(2025, 12, 30).unwrap(),
+                    vec!["20:00 row-6".to_owned()]
+                ),
+                (
+                    date(6),
+                    vec![
+                        "15:30 row-4".into(),
+                        "20:00 default [row-2 row-3 row-1] +0".into()
+                    ]
+                ),
+                (date(13), vec!["20:00 default [row-5] +1".into()]),
+                (date(20), vec!["20:00 default [] +2".into()]),
+            ]
+        );
+        assert_eq!(
+            shown.len(),
+            1 + 52,
+            "the past day, then every upcoming slot's"
+        );
+        let strip = board
+            .strip
+            .iter()
+            .map(|row| &row["uuid"])
+            .collect::<Vec<_>>();
+        assert_eq!(strip, ["row-7", "row-8"]);
+        let on_board = board.days.values().flatten().flat_map(Item::cards);
+        assert!(on_board.count() == 6 && events.iter().all(|e| !strip.contains(&&json!(e.uuid))));
     }
 }
