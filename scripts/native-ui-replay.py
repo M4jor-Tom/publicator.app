@@ -2038,7 +2038,7 @@ def paired(img, palette, minimum, pair=BOARD[:2]):
     return a and b and abs(a[1] - b[1]) <= 2 and b[0] >= a[0] + a[2] and min(a[2], b[2]) >= minimum
 
 
-def stacked(img, palette, pair):
+def stacked_pair(img, palette, pair):
     """The pair's thumbnails one above the other, in that order, in one column."""
     found = thumbs(img, palette)
     a, b = found.get(pair[0]), found.get(pair[1])
@@ -2080,7 +2080,7 @@ def calendar_board_layout_and_badges(ctx):
 
     app.resize(900, 900)
 
-    img = app.look(lambda img: stacked(img, palette, BOARD[:2]) and img,
+    img = app.look(lambda img: stacked_pair(img, palette, BOARD[:2]) and img,
                    "the day's cards stacked in a 900 px window")
     img.save(ctx.root / "narrow.png")
     check(app.json_path.read_bytes() == before, "viewing the board changed publications.json")
@@ -2261,7 +2261,7 @@ def calendar_slots_places_and_range(ctx):
 
     app.resize(900, 900)
     img = reveal(app, palette, FULL, "the full slot at 900 px")
-    check(stacked(img, palette, FULL), f"the full slot does not stack at 900 px: {thumbs(img, palette)}")
+    check(stacked_pair(img, palette, FULL), f"the full slot does not stack at 900 px: {thumbs(img, palette)}")
     img.save(ctx.root / "narrow.png")
     check(app.json_path.read_bytes() == before, "viewing the slots changed publications.json")
     close_and_wait(app)
