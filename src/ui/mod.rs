@@ -105,13 +105,37 @@ fn publish_keyboard_event(
     if !modifiers.is_empty() {
         return None;
     }
+    keyboard_message(key)
+}
+
+fn keyboard_message(key: Named) -> Option<Message> {
     match key {
         Named::F6 => Some(Message::PublishKeyboardToggle),
         Named::Tab => Some(Message::PublishKeyboardNext { reverse: false }),
         Named::Space => Some(Message::PublishKeyboardToggleCell),
+        Named::Enter => Some(Message::PublishKeyboardEnter),
         Named::Escape => Some(Message::PublishKeyboardExit),
         _ => None,
     }
+}
+
+/// The item after `focus` in `items` (before it when `reverse`), wrapping; the first (last)
+/// without a focus, and none when `items` is empty.
+fn next_focus<T: Clone + PartialEq>(items: &[T], focus: Option<&T>, reverse: bool) -> Option<T> {
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    let next = match (
+        focus.and_then(|f| items.iter().position(|item| item == f)),
+        reverse,
+    ) {
+        (Some(index), false) => (index + 1) % len,
+        (Some(index), true) => (index + len - 1) % len,
+        (None, false) => 0,
+        (None, true) => len - 1,
+    };
+    Some(items[next].clone())
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +343,8 @@ pub enum Message {
         reverse: bool,
     },
     PublishKeyboardToggleCell,
+    /// Enter: opens the focused Calendar card.
+    PublishKeyboardEnter,
     PublishKeyboardExit,
     OptionPriceChanged {
         uuid: String,
@@ -368,7 +394,8 @@ pub enum Message {
         uuid: String,
         result: Result<PathBuf, String>,
     },
-    ToggleCalendarEvent(String),
+    /// Select a Calendar card and show its panel; `None` closes the panel.
+    SelectCalendarCard(Option<String>),
     /// Show or hide a Pick card's prompt text (collapsed by default).
     TogglePickPrompt(PathBuf),
     UrlOpened {
@@ -474,7 +501,10 @@ pub struct App {
     /// (`artwork::preview_source`).
     calendar_artwork: HashMap<String, Result<(PathBuf, String), String>>,
     calendar_previews: HashMap<String, Option<Result<PathBuf, String>>>,
-    calendar_expanded: HashSet<String>,
+    /// The publication whose Calendar panel is open.
+    calendar_selected: Option<String>,
+    /// The Calendar card the keyboard focus outlines.
+    calendar_focus: Option<String>,
     /// The data directory's basename index, walked at most once per load (`artwork_index`).
     artwork_index: Arc<OnceLock<Result<BasenameIndex, String>>>,
     url_opener: fn(&str) -> Result<(), String>,
@@ -577,7 +607,8 @@ impl App {
             calendar_error: None,
             calendar_artwork: HashMap::new(),
             calendar_previews: HashMap::new(),
-            calendar_expanded: HashSet::new(),
+            calendar_selected: None,
+            calendar_focus: None,
             artwork_index: Default::default(),
             url_opener,
         };
@@ -851,6 +882,7 @@ impl App {
             Message::PublishKeyboardToggle
             | Message::PublishKeyboardNext { .. }
             | Message::PublishKeyboardToggleCell
+            | Message::PublishKeyboardEnter
             | Message::PublishKeyboardExit => self.update_keyboard(message),
             Message::SelectSource(..)
             | Message::SelectModel(..)
@@ -923,7 +955,7 @@ impl App {
             | Message::RowPreviewFinished { .. }
             | Message::CalendarPrepared(..)
             | Message::CalendarPreviewFinished { .. }
-            | Message::ToggleCalendarEvent(..)
+            | Message::SelectCalendarCard(..)
             | Message::OpenViewer { .. }
             | Message::CloseViewer
             | Message::ViewerWheel
@@ -959,6 +991,7 @@ impl App {
             | Message::PublishKeyboardToggle
             | Message::PublishKeyboardNext { .. }
             | Message::PublishKeyboardToggleCell
+            | Message::PublishKeyboardEnter
             | Message::PublishKeyboardExit
             | Message::SelectSource(..)
             | Message::SelectModel(..)
@@ -1086,12 +1119,16 @@ impl App {
         if self.viewer.is_some() {
             return Task::none();
         }
+        if self.active_tab == Tab::Calendar {
+            return self.update_calendar_keyboard(message);
+        }
         match message {
             Message::PublishKeyboardToggle => return self.on_publish_keyboard_toggle(),
             Message::PublishKeyboardNext { reverse } => {
                 return self.on_publish_keyboard_next(reverse);
             }
             Message::PublishKeyboardToggleCell => return self.on_publish_keyboard_toggle_cell(),
+            Message::PublishKeyboardEnter => {}
             Message::PublishKeyboardExit => {
                 self.publish_keyboard_mode = false;
                 self.publish_keyboard_focus = None;
@@ -1099,6 +1136,26 @@ impl App {
             _ => unreachable!("message routed to keyboard handler"),
         }
         Task::none()
+    }
+
+    /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
+    /// focused card's panel and Escape closes it.
+    fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::PublishKeyboardNext { reverse } => {
+                let cards = calendar::card_order(self.publications.as_deref().unwrap_or_default());
+                self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
+                Task::none()
+            }
+            Message::PublishKeyboardToggleCell | Message::PublishKeyboardEnter => {
+                match self.calendar_focus.clone() {
+                    Some(uuid) => self.update(Message::SelectCalendarCard(Some(uuid))),
+                    None => Task::none(),
+                }
+            }
+            Message::PublishKeyboardExit => self.update(Message::SelectCalendarCard(None)),
+            _ => Task::none(),
+        }
     }
 
     fn select_source(&mut self, source: Source) -> Task<Message> {
@@ -1354,8 +1411,12 @@ impl App {
             return Task::none();
         }
         self.shown_previews.insert(key);
-        // Each loader takes only its own keys: candidate paths or row UUIDs.
-        Task::batch([pick::preview_tasks(self), describe::preview_tasks(self)])
+        // Each loader takes only its own keys: candidate paths, row UUIDs or Calendar cards.
+        Task::batch([
+            pick::preview_tasks(self),
+            describe::preview_tasks(self),
+            calendar::preview_tasks(self),
+        ])
     }
 
     fn update_viewer(&mut self, message: Message) -> Task<Message> {
@@ -1426,8 +1487,8 @@ impl App {
                 self.calendar_previews.insert(uuid, Some(result));
                 return calendar::preview_tasks(self);
             }
-            Message::ToggleCalendarEvent(key) => {
-                toggle(&mut self.calendar_expanded, key);
+            Message::SelectCalendarCard(uuid) => {
+                self.calendar_selected = uuid;
                 return calendar::preview_tasks(self);
             }
             // Each finished preview frees a slot: keep filling the on-screen placeholders.
@@ -1592,6 +1653,18 @@ impl App {
             }
         }
         self.publications = Some(rows);
+        // The Calendar panel and focus follow their publication through a reload.
+        for kept in [&mut self.calendar_selected, &mut self.calendar_focus] {
+            if kept.as_deref().is_some_and(|uuid| {
+                !self
+                    .publications
+                    .iter()
+                    .flatten()
+                    .any(|row| row.get("uuid").and_then(Value::as_str) == Some(uuid))
+            }) {
+                *kept = None;
+            }
+        }
         self.refresh_keyboard_publish_focus();
         self.load_error = None;
         self.search_authorized = true;
@@ -1666,21 +1739,8 @@ impl App {
             return Task::none();
         }
         let cells = self.keyboard_publish_cells();
-        if cells.is_empty() {
-            self.publish_keyboard_focus = None;
-            return Task::none();
-        }
-        let current = self
-            .publish_keyboard_focus
-            .as_ref()
-            .and_then(|focus| cells.iter().position(|cell| cell == focus));
-        let next = match (current, reverse) {
-            (Some(index), false) => (index + 1) % cells.len(),
-            (Some(index), true) => (index + cells.len() - 1) % cells.len(),
-            (None, false) => 0,
-            (None, true) => cells.len() - 1,
-        };
-        self.publish_keyboard_focus = Some(cells[next].clone());
+        self.publish_keyboard_focus =
+            next_focus(&cells, self.publish_keyboard_focus.as_ref(), reverse);
         Task::none()
     }
 
@@ -1694,7 +1754,8 @@ impl App {
         let Some(row) = self.publication(&uuid) else {
             return Task::none();
         };
-        let publish::Delivery::Pending(pending) = publish::delivery(row, platform) else {
+        let config = self.application.store().config();
+        let publish::Delivery::Pending(pending) = publish::delivery(config, row, platform) else {
             return Task::none();
         };
         self.change_platform_selection(Some(uuid), platform.to_owned(), pending.is_none())
@@ -2000,7 +2061,7 @@ impl App {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .any(publish::checked_deviantart)
+            .any(|row| publish::checked_deviantart(self.application.store().config(), row))
         {
             Some("No pending registered deliveries selected")
         } else {
@@ -2363,6 +2424,14 @@ impl App {
         } else {
             Tab::Publish
         };
+        if target == Tab::Publish
+            && !workflow::listed_in_publish(self.application.store().config(), row)
+        {
+            self.result = Some(format!(
+                "Not listed in Publish: {uuid} is dated before every platform's start date"
+            ));
+            return Task::none();
+        }
         self.pending_jump = Some(uuid.clone());
         if self.any_dirty() {
             self.pending_navigation = Some(target);
@@ -2433,8 +2502,10 @@ impl App {
     }
 
     fn keyboard_publish_cells(&self) -> Vec<(String, &'static str)> {
+        let config = self.application.store().config();
         publish::ordered_rows(
             self.publications.as_deref().unwrap_or_default(),
+            config,
             self.revealed_publication(),
         )
         .into_iter()
@@ -2445,7 +2516,7 @@ impl App {
                 .filter(move |platform| {
                     !self.selection_locked(Some(uuid))
                         && matches!(
-                            publish::delivery(publication, platform),
+                            publish::delivery(config, publication, platform),
                             publish::Delivery::Pending(_)
                         )
                 })
@@ -2458,7 +2529,7 @@ impl App {
         self.selection_locked(Some(uuid))
             || !self.publication(uuid).is_some_and(|row| {
                 matches!(
-                    publish::delivery(row, "deviantart"),
+                    publish::delivery(self.application.store().config(), row, "deviantart"),
                     publish::Delivery::Pending(Some(_))
                 )
             })
@@ -2610,10 +2681,14 @@ impl App {
             return Task::none();
         }
         let rows = self.publications.as_deref().unwrap_or_default();
-        self.publish_skips = rows.iter().filter_map(publish::skip_line).collect();
+        let config = self.application.store().config();
+        self.publish_skips = rows
+            .iter()
+            .filter_map(|row| publish::skip_line(config, row))
+            .collect();
         let cells: Vec<_> = rows
             .iter()
-            .filter(|row| pending_deviantart(row))
+            .filter(|row| pending_deviantart(config, row))
             .filter_map(|row| {
                 Some(PublishCell {
                     uuid: row["uuid"].as_str()?.to_owned(),
@@ -2920,10 +2995,6 @@ impl App {
         )
     }
 
-    fn publication_exists(&self, uuid: &str) -> bool {
-        self.publication(uuid).is_some()
-    }
-
     fn publication(&self, uuid: &str) -> Option<&Value> {
         self.publications
             .as_ref()?
@@ -2944,19 +3015,25 @@ impl App {
         ])
     }
 
-    fn loaded_view(&self, rows: &[Value]) -> Element<'_, Message> {
-        let count = |tab| match tab {
+    /// The count a tab's label shows, if any.
+    fn tab_count(&self, rows: &[Value], tab: Tab) -> Option<usize> {
+        match tab {
             Tab::Pick => Some(self.candidates.len()),
             Tab::Schedule => Some(schedule::ordered_rows(rows, None).len()),
             Tab::Describe => Some(describe::ordered_rows(rows, &[], None).len()),
-            Tab::Publish => Some(rows.len()),
+            Tab::Publish => {
+                Some(publish::ordered_rows(rows, self.application.store().config(), None).len())
+            }
             Tab::Calendar => None,
-        };
+        }
+    }
+
+    fn loaded_view(&self, rows: &[Value]) -> Element<'_, Message> {
         let mut header = row![text("Publish next").font(style::BOLD)]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         for (tab, label) in Tab::ALL {
-            let label = match count(tab) {
+            let label = match self.tab_count(rows, tab) {
                 Some(n) => format!("{label} ({n})"),
                 None => label.to_owned(),
             };
@@ -3449,7 +3526,7 @@ mod tests {
     }
 
     #[test]
-    fn calendar_renders_a_shared_prompt_for_each_apparition_event() {
+    fn calendar_panel_renders_the_prompt_its_apparitions_share() {
         use crate::prompts::PromptVersion;
 
         let (mut app, _root) = app();
@@ -3472,11 +3549,15 @@ mod tests {
                 {"platformName":"pixiv","state":"published_or_scheduled"}
             ]
         });
-        let events = crate::calendar::timeline(&[publication]).unwrap();
+        let rows = [publication];
+        let events = crate::calendar::timeline(&rows).unwrap();
         assert_eq!(events.len(), 2);
-        for event in &events {
-            assert!(calendar::event_prompt_view(&app, event).is_some());
-        }
+        assert_eq!(
+            calendar::cards(&rows, &events).len(),
+            1,
+            "one card for both"
+        );
+        assert!(calendar::prompt_view(&app, &rows[0]).is_some());
     }
 
     /// A reload drops candidates it shows were picked (now referenced) or deleted, so the
@@ -4225,11 +4306,17 @@ done
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("art.png"), "not the recorded content").unwrap();
         let mut app = loaded_offline_app(root.path(), &[calendar_row(1, "art.png")]).await;
-        let _ = app.update(Message::ToggleCalendarEvent(format!("{}:0", uuid(1))));
-        let mut old_preview = Vec::new();
         for message in run_task(app.update(Message::Navigate(Tab::Calendar))).await {
-            old_preview.extend(run_task(app.update(message)).await);
+            assert!(
+                run_task(app.update(message)).await.is_empty(),
+                "no card shown yet"
+            );
         }
+        let old_preview = run_task(app.update(Message::PreviewShown {
+            key: calendar::preview_key(&uuid(1)),
+            shown: true,
+        }))
+        .await;
         assert!(matches!(
             old_preview[..],
             [Message::CalendarPreviewFinished { .. }]
@@ -4302,8 +4389,8 @@ done
     async fn calendar_week_cells_share_the_tallest_day_height() {
         use iced::{Color, Size};
         use iced_runtime::core::{Layout, layout::Limits, renderer, widget::Tree};
-        let (mut app, _root) = app();
-        // Six events on Friday 3 November 2023, in the week after two blank cells.
+        let (app, _root) = app();
+        // Six cards on Friday 3 November 2023, in the week after two blank cells.
         let rows = (1..=6)
             .map(|n| {
                 let mut row = calendar_row(n, "art.png");
@@ -4312,9 +4399,9 @@ done
             })
             .collect::<Vec<_>>();
         let events = crate::calendar::timeline(&rows).unwrap();
-        app.publications = Some(rows);
+        let cards = calendar::cards(&rows, &events);
         let month = chrono::NaiveDate::from_ymd_opt(2023, 11, 1).unwrap();
-        let mut view = calendar::month_view(&app, &events, month, None, 0, chrono_tz::UTC);
+        let mut view = calendar::month_view(&app, &cards, month, None, 0, chrono_tz::UTC);
         let mut renderer = <iced::Renderer as renderer::Headless>::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),
@@ -4352,7 +4439,7 @@ done
             .iter()
             .map(|week| week.bounds().height)
             .collect::<Vec<_>>();
-        assert!(heights[0] > 100.0, "the six-event week grows: {heights:?}");
+        assert!(heights[0] > 100.0, "the six-card week grows: {heights:?}");
         assert!(heights[1..].iter().all(|&h| h == 78.0), "{heights:?}");
         for (index, week) in weeks.iter().enumerate() {
             let bounds = week.bounds();
@@ -4396,5 +4483,357 @@ done
             app.prompt_matches.is_empty(),
             "Refresh resolves prompts again"
         );
+    }
+
+    /// 2026-12-01T00:00:00 Europe/Paris.
+    const INCLUSION_START: i64 = 1_796_079_600;
+
+    /// An app over `rows`, publish status loaded, whose DeviantArt and SubscribeStar
+    /// `inclusion_start_date` is `INCLUSION_START` where asked.
+    fn start_date_app(
+        rows: &[Value],
+        deviantart: bool,
+        subscribestar: bool,
+    ) -> (App, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let start = |set: bool| set.then_some(INCLUSION_START);
+        let config = Config {
+            deviantart_inclusion_start: start(deviantart),
+            subscribestar: Some(crate::config::SubscribeStarConfig {
+                base_url: "https://example.test".into(),
+                tiers: vec![],
+                tags: vec![],
+                profile_tiers: Default::default(),
+                inclusion_start: start(subscribestar),
+            }),
+            ..Config::default()
+        };
+        let (mut app, _task) = offline_app(root.path(), rows, config);
+        app.publications = Some(rows.to_vec());
+        app.publish_locks = Some(HashSet::new());
+        (app, root)
+    }
+
+    fn planned_row(n: u64, at: i64, apparitions: Value) -> Value {
+        serde_json::json!({
+            "uuid": uuid(n), "title": "Title", "description": "Description",
+            "submissionTimestamp": at, "apparitionTimestampIfDifferentThanSubmission": at,
+            "files": [], "apparitions": apparitions,
+        })
+    }
+
+    /// The issue's rows: sent to DeviantArt on 24 November 2026, and planned for 8 December.
+    fn november_and_december() -> [Value; 2] {
+        [
+            planned_row(
+                1,
+                1_795_546_800,
+                serde_json::json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/november"}]),
+            ),
+            planned_row(
+                2,
+                1_796_756_400,
+                serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn publish_lists_and_counts_only_rows_a_platform_is_owed() {
+        let rows = november_and_december();
+        let [november, december] = &rows;
+        let december_cells = [(uuid(2), "deviantart"), (uuid(2), "subscribestar")];
+
+        // Both platforms start on 1 December.
+        let (app, _root) = start_date_app(&rows, true, true);
+        let config = app.application.store().config();
+        assert_eq!(publish::ordered_rows(&rows, config, None), [december]);
+        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(1));
+        let timeline = crate::calendar::timeline(&rows).unwrap();
+        assert!(timeline.iter().any(|event| event.uuid == uuid(1)));
+        assert_eq!(app.keyboard_publish_cells(), december_cells);
+
+        // Only SubscribeStar starts on 1 December.
+        let (app, _root) = start_date_app(&rows, false, true);
+        let config = app.application.store().config();
+        assert_eq!(
+            publish::ordered_rows(&rows, config, None),
+            [november, december]
+        );
+        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(2));
+        assert_eq!(publish::status_line(&app, november), "DA: sent");
+        assert_eq!(app.keyboard_publish_cells(), december_cells);
+        let _: Element<'_, Message> = publish::view(&app);
+    }
+
+    #[test]
+    fn a_pending_cell_before_the_start_has_no_status_keyboard_stop_or_header_vote() {
+        let early = planned_row(
+            1,
+            INCLUSION_START - 1,
+            serde_json::json!([{"platformName":"subscribestar","state":"unpublished"}]),
+        );
+        let rows = [early];
+        let (app, _root) = start_date_app(&rows, false, true);
+        assert_eq!(publish::status_line(&app, &rows[0]), "No platform selected");
+        assert_eq!(app.keyboard_publish_cells(), [(uuid(1), "deviantart")]);
+        let listed = publish::ordered_rows(&rows, app.application.store().config(), None);
+        assert!(publish::column_selections(&app, &listed, "subscribestar").is_empty());
+        assert_eq!(
+            publish::column_selections(&app, &listed, "deviantart"),
+            [false]
+        );
+        let _: Element<'_, Message> = publish::view(&app);
+    }
+
+    #[test]
+    fn a_checked_deviantart_cell_before_the_start_neither_enables_publish_nor_skips() {
+        let mut early = planned_row(
+            1,
+            INCLUSION_START - 1,
+            serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]),
+        );
+        early["title"] = serde_json::json!("");
+        let (mut app, _root) = start_date_app(std::slice::from_ref(&early), true, false);
+        assert_eq!(
+            publish::skip_line(&Config::default(), &early).as_deref(),
+            Some("00000000-0000-4000-8000-000000000001 — skipped: no title")
+        );
+        assert_eq!(
+            publish::skip_line(app.application.store().config(), &early),
+            None
+        );
+        let refusal = Some("No pending registered deliveries selected");
+        assert_eq!(app.publish_admission_error(), refusal);
+        let task = app.update(Message::PublishSelected);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.publish_skips().is_empty());
+        assert!(!app.publish_active);
+        assert_eq!(app.publish_result.as_deref(), refusal);
+    }
+
+    #[test]
+    fn calendar_jump_to_a_publication_before_every_start_stays_on_calendar() {
+        let rows = november_and_december();
+        let (mut app, _root) = start_date_app(&rows, true, true);
+        app.active_tab = Tab::Calendar;
+        let _ = app.update(Message::JumpToPublication(uuid(1)));
+        assert_eq!(app.current_tab(), Tab::Calendar);
+        let message = app.status_message().unwrap();
+        assert!(
+            message.contains("before every platform's start date"),
+            "{message}"
+        );
+        let _ = app.update(Message::JumpToPublication(uuid(2)));
+        assert_eq!(app.current_tab(), Tab::Publish);
+    }
+
+    /// Every Calendar badge: description, each platform's Publish status or "off" in Publish
+    /// order, nothing for a platform not owed an unsent entry, and the lock.
+    #[test]
+    fn calendar_badges_cover_every_state_in_publish_order() {
+        use calendar::Tone::{Accent, Bad, Good, Muted, Warn};
+        let at = INCLUSION_START + 86_400;
+        let pending_da = serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
+        let mut incomplete = planned_row(2, at, pending_da.clone());
+        incomplete["title"] = "".into();
+        let mixed = serde_json::json!([
+            {"platformName":"historical-platform","state":"unpublished"},
+            {"platformName":"pixiv","state":"published_or_scheduled"},
+            {"platformName":"subscribestar","state":"unpublished"},
+            {"platformName":"deviantart","state":"published_or_scheduled"},
+        ]);
+        let mut manual = planned_row(6, at, serde_json::json!([]));
+        manual["scheduleIsManual"] = true.into();
+        let early = serde_json::json!([
+            {"platformName":"deviantart","state":"unpublished"},
+            {"platformName":"subscribestar","state":"published_or_scheduled"},
+        ]);
+        let rows = [
+            planned_row(1, at, pending_da.clone()),
+            incomplete,
+            planned_row(3, at, mixed),
+            planned_row(4, at, pending_da.clone()),
+            planned_row(5, at, pending_da),
+            manual,
+            planned_row(7, INCLUSION_START - 1, early),
+            planned_row(8, INCLUSION_START - 1, serde_json::json!([])),
+        ];
+        let (mut app, _root) = start_date_app(&rows, true, true);
+        for (n, state) in [
+            (4, PublishCellState::SafeFailed),
+            (5, PublishCellState::Unknown),
+        ] {
+            let cell = PublishCell {
+                uuid: uuid(n),
+                platform: "deviantart".into(),
+            };
+            let outcome = PublishCellOutcome {
+                cell: cell.clone(),
+                state,
+                detail: None,
+            };
+            app.publish_outcomes.insert(cell, outcome);
+        }
+        let badges = |row| calendar::badges(&app, row);
+        let texts = |row| badges(row).into_iter().map(|b| b.text).collect::<Vec<_>>();
+        let tones = |row| badges(row).into_iter().map(|b| b.tone).collect::<Vec<_>>();
+        assert_eq!(texts(&rows[0]), ["D+", "DA*", "SSo"]);
+        assert_eq!(tones(&rows[0]), [Good, Accent, Muted]);
+        assert_eq!(texts(&rows[1]), ["D-", "DA!", "SSo"]);
+        assert_eq!(tones(&rows[1]), [Bad, Warn, Muted]);
+        assert_eq!(texts(&rows[2]), ["D+", "DA+", "SS*", "HI*", "PX+", "lock"]);
+        assert_eq!(tones(&rows[2]), [Good, Good, Accent, Accent, Good, Muted]);
+        assert_eq!(texts(&rows[3]), ["D+", "DAx", "SSo"]);
+        assert_eq!(texts(&rows[4]), ["D+", "DA?", "SSo"]);
+        assert_eq!(tones(&rows[3])[1], Bad);
+        assert_eq!(tones(&rows[4])[1], Bad);
+        assert_eq!(texts(&rows[5]), ["D+", "DAo", "SSo", "lock"]);
+        assert_eq!(
+            texts(&rows[6]),
+            ["D+", "SS+", "lock"],
+            "sent shows; unsent not owed does not"
+        );
+        assert_eq!(
+            texts(&rows[7]),
+            ["D+"],
+            "no off badge for a platform not owed"
+        );
+        // The Publish tab's text for the same rows is unchanged.
+        let lines = rows
+            .iter()
+            .map(|row| publish::status_line(&app, row))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "DA: ready",
+                "DA: incomplete",
+                "DA: sent · SubscribeStar: ready · historical-platform: ready · pixiv: sent",
+                "DA: failed",
+                "DA: unknown",
+                "No platform selected",
+                "SubscribeStar: sent",
+                "No platform selected",
+            ]
+        );
+    }
+
+    /// Calendar thumbnails start only for shown Calendar keys, at most 4 at once, and each one
+    /// finishing starts the next shown one; the Describe loader never takes a Calendar key.
+    #[test]
+    fn calendar_previews_load_only_shown_cards_four_at_a_time() {
+        let (mut app, root) = app();
+        app.publications = Some((1..=7).map(|n| calendar_row(n, "art.png")).collect());
+        for n in 1..=7 {
+            let art = (root.path().join("art.png"), "0".repeat(128));
+            app.calendar_artwork.insert(uuid(n), Ok(art));
+        }
+        app.active_tab = Tab::Calendar;
+        for n in 1..=6 {
+            let key = calendar::preview_key(&uuid(n));
+            let _ = app.update(Message::PreviewShown { key, shown: true });
+        }
+        let started = |app: &App| {
+            let mut ids = app.calendar_previews.keys().cloned().collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        let in_flight = |app: &App| {
+            app.calendar_previews
+                .values()
+                .filter(|p| p.is_none())
+                .count()
+        };
+        assert_eq!(started(&app), (1..=4).map(uuid).collect::<Vec<_>>());
+        assert!(
+            app.row_previews.is_empty(),
+            "Describe ignores Calendar keys"
+        );
+        for n in 1..=2 {
+            let _ = app.update(Message::CalendarPreviewFinished {
+                generation: app.load_generation,
+                uuid: uuid(n),
+                result: Err("finished".into()),
+            });
+            assert_eq!(in_flight(&app), 4);
+        }
+        assert_eq!(started(&app), (1..=6).map(uuid).collect::<Vec<_>>());
+        let _ = app.update(Message::CalendarPreviewFinished {
+            generation: app.load_generation,
+            uuid: uuid(3),
+            result: Err("finished".into()),
+        });
+        assert_eq!(in_flight(&app), 3, "the unshown card never loads");
+        assert!(app.row_previews.is_empty());
+    }
+
+    /// Escape closes the viewer opened from the panel, then the panel; Close closes it too.
+    #[test]
+    fn calendar_escape_closes_the_viewer_before_the_panel() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "art.png")]);
+        app.active_tab = Tab::Calendar;
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        assert_eq!(app.calendar_selected, Some(uuid(1)));
+        let _ = app.update(Message::OpenViewer {
+            path: "/art/a.png".into(),
+            publication: Some(uuid(1)),
+        });
+        // The listener is off while the viewer is open: a stray Escape changes nothing.
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert!(app.viewer.is_some());
+        let _ = app.update(Message::ViewerKey(Named::Escape, Modifiers::NONE, 760.0));
+        assert!(app.viewer.is_none());
+        assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert_eq!(app.calendar_selected, None);
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        let _ = app.update(Message::SelectCalendarCard(None));
+        assert_eq!(app.calendar_selected, None, "Close");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_selection_survives_a_refresh_only_while_its_publication_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let rows = [calendar_row(1, "a.png"), calendar_row(2, "b.png")];
+        let mut app = loaded_offline_app(root.path(), &rows).await;
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        send(&mut app, Message::Refresh).await;
+        assert_eq!(app.calendar_selected, Some(uuid(1)));
+        replace_rows(&app, vec![calendar_row(2, "b.png")]);
+        send(&mut app, Message::Refresh).await;
+        assert_eq!(app.calendar_selected, None);
+    }
+
+    /// On the Calendar, Tab and Shift+Tab move the card focus in board order and Enter opens
+    /// the focused card's panel.
+    #[test]
+    fn calendar_tab_moves_card_focus_in_board_order_and_enter_opens_it() {
+        let window = iced::window::Id::unique();
+        assert!(matches!(
+            publish_keyboard_event(
+                key_event(Named::Enter, iced::keyboard::Modifiers::NONE),
+                iced::event::Status::Ignored,
+                window,
+            ),
+            Some(Message::PublishKeyboardEnter)
+        ));
+        let (mut app, _root) = app();
+        let mut later = calendar_row(1, "a.png");
+        later["submissionTimestamp"] = 1_700_100_000.into();
+        app.publications = Some(vec![later, calendar_row(2, "b.png")]);
+        app.active_tab = Tab::Calendar;
+        let mut focus = |reverse| {
+            let _ = app.update(Message::PublishKeyboardNext { reverse });
+            app.calendar_focus.clone().unwrap()
+        };
+        assert_eq!(
+            [focus(false), focus(false), focus(false), focus(true)],
+            [uuid(2), uuid(1), uuid(2), uuid(1)]
+        );
+        let _ = app.update(Message::PublishKeyboardEnter);
+        assert_eq!(app.calendar_selected, Some(uuid(1)));
+        assert!(!app.publish_keyboard_mode);
     }
 }

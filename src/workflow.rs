@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     error::{Error, Result},
     images::{Candidate, file_sha512, published_file_fields},
-    model::{RECORDED_SHA512_KEYS, has_delivery_success, validate_metadata},
+    model::{RECORDED_SHA512_KEYS, effective_schedule, has_delivery_success, validate_metadata},
     publish_journal::{PublishJournal, publisher_lock},
     scheduling::{
         MoveTarget, move_publication, position_of, profiles, repack, resolve_wall_clock,
@@ -15,6 +15,29 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub const SELECTION_PLATFORMS: [&str; 2] = ["deviantart", "subscribestar"];
+
+/// Whether `platform` is owed the publication: it has no `inclusion_start_date`, the row has
+/// no date, or the row's date (planned, else picked) is at or after that start.
+pub fn owed(config: &Config, row: &Value, platform: &str) -> bool {
+    let start = match platform {
+        "deviantart" => config.deviantart_inclusion_start,
+        "subscribestar" => config
+            .subscribestar
+            .as_ref()
+            .and_then(|ss| ss.inclusion_start),
+        _ => None,
+    };
+    start
+        .zip(effective_schedule(row))
+        .is_none_or(|(start, date)| date >= start)
+}
+
+/// Whether the Publish tab lists the row: a selection platform is owed it.
+pub fn listed_in_publish(config: &Config, row: &Value) -> bool {
+    SELECTION_PLATFORMS
+        .into_iter()
+        .any(|platform| owed(config, row, platform))
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformOptions {
@@ -367,7 +390,8 @@ fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<(
     Ok(())
 }
 
-/// `uuid: None` changes one whole column, skipping protected rows and cells.
+/// `uuid: None` changes one whole column, skipping protected rows and cells and rows the
+/// platform is not owed.
 pub fn select(store: &Store, uuid: Option<&str>, platform: &str, selected: bool) -> Result<()> {
     if !SELECTION_PLATFORMS.contains(&platform) {
         return Err(Error::Validation(format!(
@@ -411,6 +435,15 @@ fn select_platform(
     explicit: bool,
     config: &Config,
 ) -> Result<()> {
+    if !owed(config, row, name) {
+        return if explicit {
+            Err(Error::InvalidState(format!(
+                "{name} is not owed a publication before its start date"
+            )))
+        } else {
+            Ok(())
+        };
+    }
     let existing = selected_index(row, name);
     if selected == existing.is_some() {
         return Ok(());

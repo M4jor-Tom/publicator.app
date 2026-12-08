@@ -1217,3 +1217,131 @@ fn delete_publication_removes_only_the_named_undelivered_entry() {
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["uuid"], common::id(2));
 }
+
+/// 2026-12-01T00:00:00 Europe/Paris, the default `[schedule].timezone`.
+const DEVIANTART_START: i64 = 1_796_079_600;
+
+/// `publication_batch` with `[deviantart].inclusion_start_date` at `DEVIANTART_START`: its
+/// sendable row 3 is planned a second before, row 4 at the start instant.
+fn publication_batch_with_start(root: &std::path::Path) -> Value {
+    publication_batch(root);
+    let path = root.join("publications.json");
+    let mut rows: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    rows[2]["apparitionTimestampIfDifferentThanSubmission"] = json!(DEVIANTART_START - 1);
+    rows[3]["apparitionTimestampIfDifferentThanSubmission"] = json!(DEVIANTART_START);
+    fs::write(&path, rows.to_string()).unwrap();
+    fs::write(
+        root.join("publicator.toml"),
+        "tags='tags.txt'\n[deviantart]\ninclusion_start_date = 2026-12-01T00:00:00\n",
+    )
+    .unwrap();
+    rows[2].clone()
+}
+
+#[test]
+fn da_publish_never_sends_a_row_dated_before_the_deviantart_start() {
+    use common::id;
+    for (selection, expected) in [
+        (vec![], vec![id(4)]),
+        (vec!["--all"], vec![id(4)]),
+        (
+            vec!["--uuid", "00000000-0000-4000-8000-000000000003"],
+            vec![],
+        ),
+        (
+            vec!["--uuid", "00000000-0000-4000-8000-000000000004"],
+            vec![id(4)],
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        let early = publication_batch_with_start(root.path());
+        let (worker, calls) = logging_worker(root.path());
+        let skill = root.path().join("skill.md");
+        fs::write(&skill, "fixture").unwrap();
+        let mut args = vec!["da-publish", "--data-dir", root.path().to_str().unwrap()];
+        args.extend(selection.iter().copied());
+        let output = Command::new(env!("CARGO_BIN_EXE_publicator"))
+            .current_dir(root.path())
+            .env("PUBLICATOR_WORKER", &worker)
+            .env("PUBLICATOR_SKILL", &skill)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{selection:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let called = fs::read_to_string(calls)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.starts_with("--check-steps") && *line != "OPEN")
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(called, expected, "{selection:?}");
+        let rows: Value =
+            serde_json::from_slice(&fs::read(root.path().join("publications.json")).unwrap())
+                .unwrap();
+        assert_eq!(rows[2], early, "{selection:?}");
+        assert_eq!(rows[2]["apparitions"][0]["state"], "unpublished");
+    }
+}
+
+#[test]
+fn echo_first_skips_a_row_dated_before_the_deviantart_start() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("art.png"), b"recorded artwork bytes").unwrap();
+    let art = publicator::images::file_sha512(&root.path().join("art.png")).unwrap();
+    let pending = json!([{"platformName":"deviantart","state":"unpublished"}]);
+    let mut early = common::row(1);
+    early["title"] = json!("Early");
+    early["apparitionTimestampIfDifferentThanSubmission"] = json!(DEVIANTART_START - 1);
+    early["apparitions"] = pending.clone();
+    let mut owed = common::row(2);
+    owed["title"] = json!("Owed");
+    owed["files"] = json!([{"basename":"art.png","sha512sum":art}]);
+    owed["apparitionTimestampIfDifferentThanSubmission"] = json!(DEVIANTART_START);
+    owed["apparitions"] = pending;
+    fs::write(
+        root.path().join("publications.json"),
+        json!([early, owed]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("publicator.toml"),
+        "[deviantart]\ninclusion_start_date = 2026-12-01\n",
+    )
+    .unwrap();
+    let echo = cli(
+        root.path(),
+        &["echo-first", "--data-dir", root.path().to_str().unwrap()],
+    );
+    let stdout = String::from_utf8_lossy(&echo.stdout);
+    assert!(
+        echo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&echo.stderr)
+    );
+    assert!(stdout.lines().any(|line| line == "title: Owed"), "{stdout}");
+}
+
+#[test]
+fn validate_rejects_an_invalid_inclusion_start_date() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("publications.json"), "[]").unwrap();
+    fs::write(
+        root.path().join("publicator.toml"),
+        "[deviantart]\ninclusion_start_date = \"2026-12-01\"\n",
+    )
+    .unwrap();
+    let output = cli(
+        root.path(),
+        &["validate", "--data-dir", root.path().to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("[deviantart].inclusion_start_date"),
+        "{stderr}"
+    );
+}

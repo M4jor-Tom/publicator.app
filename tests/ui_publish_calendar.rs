@@ -1668,21 +1668,23 @@ async fn configured_prompt_archive_resolves_pick_and_calendar_off_thread_and_mis
     let _: iced::Element<'_, Message> = publicator::ui::calendar::view(&app);
 }
 
-/// `rows` loaded with each one's first Calendar event expanded, then the Calendar opened and
-/// settled; returns what opening it produced.
-async fn expanded_calendar(
+/// `rows` loaded, the Calendar opened with every card reported on screen, then settled;
+/// returns what opening it produced.
+async fn shown_calendar(
     f: &common::Fixture,
     rows: &[serde_json::Value],
 ) -> (App, common::ui::Effects) {
     f.write(serde_json::json!(rows));
     let (mut app, init) = offline_ui(f);
     common::ui::settle(&mut app, init).await;
+    let mut effects = common::ui::send(&mut app, Message::Navigate(Tab::Calendar)).await;
+    assert!(app.calendar_prepared());
     for row in rows {
         let uuid = row["uuid"].as_str().unwrap();
-        let _ = app.update(Message::ToggleCalendarEvent(format!("{uuid}:0")));
+        let key = format!("calendar:{uuid}");
+        let shown = common::ui::send(&mut app, Message::PreviewShown { key, shown: true }).await;
+        effects.messages.extend(shown.messages);
     }
-    let effects = common::ui::send(&mut app, Message::Navigate(Tab::Calendar)).await;
-    assert!(app.calendar_prepared());
     (app, effects)
 }
 
@@ -1694,7 +1696,7 @@ async fn calendar_rows_sharing_a_basename_get_their_own_artwork_and_preview() {
         publication["apparitions"] =
             serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
     }
-    let (app, effects) = expanded_calendar(&f, &rows).await;
+    let (app, effects) = shown_calendar(&f, &rows).await;
     for (n, (image, thumb)) in [1, 2].into_iter().zip(images.iter().zip(&expected)) {
         assert_eq!(
             app.calendar_art(&common::id(n)).map(|(path, _)| path),
@@ -1721,7 +1723,7 @@ async fn calendar_row_without_recorded_hash_shows_an_error_not_an_unverified_pre
     publication["files"][0] = serde_json::json!({"basename": "art.png"});
     publication["apparitions"] =
         serde_json::json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
-    let (app, effects) = expanded_calendar(&f, &[publication]).await;
+    let (app, effects) = shown_calendar(&f, &[publication]).await;
     assert!(effects.any(|message| matches!(message,
         Message::CalendarPrepared(_, Ok(prepared))
             if matches!(&prepared.artwork[&common::id(1)], Err(error) if error.contains("artwork hash is missing")))));

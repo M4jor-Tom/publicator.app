@@ -10,8 +10,10 @@ use git_fixture::{git, git_command};
 use chrono::{Datelike, TimeZone};
 use publicator::{
     application::Application,
-    config::{Config, Paths, PromptConfig, PromptGrammar},
+    config::{Config, Paths, PromptConfig, PromptGrammar, SubscribeStarConfig},
     metadata::{Endpoints, MetadataClient},
+    publish_journal::{PublishJournal, pending_approval},
+    publish_protocol::{PublishJob, ScheduleParts, WorkerEvent},
     publishing::Publisher,
     store::Store,
     ui::{self, UiOptions},
@@ -94,7 +96,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|calendar|calendar-plans|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -201,6 +203,36 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
         }
         _ => usage(),
     }
+}
+
+/// The issue's second example: only SubscribeStar starts on 2026-12-01T00:00:00 Europe/Paris.
+/// A row sent to DeviantArt on 24 November, one planned for 8 December, and one from 23
+/// November with an existing unsent SubscribeStar entry, which stays hidden.
+fn publish_start_date_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let planned = |mut row: Value, at: i64| {
+        row["apparitionTimestampIfDifferentThanSubmission"] = json!(at);
+        row
+    };
+    let mut early = pinned(row(32, [60, 30, 190], art));
+    early["apparitions"] = json!([{"platformName":"subscribestar","state":"unpublished"}]);
+    (
+        vec![
+            planned(delivered(30, [220, 180, 50], art), 1_795_546_800),
+            planned(pending(row(31, [100, 100, 220], art)), 1_796_756_400),
+            planned(early, 1_795_460_400),
+        ],
+        Config {
+            publicable: vec!["art".into()],
+            subscribestar: Some(SubscribeStarConfig {
+                base_url: "https://example.test".into(),
+                tiers: Vec::new(),
+                tags: Vec::new(),
+                profile_tiers: Default::default(),
+                inclusion_start: Some(1_796_079_600),
+            }),
+            ..Config::default()
+        },
+    )
 }
 
 fn initialize_prompt_archive(archive: &Path) {
@@ -509,8 +541,9 @@ fn calendar_plans_fixture(art: &Path) -> (Vec<Value>, Config) {
         {"platformName":"historical-pixiv","state":"unpublished"},
         {"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/confirmed"}
     ]);
+    let sent = json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/past"}]);
     let rows = [
-        ("Past deliveries", past, 12, mixed.clone()),
+        ("Past deliveries", past, 12, sent),
         ("Future plan", future, 11, json!([])),
         ("Future deliveries", future, 12, mixed),
     ]
@@ -538,6 +571,136 @@ fn calendar_plans_fixture(art: &Path) -> (Vec<Value>, Config) {
         .schedule
         .insert("timezone".into(), toml::Value::String(zone.to_string()));
     (rows, config)
+}
+
+/// The board rows whose DeviantArt attempt `seed_board_attempts` records as failed / unknown.
+const BOARD_FAILED: u64 = 5;
+const BOARD_UNKNOWN: u64 = 6;
+
+/// Every Calendar badge state on today's date, one card each, in this order: a row SubscribeStar
+/// is not owed (no SS badge), then ready (SS off), sent (DA, SS ready, Pixiv), incomplete without
+/// a lock, failed, unknown, and missing artwork. The first two are the day's side-by-side pair.
+fn calendar_board_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let zone = chrono_tz::Pacific::Kiritimati;
+    let today = chrono::Utc::now().with_timezone(&zone).date_naive();
+    let pending =
+        || json!({"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]});
+    let rows = [
+        ("not-owed", json!([pending(), {"platformName":"subscribestar","state":"unpublished"}])),
+        ("ready", json!([pending()])),
+        (
+            "sent",
+            json!([
+                {"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/board-sent"},
+                {"platformName":"subscribestar","state":"unpublished"},
+                {"platformName":"pixiv","state":"published_or_scheduled"}
+            ]),
+        ),
+        ("incomplete", json!([pending()])),
+        ("failed", json!([pending()])),
+        ("unknown", json!([pending()])),
+        (
+            "missing",
+            json!([{"platformName":"deviantart","state":"published_or_scheduled"}]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, apparitions))| {
+        let basename = format!("board-{index}-{name}.png");
+        let path = art.join(&basename);
+        if name != "missing" {
+            // fixture_color(0) is a near-black grey.
+            image(&path, fixture_color(index + 1));
+        }
+        let timestamp = fixture_timestamp(zone, today, 7 + index as u32, 0);
+        let title = format!("Board {name}");
+        let mut row = calendar_publication(
+            index as u64 + 1,
+            &title,
+            timestamp,
+            &basename,
+            (name != "missing").then_some(path.as_path()),
+            apparitions,
+        );
+        if name == "incomplete" {
+            row = blank(row);
+            row["scheduleIsManual"] = json!(false);
+        }
+        row
+    })
+    .collect();
+    let mut config = Config {
+        publicable: vec!["art".into()],
+        subscribestar: Some(SubscribeStarConfig {
+            base_url: "https://example.test".into(),
+            tiers: Vec::new(),
+            tags: Vec::new(),
+            profile_tiers: Default::default(),
+            // After the first row: SubscribeStar is owed every later one.
+            inclusion_start: Some(fixture_timestamp(zone, today, 7, 0) + 1800),
+        }),
+        ..Config::default()
+    };
+    config
+        .schedule
+        .insert("timezone".into(), toml::Value::String(zone.to_string()));
+    (rows, config)
+}
+
+/// Records a safe failure and an unknown outcome for two pending board rows through the
+/// durable journal's own API; no worker runs and nothing is sent.
+fn seed_board_attempts(store: &Store) {
+    let zone = chrono_tz::Pacific::Kiritimati;
+    let journal = PublishJournal::new(&store.paths().data_dir).unwrap();
+    for n in [BOARD_FAILED, BOARD_UNKNOWN] {
+        let uuid = format!("00000000-0000-4000-8000-{n:012}");
+        let attempt_id = format!("00000000-0000-4000-8000-{:012}", 900 + n);
+        let (approved, artwork) = pending_approval(store, &uuid).unwrap().unwrap();
+        let local = chrono::DateTime::from_timestamp(approved.schedule_epoch, 0)
+            .unwrap()
+            .with_timezone(&zone);
+        let job = PublishJob {
+            protocol: 1,
+            attempt_id: attempt_id.clone(),
+            uuid: uuid.clone(),
+            image_path: artwork.path,
+            title: approved.title.clone(),
+            description: approved.description.clone(),
+            tags: approved.tags.clone(),
+            schedule: ScheduleParts {
+                epoch: approved.schedule_epoch,
+                timezone: zone.to_string(),
+                year: local.year(),
+                month: local.month(),
+                day: local.day(),
+                hour: chrono::Timelike::hour(&local),
+                minute: 0,
+            },
+            price: approved.price,
+            tiers: approved.tiers.clone(),
+            galleries: approved.galleries.clone(),
+        };
+        journal.begin(&job, &approved).unwrap();
+        let error = "fixture outcome".to_owned();
+        journal
+            .terminal(&if n == BOARD_FAILED {
+                WorkerEvent::Failed {
+                    protocol: 1,
+                    attempt_id,
+                    uuid,
+                    error,
+                }
+            } else {
+                WorkerEvent::Unknown {
+                    protocol: 1,
+                    attempt_id,
+                    uuid,
+                    error,
+                }
+            })
+            .unwrap();
+    }
 }
 
 fn calendar_history(
@@ -1042,6 +1205,35 @@ mod tests {
     }
 
     #[test]
+    fn calendar_board_fixture_is_schema_valid_and_seeds_a_failed_and_an_unknown_attempt() {
+        use publicator::publish_journal::AttemptState;
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("art");
+        fs::create_dir_all(&art).unwrap();
+        fs::write(dir.path().join("tags.txt"), "fixture-tag\n").unwrap();
+        let (rows, mut config) = calendar_board_fixture(&art);
+        config.tags = Some("tags.txt".into());
+        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        initialize_publications_if_absent(&paths.json, &rows).unwrap();
+        let store = Store::new(paths, config).unwrap();
+        assert_eq!(store.read().unwrap().len(), 7);
+        seed_board_attempts(&store);
+        let mut statuses = PublishJournal::new(dir.path())
+            .unwrap()
+            .attempt_statuses_locked(&store)
+            .unwrap();
+        statuses.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+        assert!(matches!(
+            &statuses[..],
+            [failed, unknown]
+                if failed.uuid.ends_with("000000000005")
+                    && matches!(failed.state, AttemptState::SafeFailed { .. })
+                    && unknown.uuid.ends_with("000000000006")
+                    && matches!(unknown.state, AttemptState::Unknown { .. })
+        ));
+    }
+
+    #[test]
     fn calendar_fixture_is_schema_valid_and_shares_exact_nearest_unknown_prompts_with_pick() {
         let dir = tempfile::tempdir().unwrap();
         let (rows, config) = calendar_fixture(dir.path());
@@ -1522,6 +1714,18 @@ mod tests {
     }
 }
 
+/// The fixture's store, its publications written only once; a fresh `calendar-board` also
+/// gets its seeded publish attempts.
+fn fixture_store(paths: Paths, config: Config, rows: &[Value], scenario: &str) -> Arc<Store> {
+    let fresh = !paths.json.exists();
+    initialize_publications_if_absent(&paths.json, rows).unwrap();
+    let store = Arc::new(Store::new(paths, config).unwrap());
+    if fresh && scenario == "calendar-board" {
+        seed_board_attempts(&store);
+    }
+    store
+}
+
 fn main() -> iced::Result {
     let dir = arg("--fixture-dir");
     let scenario = arg("--scenario").to_string_lossy().into_owned();
@@ -1534,6 +1738,8 @@ fn main() -> iced::Result {
     let (rows, mut config) = match scenario.as_str() {
         "calendar" => calendar_fixture(&dir),
         "calendar-plans" => calendar_plans_fixture(&art),
+        "calendar-board" => calendar_board_fixture(&art),
+        "publish-start-date" => publish_start_date_fixture(&art),
         "prompt-search" => prompt_search_fixture(&dir),
         "prompt-search-missing-archive" => prompt_search_missing_archive_fixture(&dir),
         "gallery" => gallery_fixture(&dir),
@@ -1549,8 +1755,7 @@ fn main() -> iced::Result {
     config.tiers = settings.tiers.clone();
     config.galleries = settings.galleries.clone();
     let paths = Paths::resolve(Some(&dir), None).unwrap();
-    initialize_publications_if_absent(&paths.json, &rows).unwrap();
-    let store = Arc::new(Store::new(paths, config).unwrap());
+    let store = fixture_store(paths, config, &rows, &scenario);
     let ai_timeout = Duration::from_millis(settings.ai_timeout_ms);
     let (endpoint, stop_http, http_thread) = http_fixture(&dir, settings);
     let llmfit = dir.join("llmfit");

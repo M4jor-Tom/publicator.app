@@ -205,7 +205,7 @@ fn profile_price(table: &toml::Table) -> Result<Option<f64>> {
     })
 }
 
-fn resolve_naive(naive: NaiveDateTime, zone: Tz) -> Result<i64> {
+pub(crate) fn resolve_naive(naive: NaiveDateTime, zone: Tz) -> Result<i64> {
     match zone.from_local_datetime(&naive) {
         LocalResult::Single(value) => Ok(value.timestamp()),
         LocalResult::Ambiguous(a, b) => Ok(a.timestamp().min(b.timestamp())),

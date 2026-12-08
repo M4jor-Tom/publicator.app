@@ -18,6 +18,16 @@ Feature: Publish sendable artwork to DeviantArt without sending twice
         | gap                                                           |
         | a blank title or description, or a title over 50 characters   |
         | no saved apparitionTimestampIfDifferentThanSubmission         |
+        | a date before the [deviantart].inclusion_start_date           |
+
+    Scenario: An unsent entry from before the start date already exists
+      Given [deviantart].inclusion_start_date is set
+      And a complete, dated publication from before it still has an unpublished DeviantArt entry
+      When da-publish runs with --all, with --uuid naming it, or with the default first pending
+      Then it is not sent, the worker gets no job for it, and echo-first skips it too
+      And its entry stays unpublished and unchanged in publications.json
+      And a publication dated at the start instant itself is sent
+      And the fresh read just before dispatch refuses it as well
 
     Scenario: Content or metadata no longer matches the snapshot
       When the title or description is unusable or no visible file matches the recorded SHA-512

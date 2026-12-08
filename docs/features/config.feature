@@ -31,12 +31,41 @@ Feature: Data-directory configuration
       Then base_url, tiers and tags are exposed in their configured order
       And each profile_tiers entry lists its tiers, where [] means Public Post
 
+    Scenario Outline: Set a platform's inclusion start date
+      Given [schedule].timezone is Europe/Paris
+      And [<table>].inclusion_start_date = <value>
+      When the configuration is loaded
+      Then the <table> start date is the instant 2026-11-30T23:00:00Z
+      And a publication dated before it is not owed to <table>, one dated at or after it is
+
+      Examples:
+        | table         | value               |
+        | deviantart    | 2026-12-01T00:00:00 |
+        | subscribestar | 2026-12-01          |
+
+    Scenario: Leave a platform's inclusion start date unset
+      Given [deviantart] or [subscribestar] has no inclusion_start_date
+      When the configuration is loaded
+      Then that platform has no start date and every publication counts for it
+
+    Scenario Outline: Resolve an inclusion start date across a daylight-saving change
+      Given [schedule].timezone is Europe/Paris
+      And [deviantart].inclusion_start_date = <wall>, <change>
+      When the configuration is loaded
+      Then the start date is <instant>, exactly as a schedule slot at that wall time
+
+      Examples:
+        | wall                | change                           | instant              |
+        | 2026-03-29T02:30:00 | skipped when the clocks go on    | 2026-03-29T01:30:00Z |
+        | 2026-10-25T02:30:00 | repeated when the clocks go back | 2026-10-25T00:30:00Z |
+
   Rule: Invalid input fails before mutation or provider work
 
     Scenario Outline: Reject bad settings before using the store
       Given publicator.toml contains <error>
       When the configuration is loaded
       Then the error is reported instead of silently using defaults
+      And an inclusion_start_date error names [deviantart].inclusion_start_date or [subscribestar].inclusion_start_date
 
       Examples:
         | error                                        |
@@ -52,6 +81,8 @@ Feature: Data-directory configuration
         | profile_tiers with an unknown profile        |
         | profile_tiers with an unconfigured tier      |
         | profile_tiers repeating a tier               |
+        | an inclusion_start_date given as a string, number, boolean or array |
+        | an inclusion_start_date with a UTC offset, or a time without a date |
 
     Scenario: Optional prompt lookup is not configured
       Given no prompt archive is configured

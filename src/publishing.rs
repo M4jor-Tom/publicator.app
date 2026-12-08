@@ -1,5 +1,6 @@
 use crate::{
     application::Application,
+    config::Config,
     error::{Error, Result},
     images::prepare_upload,
     model::{has_planned_date, metadata_complete},
@@ -7,6 +8,7 @@ use crate::{
     publish_protocol::{PublishJob, ScheduleParts, SessionOpen, WorkerCommand, WorkerEvent},
     scheduling,
     store::Store,
+    workflow::owed,
 };
 use serde_json::Value;
 use std::{
@@ -182,7 +184,12 @@ impl Publisher {
             let store = app.store();
             let (journal, _lock) = locked_journal(store)?;
             let rows = store.read()?;
-            let targets = selected_targets(&rows, request.uuids.as_deref(), expected_cells)?;
+            let targets = selected_targets(
+                store.config(),
+                &rows,
+                request.uuids.as_deref(),
+                expected_cells,
+            )?;
             if targets.is_empty() {
                 return Ok(PublishReport::default());
             }
@@ -482,11 +489,12 @@ fn prepare_batch(
 }
 
 fn selected_targets<'a>(
+    config: &Config,
     rows: &'a [Value],
     uuids: Option<&[String]>,
     expected_cells: Option<&[PublishCell]>,
 ) -> Result<Vec<&'a Value>> {
-    let targets = pending_targets(rows, uuids)?;
+    let targets = pending_targets(config, rows, uuids)?;
     if let Some(expected) = expected_cells {
         let actual = targets
             .iter()
@@ -644,15 +652,19 @@ impl Application {
         }
     }
 }
-pub fn first_pending_uuid(rows: &[Value]) -> Result<Option<String>> {
-    Ok(pending_targets(rows, None)?
+pub fn first_pending_uuid(config: &Config, rows: &[Value]) -> Result<Option<String>> {
+    Ok(pending_targets(config, rows, None)?
         .first()
         .and_then(|row| row.get("uuid"))
         .and_then(Value::as_str)
         .map(str::to_owned))
 }
 
-fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Vec<&'a Value>> {
+fn pending_targets<'a>(
+    config: &Config,
+    rows: &'a [Value],
+    uuids: Option<&[String]>,
+) -> Result<Vec<&'a Value>> {
     let mut selected = Vec::new();
     for row in rows {
         let uuid = row
@@ -662,7 +674,7 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
         if uuids.is_some_and(|ids| !ids.iter().any(|id| id == uuid)) {
             continue;
         }
-        if pending_deviantart(row) {
+        if pending_deviantart(config, row) {
             selected.push(row);
         }
     }
@@ -678,10 +690,11 @@ fn pending_targets<'a>(rows: &'a [Value], uuids: Option<&[String]>) -> Result<Ve
     }
     Ok(selected)
 }
-/// A pending DeviantArt target that is sendable: complete metadata and a planned date.
-pub(crate) fn pending_deviantart(row: &Value) -> bool {
+/// A pending DeviantArt target that is sendable: complete metadata, a planned date, and owed.
+pub(crate) fn pending_deviantart(config: &Config, row: &Value) -> bool {
     metadata_complete(row)
         && has_planned_date(row)
+        && owed(config, row, "deviantart")
         && row
             .get("apparitions")
             .and_then(Value::as_array)

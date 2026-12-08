@@ -61,6 +61,8 @@ pub struct Config {
     pub prompts: Option<PromptConfig>,
     pub headless: bool,
     pub subscribestar: Option<SubscribeStarConfig>,
+    /// `[deviantart].inclusion_start_date` as an instant; earlier publications are not owed.
+    pub deviantart_inclusion_start: Option<i64>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubscribeStarConfig {
@@ -69,6 +71,8 @@ pub struct SubscribeStarConfig {
     pub tags: Vec<String>,
     /// Tiers per `[schedule]` profile; an empty list means Public Post.
     pub profile_tiers: BTreeMap<String, Vec<String>>,
+    /// `[subscribestar].inclusion_start_date` as an instant; earlier publications are not owed.
+    pub inclusion_start: Option<i64>,
 }
 #[derive(Deserialize)]
 struct RawSubscribeStar {
@@ -79,6 +83,7 @@ struct RawSubscribeStar {
     tags: Vec<String>,
     #[serde(default)]
     profile_tiers: BTreeMap<String, Vec<String>>,
+    inclusion_start_date: Option<toml::Value>,
 }
 #[derive(Clone, Debug)]
 pub struct PromptConfig {
@@ -129,6 +134,7 @@ impl Config {
             tiers: Vec<String>,
             #[serde(default)]
             galleries: Vec<String>,
+            inclusion_start_date: Option<toml::Value>,
         }
         let raw: Raw =
             toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
@@ -167,19 +173,61 @@ impl Config {
             prompts,
             headless: raw.browser.headless,
             subscribestar: None,
+            deviantart_inclusion_start: None,
         }
-        .with_subscribestar(raw.subscribestar)
+        .with_platforms(raw.deviantart.inclusion_start_date, raw.subscribestar)
     }
-    fn with_subscribestar(mut self, subscribestar: Option<RawSubscribeStar>) -> Result<Self> {
+    fn with_platforms(
+        mut self,
+        deviantart_start: Option<toml::Value>,
+        subscribestar: Option<RawSubscribeStar>,
+    ) -> Result<Self> {
         // The allocator's own validators, so every command rejects a bad [schedule] up front.
         let profiles = crate::scheduling::profiles(&self)?;
-        crate::scheduling::timezone(&self)?;
-        self.subscribestar = subscribestar.map(|ss| ss.validate(&profiles)).transpose()?;
+        let zone = crate::scheduling::timezone(&self)?;
+        self.deviantart_inclusion_start = inclusion_start("deviantart", deviantart_start, zone)?;
+        self.subscribestar = subscribestar
+            .map(|ss| ss.validate(&profiles, zone))
+            .transpose()?;
         Ok(self)
     }
 }
+/// `[table].inclusion_start_date`: a TOML local date-time, or a local date meaning midnight,
+/// resolved in `[schedule].timezone` exactly like schedule slots.
+fn inclusion_start(
+    table: &str,
+    value: Option<toml::Value>,
+    zone: chrono_tz::Tz,
+) -> Result<Option<i64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let invalid = || {
+        Error::Config(format!(
+            "publicator.toml [{table}].inclusion_start_date: not a local date-time or local date"
+        ))
+    };
+    let toml::Value::Datetime(datetime) = value else {
+        return Err(invalid());
+    };
+    let (Some(date), None) = (datetime.date, datetime.offset) else {
+        return Err(invalid());
+    };
+    let (hour, minute, second) = datetime
+        .time
+        .map_or((0, 0, 0), |time| (time.hour, time.minute, time.second));
+    let naive =
+        chrono::NaiveDate::from_ymd_opt(date.year.into(), date.month.into(), date.day.into())
+            .and_then(|day| day.and_hms_opt(hour.into(), minute.into(), second.into()))
+            .ok_or_else(invalid)?;
+    crate::scheduling::resolve_naive(naive, zone).map(Some)
+}
 impl RawSubscribeStar {
-    fn validate(self, profiles: &[crate::scheduling::Profile]) -> Result<SubscribeStarConfig> {
+    fn validate(
+        self,
+        profiles: &[crate::scheduling::Profile],
+        zone: chrono_tz::Tz,
+    ) -> Result<SubscribeStarConfig> {
         let base_url = self
             .base_url
             .as_ref()
@@ -213,6 +261,7 @@ impl RawSubscribeStar {
             tiers: self.tiers,
             tags: self.tags,
             profile_tiers: self.profile_tiers,
+            inclusion_start: inclusion_start("subscribestar", self.inclusion_start_date, zone)?,
         })
     }
 }

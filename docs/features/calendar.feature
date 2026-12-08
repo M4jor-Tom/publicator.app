@@ -1,29 +1,68 @@
 Feature: Read-only publication calendar
 
-  Scenario: A dated publication without a platform shows one plan
-    Given a publication with a saved planned time and missing or empty apparitions
+  Scenario: One card per dated publication
+    Given dated publications, one with two saved apparitions and one with none
     When Calendar loads the store
-    Then it shows one dashed plan using the same title and metadata-pending label as other events
-    And the plan can be inspected and opened in the tab for what it still lacks without changing the store
-    But the plan has no platform or actual URL action
+    Then each shows as one card on its day in the configured schedule timezone, in stable date order
+    And a card shows its time, its thumbnail without any click and its badges, but no title
+    And a card whose artwork cannot be resolved shows Artwork unavailable where its thumbnail would be
 
   Scenario: An undated publication does not appear
     Given a platformless publication with only its pick-time submission timestamp
     And another publication with neither a date override nor a submission timestamp
     When Calendar loads the store
-    Then neither adds an event to the calendar
+    Then neither adds a card to the calendar
 
-  Scenario: Saved platform entries replace the plan
-    Given a dated publication with saved apparitions, including one on an unregistered platform
-    When Calendar loads the store
-    Then it shows the saved entries in stable date order with the publication's shared title and date, not a separate plan
-    And each retains its own platform, delivery state and actual URL
-    And pending entries have a dashed frame regardless of date
-    And confirmed deliveries have a solid frame when current or future and are dimmed without a frame when past
+  Scenario: Read a card's badges without colour
+    Given a dated publication
+    When Calendar shows its card
+    Then a D badge is complete (+, green) when the saved title and description pass the metadata check, else missing (-, red)
+    And each platform the Publish tab lists shows its Publish status: sent (+, green), ready (*, accent), incomplete (!, amber), failed (x, red) or unknown (?, red)
+    And DeviantArt and SubscribeStar without an entry show off (o, grey) when owed, and nothing when not owed
+    And an unsent entry of a platform that is not owed shows nothing, while a sent entry always shows sent
+    And badges read DA, SS, PX for pixiv, else the platform's first two letters, in Publish order
+    And a lock badge shows while the date is kept by hand or something was sent
+
+  Scenario: Frame a card by its deliveries
+    Given cards with nothing sent, something sent, and everything sent in the past
+    When Calendar shows them
+    Then nothing sent has a dashed frame regardless of date
+    And something sent has a solid frame
+    And a past card with every delivery sent is dimmed without a frame
+
+  Scenario: Fit the board to the window
+    When Calendar shows the board
+    Then it spans the window width, or the width left of an open panel
+    And a day pairs its cards when each thumbnail can be at least 88 pixels wide, or 64 beside the panel, and otherwise stacks them
+    And a crowded day grows its whole week, blank cells included, to the tallest day's height
+
+  Scenario: Inspect a publication in the panel
+    When the user clicks a card, thumbnail included
+    Then a read-only panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
+    And a platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
+    And the prompt match is shown, never as exact unless it is
+    And Open publication opens the tab for what it still lacks without reserving, saving or publishing anything
+    And clicking the panel's preview opens the full-window viewer, whose Escape closes only the viewer
+    And Escape or Close then closes the panel
+
+  Scenario: Keep the panel through a refresh
+    Given the panel is open
+    When the user refreshes
+    Then the panel stays open while a publication with that uuid still exists, and closes otherwise
+
+  Scenario: Use the board from the keyboard
+    When the user presses Tab or Shift+Tab on the Calendar
+    Then an accent outline moves through the cards in board order
+    And Enter or Space opens the outlined card's panel
+
+  Scenario: Load card thumbnails near the viewport
+    When cards come within one thumbnail of the viewport
+    Then at most four Calendar thumbnails load at once and more load as places free up
+    And other tabs' loaders never load a Calendar card
 
   Scenario: Place a picked plan near midnight
     Given a platformless publication with a saved date override on different days in UTC and the configured schedule timezone
-    When Calendar places the plan
+    When Calendar places its card
     Then both the cell and displayed time use the override in the configured schedule timezone, not the submission timestamp
 
   Scenario: First opening starts on today's week
@@ -32,24 +71,19 @@ Feature: Read-only publication calendar
     Then the week containing today in the configured schedule timezone is at the top of the list, with earlier months above it out of view
     And if today cannot be placed, the list starts at the top
 
-  Scenario: Bucket an event near midnight
+  Scenario: Bucket a card near midnight
     Given no date override and a submission timestamp on different dates in UTC and the schedule timezone
-    When Calendar places the event
+    When Calendar places the card
     Then the day is the submission date in the configured schedule timezone
-
-  Scenario: Expand an event on a crowded day
-    When a day's events and expanded artwork need more than the 78 pixel minimum
-    Then the day shows every event without clipping
-    And all cells in that week, including blank cells, grow to the tallest day's height
 
   Scenario: Two records share a basename
     Given two publications record different hashes for identically named artwork
-    When their events are expanded
+    When their cards show
     Then each shows only its own artwork or recorded preview
-    And an unresolvable row remains a text event with an Artwork unavailable reason
+    And an unresolvable row shows Artwork unavailable with its reason in the panel
 
   Scenario: Navigate without changing a publication
-    Given an event with a nearest prompt match but no valid stored URL
-    When the user inspects the event and jumps to its publication
+    Given a card with a nearest prompt match but no valid stored URL
+    When the user inspects it and jumps to its publication
     Then the candidate prompt is not presented as exact and no URL is guessed
     And the tab for what it still lacks opens without reserving, saving or publishing anything
