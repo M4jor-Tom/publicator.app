@@ -396,6 +396,16 @@ pub enum Message {
     },
     /// Select a Calendar card and show its panel; `None` closes the panel.
     SelectCalendarCard(Option<String>),
+    /// A pressed Calendar card moved past the drag threshold.
+    CalendarGrab(String),
+    /// During a drag, the pointer entered (`true`) or left a drop spot.
+    CalendarHover(calendar::Spot, bool),
+    /// During a drag, the pointer's window position.
+    CalendarDragMoved(iced::Point),
+    /// During a drag, the button's release.
+    CalendarDrop,
+    /// A dropped move's reply: whether it reset DeviantArt options, or why it was refused.
+    CalendarMoved(Result<bool, String>),
     /// Show or hide a Pick card's prompt text (collapsed by default).
     TogglePickPrompt(PathBuf),
     UrlOpened {
@@ -505,6 +515,12 @@ pub struct App {
     calendar_selected: Option<String>,
     /// The Calendar card the keyboard focus outlines.
     calendar_focus: Option<String>,
+    /// The Calendar card being dragged.
+    calendar_drag: Option<calendar::Drag>,
+    /// The dropped Calendar move, until the reload after it.
+    calendar_move: Option<calendar::Move>,
+    /// Per uuid the last move placed differently: the caption naming where it was.
+    calendar_moved: HashMap<String, String>,
     /// The data directory's basename index, walked at most once per load (`artwork_index`).
     artwork_index: Arc<OnceLock<Result<BasenameIndex, String>>>,
     url_opener: fn(&str) -> Result<(), String>,
@@ -609,6 +625,9 @@ impl App {
             calendar_previews: HashMap::new(),
             calendar_selected: None,
             calendar_focus: None,
+            calendar_drag: None,
+            calendar_move: None,
+            calendar_moved: HashMap::new(),
             artwork_index: Default::default(),
             url_opener,
         };
@@ -970,7 +989,12 @@ impl App {
             | Message::CustomTime { .. }
             | Message::SaveCustomDate(..)
             | Message::PresetDate { .. }
-            | Message::SuggestedDate(..) => self.update_schedule(message),
+            | Message::SuggestedDate(..)
+            | Message::CalendarGrab(..)
+            | Message::CalendarHover(..)
+            | Message::CalendarDragMoved(..)
+            | Message::CalendarDrop
+            | Message::CalendarMoved(..) => self.update_schedule(message),
             Message::AskDeletePublication(..)
             | Message::ConfirmDeletePublication
             | Message::CancelDeletePublication
@@ -1023,12 +1047,17 @@ impl App {
             self.rows_generation = generation;
         }
         match message {
-            Message::LoadFinished(_, Ok(loaded)) => return self.on_load_finished_loaded(loaded),
+            Message::LoadFinished(_, Ok(loaded)) => {
+                let task = self.on_load_finished_loaded(loaded);
+                calendar::mark_moved(self);
+                return task;
+            }
             Message::LoadFinished(_, Err(error)) => {
                 self.next_search_request();
                 self.publications = None;
                 self.load_error = Some(error);
                 self.search_authorized = false;
+                calendar::mark_moved(self);
             }
             Message::PublishLocksFinished(Ok(uuids)) => {
                 self.publish_locks = Some(uuids);
@@ -1139,9 +1168,13 @@ impl App {
     }
 
     /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
-    /// focused card's panel and Escape closes it.
+    /// focused card's panel and Escape closes it; during a drag, Escape only cancels the drag.
     fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::PublishKeyboardExit if self.calendar_drag.is_some() => {
+                self.calendar_drag = None;
+                Task::none()
+            }
             Message::PublishKeyboardNext { reverse } => {
                 let cards = calendar::card_order(self, calendar::now());
                 self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
@@ -1588,6 +1621,12 @@ impl App {
             Message::SuggestedDate(uuid) => {
                 return schedule::date_task(self, uuid, workflow::DateEdit::Suggested);
             }
+            // Calendar drags edit dates too.
+            message @ (Message::CalendarGrab(..)
+            | Message::CalendarHover(..)
+            | Message::CalendarDragMoved(..)
+            | Message::CalendarDrop
+            | Message::CalendarMoved(..)) => return calendar::update_drag(self, message),
             _ => unreachable!("message routed to schedule handler"),
         }
         Task::none()
@@ -3012,6 +3051,11 @@ impl App {
             } else {
                 Subscription::none()
             },
+            if self.calendar_drag.is_some() {
+                iced::event::listen_with(calendar::drag_event)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
@@ -3089,7 +3133,10 @@ impl App {
             .viewer
             .as_ref()
             .map(|(path, description)| style::art_viewer(path, description.as_deref()));
-        floating(page, viewer)
+        // A dragged Calendar card's copy follows the pointer in window coordinates.
+        iced::widget::stack![floating(page, viewer)]
+            .push(calendar::drag_copy(self))
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -4402,7 +4449,8 @@ done
         let config = app.application.store().config();
         let board = calendar::board(&rows, &events, config, &HashSet::new(), 0).unwrap();
         let month = chrono::NaiveDate::from_ymd_opt(2023, 11, 1).unwrap();
-        let mut view = calendar::month_view(&app, &board.days, month, None, 0, chrono_tz::UTC);
+        let mut view =
+            calendar::month_view(&app, &board.days, month, None, 0, chrono_tz::UTC, None);
         let mut renderer = <iced::Renderer as renderer::Headless>::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),
@@ -4866,5 +4914,359 @@ done
             row(5, None, false),
         ]);
         assert_eq!(calendar::card_order(&app, now), [3, 5, 4, 2, 1].map(uuid));
+    }
+
+    /// A Calendar row titled `title` in `profile`'s queue at `at`, or undated and locked in the
+    /// Unscheduled strip without one.
+    fn drag_row(n: u64, title: &str, profile: &str, at: Option<i64>) -> Value {
+        let mut row = calendar_row(n, "art.png");
+        row["title"] = title.into();
+        row["scheduleProfile"] = profile.into();
+        row["scheduleIsManual"] = at.is_none().into();
+        match at {
+            Some(at) => {
+                row["apparitionTimestampIfDifferentThanSubmission"] = at.into();
+                row["apparitions"][0]["tiers"] = serde_json::json!(["Basic"]);
+            }
+            None => row["apparitions"] = serde_json::json!([]),
+        }
+        row
+    }
+
+    /// In UTC: `tue`, one place, Basic tier; `thu`, one place, Premium tier and a price.
+    fn drag_config() -> Config {
+        Config {
+            tiers: vec!["Basic".into(), "Premium".into()],
+            schedule: toml::from_str(
+                "timezone = 'UTC'\n\
+                 [[profiles]]\nname = 'tue'\nday = 'tuesday'\nhour = 20\nper_slot = 1\n\
+                 default_tiers = ['Basic']\n\
+                 [[profiles]]\nname = 'thu'\nday = 'thursday'\nhour = 18\nper_slot = 1\n\
+                 default_tiers = ['Premium']\ndefault_price = 5",
+            )
+            .unwrap(),
+            ..Config::default()
+        }
+    }
+
+    /// Each `drag_config` profile's upcoming slots, now.
+    fn drag_slots() -> [Vec<i64>; 2] {
+        let config = drag_config();
+        let zone = crate::scheduling::timezone(&config).unwrap();
+        let profiles = crate::scheduling::profiles(&config).unwrap();
+        let now = calendar::now();
+        [0, 1].map(|n| crate::scheduling::slots(&profiles[n], zone, now).unwrap())
+    }
+
+    /// A loaded app on the Calendar over `rows` in `drag_config`.
+    async fn drag_app(root: &Path, rows: &[Value]) -> App {
+        let (mut app, init) = offline_app(root, rows, drag_config());
+        dispatch(&mut app, init).await;
+        app.active_tab = Tab::Calendar;
+        app
+    }
+
+    /// Drops `uuid` on `spot`; returns the move's task.
+    fn drop_on(app: &mut App, n: u64, spot: calendar::Spot) -> Task<Message> {
+        app.calendar_drag = Some(calendar::Drag {
+            uuid: uuid(n),
+            over: Some(spot),
+            cursor: None,
+        });
+        app.update(Message::CalendarDrop)
+    }
+
+    fn free(at: i64, profile: &str) -> calendar::Spot {
+        calendar::Spot::Free {
+            at,
+            profile: profile.into(),
+            index: 0,
+        }
+    }
+
+    fn day_of(at: i64, format: &str) -> String {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .format(format)
+            .to_string()
+    }
+
+    /// A sent row and a row a send holds cannot be dragged and the status line says why; a
+    /// locked unsent row and a strip row can.
+    #[test]
+    fn only_unsent_unheld_calendar_cards_can_be_dragged() {
+        let (mut app, _root) = app();
+        let mut sent = calendar_row(1, "sent.png");
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let mut locked = calendar_row(3, "locked.png");
+        locked["scheduleIsManual"] = true.into();
+        let strip = drag_row(4, "Strip", "default", None);
+        app.publications = Some(vec![sent, calendar_row(2, "held.png"), locked, strip]);
+        app.publish_locks = Some(HashSet::from([uuid(2)]));
+        app.active_tab = Tab::Calendar;
+        let mut grab = |n| {
+            app.calendar_drag = None;
+            app.result = None;
+            let _ = app.update(Message::CalendarGrab(uuid(n)));
+            (app.calendar_drag.is_some(), app.result.clone())
+        };
+        assert_eq!(
+            grab(1),
+            (
+                false,
+                Some("Title cannot move: something was sent for it".into())
+            )
+        );
+        assert_eq!(
+            grab(2),
+            (
+                false,
+                Some("Title cannot move: a send in flight or unresolved holds it".into())
+            )
+        );
+        assert_eq!(grab(3), (true, None));
+        assert_eq!(grab(4), (true, None));
+    }
+
+    /// What a Calendar card alone publishes for `gestures`, each an event with the pointer at
+    /// its point, a card's width from the left.
+    async fn card_gestures(app: &App, n: u64, gestures: &[(f32, iced::Event)]) -> Vec<Message> {
+        use iced_runtime::{
+            core::{Size, clipboard, renderer::Headless},
+            user_interface::{Cache, UserInterface},
+        };
+        let mut renderer = <iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .unwrap();
+        let row = app.publication(&uuid(n)).unwrap();
+        let card = calendar::card_view(app, &uuid(n), row, None, false, None);
+        let size = Size::new(100.0, 300.0);
+        let mut ui = UserInterface::build(card, size, Cache::new(), &mut renderer);
+        let mut messages = Vec::new();
+        for (y, event) in gestures {
+            let cursor = iced::mouse::Cursor::Available(iced::Point::new(50.0, *y));
+            let events = [event.clone()];
+            ui.update(
+                &events,
+                cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+        }
+        messages.retain(|message| {
+            matches!(
+                message,
+                Message::SelectCalendarCard(_) | Message::CalendarGrab(_)
+            )
+        });
+        messages
+    }
+
+    /// A press and release without movement selects the card, draggable or not, and writes
+    /// nothing; moved past the threshold, it asks to be dragged instead of selecting.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_card_click_selects_and_a_move_past_the_threshold_drags() {
+        use iced::mouse::{Button, Event::*};
+        let root = tempfile::tempdir().unwrap();
+        let mut sent = calendar_row(2, "sent.png");
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let mut app = loaded_offline_app(root.path(), &[calendar_row(1, "a.png"), sent]).await;
+        app.active_tab = Tab::Calendar;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        let press = iced::Event::Mouse(ButtonPressed(Button::Left));
+        let release = iced::Event::Mouse(ButtonReleased(Button::Left));
+        let moved = |y| {
+            let position = iced::Point::new(50.0, y);
+            iced::Event::Mouse(CursorMoved { position })
+        };
+        for n in [1, 2] {
+            let click = [(10.0, press.clone()), (10.0, release.clone())];
+            let messages = card_gestures(&app, n, &click).await;
+            assert!(
+                matches!(&messages[..], [Message::SelectCalendarCard(Some(id))] if *id == uuid(n)),
+                "{messages:?}"
+            );
+            for message in messages {
+                let _ = app.update(message);
+            }
+            assert_eq!(app.calendar_selected, Some(uuid(n)));
+            assert!(!app.busy && app.calendar_drag.is_none());
+        }
+        let wobble = [
+            (10.0, press.clone()),
+            (13.0, moved(13.0)),
+            (13.0, release.clone()),
+        ];
+        let messages = card_gestures(&app, 1, &wobble).await;
+        assert!(
+            matches!(&messages[..], [Message::SelectCalendarCard(_)]),
+            "{messages:?}"
+        );
+        let drag = [(10.0, press), (20.0, moved(20.0)), (20.0, release)];
+        let messages = card_gestures(&app, 1, &drag).await;
+        assert!(
+            matches!(&messages[..], [Message::CalendarGrab(id)] if *id == uuid(1)),
+            "{messages:?}"
+        );
+        let after = std::fs::read(&app.application.store().paths().json).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// While a save or a publish run is under way, no drag starts and the status line says
+    /// why; one that becomes busy during a drag drops nothing.
+    #[test]
+    fn a_calendar_drag_waits_for_a_save_or_a_publish_run() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png")]);
+        app.active_tab = Tab::Calendar;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        app.busy = true;
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert!(app.calendar_drag.is_none());
+        let save = "Wait for the current save to finish before moving a card";
+        assert_eq!(app.status_message(), Some(save));
+        app.busy = false;
+        app.publish_active = true;
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert!(app.calendar_drag.is_none());
+        let publish = "Publishing is active; move cards after it finishes";
+        assert_eq!(app.status_message(), Some(publish));
+
+        app.publish_active = false;
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert!(app.calendar_drag.is_some());
+        app.busy = true;
+        let day = chrono::NaiveDate::from_ymd_opt(2099, 1, 1).unwrap();
+        let drop = drop_on(&mut app, 1, calendar::Spot::Day(day));
+        assert!(iced_runtime::task::into_stream(drop).is_none());
+        assert!(app.calendar_drag.is_none() && app.calendar_move.is_none());
+        assert_eq!(app.status_message(), Some(save));
+        let after = std::fs::read(&app.application.store().paths().json).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// Escape during a drag cancels only the drag; the next one closes the panel.
+    #[test]
+    fn escape_cancels_a_calendar_drag_before_the_panel() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png")]);
+        app.active_tab = Tab::Calendar;
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert!(app.calendar_drag.is_some());
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert!(app.calendar_drag.is_none());
+        assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert_eq!(app.calendar_selected, None);
+    }
+
+    /// A move's reply after a newer reload request marks nothing, but still frees the app and
+    /// reloads the store it changed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_move_reply_after_a_newer_reload_marks_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let task = drop_on(&mut app, 2, free(tue[3], "tue"));
+        assert!(app.busy);
+        send(&mut app, Message::Refresh).await;
+        let refreshed = app.load_generation;
+        dispatch(&mut app, task).await;
+        assert!(!app.busy && app.calendar_moved.is_empty() && app.calendar_move.is_none());
+        assert_eq!(app.load_generation, refreshed + 1, "the reply reloads");
+        let shown = &app.publication(&uuid(2)).unwrap();
+        assert_eq!(
+            shown["apparitionTimestampIfDifferentThanSubmission"],
+            tue[3]
+        );
+        assert!(
+            app.status_message()
+                .is_none_or(|status| !status.contains("moved to"))
+        );
+    }
+
+    /// The reload after a move marks every card it placed differently, a strip row's "from
+    /// Unscheduled" included, and sums the move up. Selecting keeps the markers; another
+    /// reload or the next drop clears them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_move_markers_last_until_the_next_reload_or_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, thu] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+            drag_row(3, "Strip", "tue", None),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let task = drop_on(&mut app, 3, free(tue[2], "tue"));
+        dispatch(&mut app, task).await;
+        let marked = HashMap::from([(uuid(3), "from Unscheduled".to_owned())]);
+        assert_eq!(app.calendar_moved, marked);
+        let to = day_of(tue[2], "%a %-d %b");
+        assert_eq!(app.status_message(), Some(&*format!("Strip moved to {to}")));
+        send(&mut app, Message::SelectCalendarCard(Some(uuid(1)))).await;
+        assert_eq!(app.calendar_moved, marked, "selecting keeps the markers");
+        send(&mut app, Message::Refresh).await;
+        assert!(app.calendar_moved.is_empty(), "another reload clears them");
+
+        let task = drop_on(&mut app, 1, free(thu[1], "thu"));
+        dispatch(&mut app, task).await;
+        let from = |at| format!("from {}", day_of(at, "%a %-d"));
+        let marked = HashMap::from([(uuid(1), from(tue[0])), (uuid(2), from(tue[1]))]);
+        assert_eq!(app.calendar_moved, marked);
+        let to = day_of(thu[1], "%a %-d %b");
+        let summary =
+            format!("First moved to {to}; 1 other rescheduled. Tiers and price now follow thu");
+        assert_eq!(app.status_message(), Some(&*summary));
+        let moved = app.publication(&uuid(1)).unwrap();
+        assert_eq!(
+            moved["apparitions"][0]["tiers"],
+            serde_json::json!(["Premium"])
+        );
+        assert_eq!(moved["apparitions"][0]["priceIfNotFree"], 5.0);
+
+        let _next = drop_on(&mut app, 2, free(tue[3], "tue"));
+        assert!(app.calendar_moved.is_empty(), "the next drop clears them");
+    }
+
+    /// A move the operation refuses leaves the store as it was, marks nothing and says why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_calendar_move_changes_nothing_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        // Midnight slots are never later today, so today is a day without an upcoming slot.
+        let mut config = drag_config();
+        config.schedule = toml::from_str("timezone = 'UTC'\nday = 'monday'\nhour = 0").unwrap();
+        let now = calendar::now();
+        let today = chrono::DateTime::from_timestamp(now, 0)
+            .unwrap()
+            .date_naive();
+        let midnight = |date: chrono::NaiveDate| date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let tomorrow = midnight(today.succ_opt().unwrap()).timestamp();
+        let mut row = drag_row(1, "Late", "default", Some(tomorrow));
+        row["scheduleIsManual"] = true.into();
+        let (mut app, init) = offline_app(root.path(), &[row], config);
+        dispatch(&mut app, init).await;
+        app.active_tab = Tab::Calendar;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        let task = drop_on(&mut app, 1, calendar::Spot::Day(today));
+        dispatch(&mut app, task).await;
+        let after = std::fs::read(&app.application.store().paths().json).unwrap();
+        assert_eq!(before, after);
+        assert!(app.calendar_moved.is_empty() && !app.busy);
+        let status = app.status_message().unwrap();
+        assert!(
+            status.starts_with("Could not move Late: ") && status.contains("into the past"),
+            "{status}"
+        );
     }
 }
