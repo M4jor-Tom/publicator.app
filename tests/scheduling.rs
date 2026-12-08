@@ -2,7 +2,8 @@ use chrono::{Timelike, Weekday};
 use publicator::config::Config;
 use publicator::model::Publications;
 use publicator::scheduling::{
-    MoveTarget, Profile, move_publication, profiles, repack, resolve_wall_clock, slots,
+    MoveTarget, Profile, holds_reserved_place, move_publication, profiles, repack,
+    resolve_wall_clock, slots,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -298,6 +299,25 @@ fn repack_keeps_a_held_automatic_rows_date_and_its_capacity() {
         rows[1]["apparitionTimestampIfDifferentThanSubmission"],
         later
     );
+}
+
+/// Locked, delivered, held and unknown-profile rows hold a place before the queue.
+#[test]
+fn reserved_places_are_locked_delivered_held_or_unknown_profile_rows() {
+    let all = profiles(&queues()).unwrap();
+    let held = HashSet::from(["held".to_owned()]);
+    let reserved = |row: Value| holds_reserved_place(&row, &all, &held);
+    assert!(reserved(json!({"uuid":"a", "scheduleIsManual":true})));
+    assert!(reserved(json!({"uuid":"b", "scheduleProfile":"default",
+        "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]})));
+    assert!(reserved(
+        json!({"uuid":"held", "scheduleProfile":"default"})
+    ));
+    assert!(reserved(json!({"uuid":"c", "scheduleProfile":"gone"})));
+    assert!(!reserved(
+        json!({"uuid":"d", "scheduleProfile":"other", "scheduleIsManual":false})
+    ));
+    assert!(!reserved(json!({"uuid":"e"})));
 }
 
 /// Tuesdays and Thursdays at 20:00 UTC, two places each; `now` is Friday Dec 4.
