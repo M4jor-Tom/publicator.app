@@ -19,6 +19,10 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 
 ## Native UI
 
+- Calendar drag, left out of #42's first slice: after a drop, glide each card whose date changed from its old place to its new one in about 300 ms (to or from the list's edge for a week out of view), with `Animation` and `window::frames`.
+- Calendar drag, left out of #42's first slice: scroll the list while a dragged card nears its top or bottom edge, so other weeks can be reached mid-drag.
+- Calendar, left out of #42's first slice: a lock toggle on each card and in the side panel, reachable from the keyboard, calling `DateEdit::Lock`/`Unlock`.
+
 - Schedule/Describe/Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.
 
 ## Testing
