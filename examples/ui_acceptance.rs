@@ -96,7 +96,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -181,7 +181,7 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
                 history,
             ]
         }
-        "mixed" => {
+        "mixed" | "reopen" => {
             for (name, color) in [
                 ("candidate-a.png", [140, 20, 120]),
                 ("candidate-b.png", [40, 120, 210]),
@@ -645,6 +645,119 @@ fn calendar_board_fixture(art: &Path) -> (Vec<Value>, Config) {
     config
         .schedule
         .insert("timezone".into(), toml::Value::String(zone.to_string()));
+    (rows, config)
+}
+
+/// The `calendar-slots` profiles: Tuesday, Thursday (a name long enough to wrap in its day
+/// column) and Saturday, two places each.
+const SLOT_PROFILES: &str = r#"
+[[profiles]]
+name = "tuesday"
+day = "tuesday"
+hour = 20
+per_slot = 2
+
+[[profiles]]
+name = "thursday_profile_with_a_name_long_enough_to_wrap"
+day = "thursday"
+hour = 18
+per_slot = 2
+
+[[profiles]]
+name = "saturday"
+day = "saturday"
+hour = 10
+per_slot = 2
+"#;
+
+/// The `calendar-slots` rows, each image `slots-<n>-<name>.png`, all after every profile's
+/// first upcoming slot so none turns past during a run. In week W, the first from Tuesday's
+/// second slot whose Tuesday and Saturday share a month: Tuesday's full slot, a queue member
+/// stored before a locked row, with a locked 15:30 card the same day; Thursday's slot with one
+/// card and one free place; Saturday's slot fully free. The next Tuesday's slot holds three
+/// locked cards. Two platformless rows have no date: the Unscheduled strip.
+fn calendar_slots_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let zone = chrono_tz::Pacific::Kiritimati;
+    let mut config = Config {
+        publicable: vec!["art".into()],
+        ..Config::default()
+    };
+    config
+        .schedule
+        .insert("timezone".into(), toml::Value::String(zone.to_string()));
+    config
+        .schedule
+        .extend(toml::from_str::<toml::Table>(SLOT_PROFILES).unwrap());
+    let now = chrono::Utc::now().timestamp();
+    let slots = publicator::scheduling::profiles(&config)
+        .unwrap()
+        .iter()
+        .map(|profile| publicator::scheduling::slots(profile, zone, now).unwrap())
+        .collect::<Vec<_>>();
+    let date = |at: i64| {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .with_timezone(&zone)
+            .date_naive()
+    };
+    let week = (1..)
+        .find(|&week| {
+            let tuesday = date(slots[0][week]);
+            (tuesday + chrono::Days::new(4)).month() == tuesday.month()
+        })
+        .unwrap();
+    let full = slots[0][week];
+    let thursday = date(full) + chrono::Days::new(2);
+    let partly = *slots[1].iter().find(|&&at| date(at) == thursday).unwrap();
+    let over = slots[0][week + 1];
+    let tuesday = "tuesday";
+    let rows = [
+        ("full-queue", Some(full), false, tuesday),
+        ("full-locked", Some(full), true, tuesday),
+        (
+            "custom",
+            Some(fixture_timestamp(zone, date(full), 15, 30)),
+            true,
+            tuesday,
+        ),
+        (
+            "partly",
+            Some(partly),
+            false,
+            "thursday_profile_with_a_name_long_enough_to_wrap",
+        ),
+        ("over-1", Some(over), true, tuesday),
+        ("over-2", Some(over), true, tuesday),
+        ("over-3", Some(over), true, tuesday),
+        ("unscheduled-1", None, false, tuesday),
+        ("unscheduled-2", None, false, tuesday),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, at, locked, profile))| {
+        let basename = format!("slots-{}-{name}.png", index + 1);
+        let path = art.join(&basename);
+        // fixture_color(0) is a near-black grey.
+        image(&path, fixture_color(index + 1));
+        let title = format!("Slots {name}");
+        let mut row = calendar_publication(
+            index as u64 + 1,
+            &title,
+            at.unwrap_or(now),
+            &basename,
+            Some(&path),
+            json!([]),
+        );
+        row["scheduleIsManual"] = json!(locked);
+        row["scheduleProfile"] = json!(profile);
+        if at.is_none() {
+            row.as_object_mut()
+                .unwrap()
+                .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+        }
+        row
+    })
+    .collect();
     (rows, config)
 }
 
@@ -1233,6 +1346,108 @@ mod tests {
         ));
     }
 
+    /// The rows sit where `calendar_slots_fixture` says, as `scheduling` reads them.
+    #[test]
+    fn calendar_slots_fixture_is_schema_valid_with_every_slot_state_and_distinct_colours() {
+        use publicator::{calendar, scheduling};
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("art");
+        fs::create_dir_all(&art).unwrap();
+        let (rows, config) = calendar_slots_fixture(&art);
+        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        initialize_publications_if_absent(&paths.json, &rows).unwrap();
+        let store = Store::new(paths, config.clone()).unwrap();
+        assert_eq!(store.read().unwrap(), rows);
+        let colors = (1..=rows.len())
+            .map(|n| {
+                let name = rows[n - 1]["files"][0]["basename"].as_str().unwrap();
+                image::open(art.join(name))
+                    .unwrap()
+                    .to_rgb8()
+                    .get_pixel(0, 0)
+                    .0
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(colors.len(), rows.len(), "every image has its own colour");
+
+        let zone = scheduling::timezone(&config).unwrap();
+        let profiles = scheduling::profiles(&config).unwrap();
+        let weekdays = profiles.iter().map(|p| p.weekday);
+        assert_eq!(weekdays.collect::<std::collections::HashSet<_>>().len(), 3);
+        assert!(profiles[1].name.len() > 40, "a name that wraps in a day");
+        let now = chrono::Utc::now().timestamp();
+        let slots = profiles
+            .iter()
+            .map(|profile| scheduling::slots(profile, zone, now).unwrap())
+            .collect::<Vec<_>>();
+        let events = calendar::timeline(&rows).unwrap();
+        let at = |n: usize| {
+            let uuid = format!("00000000-0000-4000-8000-{n:012}");
+            events
+                .iter()
+                .find(|event| event.uuid == uuid)
+                .map(|e| e.timestamp)
+        };
+        let local = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .with_timezone(&zone)
+        };
+        let at_instant = |ts: i64| events.iter().filter(|e| e.timestamp == ts).count();
+        let reserved = |n: usize| {
+            scheduling::holds_reserved_place(&rows[n - 1], &profiles, &Default::default())
+        };
+        // Full: the queue member is stored first, the locked row takes the first place.
+        let full = at(1).unwrap();
+        assert!(slots[0][1..].contains(&full));
+        assert_eq!((at(2), at_instant(full)), (Some(full), 2));
+        assert_eq!((reserved(1), reserved(2)), (false, true));
+        // Custom: 15:30 on the full slot's day.
+        let custom = local(at(3).unwrap());
+        assert_eq!(custom.date_naive(), local(full).date_naive());
+        assert_eq!(custom.format("%H:%M").to_string(), "15:30");
+        // Partly free, two days later, and the fully free Saturday of the same week and month.
+        let partly = at(4).unwrap();
+        assert!(slots[1][1..].contains(&partly) && at_instant(partly) == 1);
+        let saturday = local(full).date_naive() + chrono::Days::new(4);
+        assert_eq!(saturday.month(), local(full).month());
+        let free = *slots[2]
+            .iter()
+            .find(|&&ts| local(ts).date_naive() == saturday)
+            .unwrap();
+        assert!(free != slots[2][0] && at_instant(free) == 0);
+        // Over capacity: three locked rows in the next Tuesday slot.
+        let over = at(5).unwrap();
+        assert_eq!(
+            slots[0].iter().position(|&ts| ts == over),
+            slots[0].iter().position(|&ts| ts == full).map(|i| i + 1)
+        );
+        assert_eq!(
+            (at(6), at(7), at_instant(over)),
+            (Some(over), Some(over), 3)
+        );
+        assert!((5..=7).all(reserved) && profiles[0].per_slot == 2);
+        // Strip: no event for the two platformless rows.
+        assert_eq!((at(8), at(9)), (None, None));
+        assert!(rows[7..].iter().all(|row| row["apparitions"] == json!([])));
+        // No row on a first upcoming slot; the last month shown has no publication.
+        let firsts = slots.iter().map(|s| s[0]).collect::<Vec<_>>();
+        assert!(
+            events
+                .iter()
+                .all(|event| !firsts.contains(&event.timestamp))
+        );
+        let last = *calendar::months(&events, zone, now)
+            .unwrap()
+            .last()
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| local(event.timestamp).date_naive() < last)
+        );
+    }
+
     #[test]
     fn calendar_fixture_is_schema_valid_and_shares_exact_nearest_unknown_prompts_with_pick() {
         let dir = tempfile::tempdir().unwrap();
@@ -1726,6 +1941,27 @@ fn fixture_store(paths: Paths, config: Config, rows: &[Value], scenario: &str) -
     store
 }
 
+/// The scenario's rows and config.
+fn scenario_fixture(scenario: &str, dir: &Path, art: &Path) -> (Vec<Value>, Config) {
+    match scenario {
+        "calendar" => calendar_fixture(dir),
+        "calendar-plans" => calendar_plans_fixture(art),
+        "calendar-board" => calendar_board_fixture(art),
+        "calendar-slots" => calendar_slots_fixture(art),
+        "publish-start-date" => publish_start_date_fixture(art),
+        "prompt-search" => prompt_search_fixture(dir),
+        "prompt-search-missing-archive" => prompt_search_missing_archive_fixture(dir),
+        "gallery" => gallery_fixture(dir),
+        seed => (
+            fixture_rows(seed, art),
+            Config {
+                publicable: vec!["art".into()],
+                ..Config::default()
+            },
+        ),
+    }
+}
+
 fn main() -> iced::Result {
     let dir = arg("--fixture-dir");
     let scenario = arg("--scenario").to_string_lossy().into_owned();
@@ -1735,22 +1971,7 @@ fn main() -> iced::Result {
     let settings_path = dir.join("native-fixture.json");
     let settings = load_fixture_settings(&dir);
     fs::write(dir.join("tags.txt"), "fixture-tag\n").unwrap();
-    let (rows, mut config) = match scenario.as_str() {
-        "calendar" => calendar_fixture(&dir),
-        "calendar-plans" => calendar_plans_fixture(&art),
-        "calendar-board" => calendar_board_fixture(&art),
-        "publish-start-date" => publish_start_date_fixture(&art),
-        "prompt-search" => prompt_search_fixture(&dir),
-        "prompt-search-missing-archive" => prompt_search_missing_archive_fixture(&dir),
-        "gallery" => gallery_fixture(&dir),
-        seed => (
-            fixture_rows(if seed == "reopen" { "mixed" } else { seed }, &art),
-            Config {
-                publicable: vec!["art".into()],
-                ..Config::default()
-            },
-        ),
-    };
+    let (rows, mut config) = scenario_fixture(&scenario, &dir, &art);
     config.tags = Some("tags.txt".into());
     config.tiers = settings.tiers.clone();
     config.galleries = settings.galleries.clone();
