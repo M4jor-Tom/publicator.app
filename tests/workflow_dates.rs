@@ -1,11 +1,14 @@
 mod common;
 use common::{Fixture, epoch, row};
 use publicator::{
+    config::Config,
     error::Error,
     images::{Candidate, file_sha512},
+    scheduling::{MoveTarget, repack},
     workflow::{DateEdit, delete_publication, edit_date, pick},
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 fn candidate(f: &Fixture, name: &str) -> Candidate {
     let path = f.image(name, 10, 10);
@@ -219,4 +222,215 @@ fn delivered_publication_history_cannot_be_deleted() {
         ));
     }
     assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+}
+
+fn now() -> i64 {
+    epoch("2026-12-04T00:00:00Z")
+}
+
+/// Rows 1 to 5 queued on `default` (Tuesdays 20:00 UTC, two places): Dec 8 [1 2], Dec 15 [3 4],
+/// Dec 22 [5]. `other` has Thursdays.
+fn queues() -> Fixture {
+    let f = Fixture::with_config(Config {
+        schedule: toml::from_str(
+            "timezone='UTC'\n[[profiles]]\nname='default'\nday='tuesday'\nhour=20\nper_slot=2\n\
+             [[profiles]]\nname='other'\nday='thursday'\nhour=20\nper_slot=2",
+        )
+        .unwrap(),
+        ..Config::default()
+    });
+    let rows: Vec<_> = (1..=5)
+        .map(|n| {
+            let mut publication = row(n);
+            publication["scheduleProfile"] = json!("default");
+            publication
+        })
+        .collect();
+    f.write(json!(rows));
+    f.store
+        .mutate(|rows| repack(rows, f.store.config(), now(), &HashSet::new()))
+        .unwrap();
+    f
+}
+
+fn edit(f: &Fixture, n: u64, edit: DateEdit) -> publicator::error::Result<bool> {
+    edit_date(&f.store, &common::id(n), edit, now())
+}
+
+fn order(f: &Fixture) -> Vec<String> {
+    f.store
+        .read()
+        .unwrap()
+        .iter()
+        .map(|row| row["uuid"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn ids(numbers: &[u64]) -> Vec<String> {
+    numbers.iter().map(|n| common::id(*n)).collect()
+}
+
+fn saved(f: &Fixture, n: u64) -> Value {
+    f.store
+        .read()
+        .unwrap()
+        .into_iter()
+        .find(|row| row["uuid"] == common::id(n))
+        .unwrap()
+}
+
+fn day(d: u32) -> MoveTarget {
+    MoveTarget::Day(chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap())
+}
+
+#[test]
+fn lock_keeps_the_date_and_unlock_returns_the_row_to_queue_order() {
+    let f = queues();
+    assert!(!edit(&f, 3, DateEdit::Lock).unwrap());
+    assert_eq!(saved(&f, 3)["scheduleIsManual"], true);
+    assert_eq!(
+        saved(&f, 3)["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-15T20:00:00Z")
+    );
+    let locked = std::fs::read(&f.store.paths().json).unwrap();
+    edit(&f, 3, DateEdit::Lock).unwrap();
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), locked);
+
+    assert!(!edit(&f, 3, DateEdit::Unlock).unwrap());
+    assert_eq!(saved(&f, 3)["scheduleIsManual"], false);
+    let unlocked = std::fs::read(&f.store.paths().json).unwrap();
+    edit(&f, 3, DateEdit::Unlock).unwrap();
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), unlocked);
+
+    // Pinned on Wednesday Dec 9, row 5 unlocks into the queue before row 3, dated Dec 15.
+    edit(&f, 5, DateEdit::Epoch(epoch("2026-12-09T20:00:00Z"))).unwrap();
+    edit(&f, 5, DateEdit::Unlock).unwrap();
+    assert_eq!(order(&f), ids(&[1, 2, 5, 3, 4]));
+    assert_eq!(saved(&f, 5)["scheduleIsManual"], false);
+    assert_eq!(
+        saved(&f, 5)["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-15T20:00:00Z")
+    );
+}
+
+#[test]
+fn lock_refuses_a_row_without_a_planned_date() {
+    let f = Fixture::new();
+    let mut publication = row(1);
+    publication["scheduleProfile"] = json!("removed-profile");
+    f.write(json!([publication]));
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    let result = edit(&f, 1, DateEdit::Lock);
+    assert!(matches!(result, Err(Error::Validation(_))), "{result:?}");
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+}
+
+#[test]
+fn preset_puts_the_row_unlocked_at_the_end_of_that_profiles_queue() {
+    let f = queues();
+    assert!(!edit(&f, 2, DateEdit::Preset("default".into())).unwrap());
+    assert_eq!(order(&f), ids(&[1, 3, 4, 5, 2]));
+    assert_eq!(
+        saved(&f, 2)["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-22T20:00:00Z")
+    );
+
+    edit(&f, 1, DateEdit::Lock).unwrap();
+    // A profile change without a DeviantArt target resets nothing.
+    assert!(!edit(&f, 1, DateEdit::Preset("other".into())).unwrap());
+    // No other row is in the `other` queue, so the row keeps its place in the array.
+    assert_eq!(order(&f), ids(&[1, 3, 4, 5, 2]));
+    let moved = saved(&f, 1);
+    assert_eq!(moved["scheduleProfile"], "other");
+    assert_eq!(moved["scheduleIsManual"], false);
+    assert_eq!(
+        moved["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-10T20:00:00Z")
+    );
+}
+
+#[test]
+fn a_day_move_locks_the_row_at_its_time_of_day_and_closes_the_queue() {
+    let f = queues();
+    assert!(!edit(&f, 1, DateEdit::Move(day(12))).unwrap());
+    let moved = saved(&f, 1);
+    assert_eq!(
+        moved["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-12T20:00:00Z")
+    );
+    assert_eq!(moved["scheduleIsManual"], true);
+    assert_eq!(moved["scheduleProfile"], "default");
+    let dates: Vec<_> = [2, 3, 4, 5]
+        .map(|n| saved(&f, n)["apparitionTimestampIfDifferentThanSubmission"].clone())
+        .into();
+    let tuesday = |d| json!(epoch(&format!("2026-12-{d:02}T20:00:00Z")));
+    assert_eq!(dates, [8, 8, 15, 15].map(tuesday));
+
+    edit(&f, 2, DateEdit::Epoch(epoch("2026-12-09T18:30:00Z"))).unwrap();
+    edit(&f, 2, DateEdit::Move(day(13))).unwrap();
+    assert_eq!(
+        saved(&f, 2)["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-13T18:30:00Z")
+    );
+}
+
+#[test]
+fn moves_locks_and_unlocks_are_refused_without_writing() {
+    let f = queues();
+    let place = |slot: &str, place| {
+        DateEdit::Move(MoveTarget::Place {
+            profile: "default".into(),
+            slot: epoch(slot),
+            place,
+        })
+    };
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    for target in [
+        place("2026-12-09T20:00:00Z", 0),
+        place("2026-12-01T20:00:00Z", 0),
+        place("2026-12-08T20:00:00Z", 2),
+        DateEdit::Move(MoveTarget::Place {
+            profile: "removed-profile".into(),
+            slot: epoch("2026-12-08T20:00:00Z"),
+            place: 0,
+        }),
+        DateEdit::Move(day(3)),
+    ] {
+        let result = edit(&f, 1, target.clone());
+        assert!(matches!(result, Err(Error::Validation(_))), "{target:?}");
+    }
+    let missing = edit_date(&f.store, "missing", DateEdit::Lock, now());
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+    let lock = publicator::publish_journal::publisher_lock(f.root.path()).unwrap();
+    let busy = edit(&f, 1, place("2026-12-15T20:00:00Z", 0));
+    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    drop(lock);
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+
+    let mut delivered = saved(&f, 1);
+    delivered["apparitions"] =
+        json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
+    f.write(json!([delivered]));
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    for target in [
+        place("2026-12-15T20:00:00Z", 0),
+        DateEdit::Move(day(12)),
+        DateEdit::Lock,
+        DateEdit::Unlock,
+    ] {
+        let result = edit(&f, 1, target);
+        assert!(
+            matches!(&result, Err(Error::InvalidState(message)) if message.contains("locked after delivery")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+
+    // Typing a custom past date stays allowed.
+    let f = queues();
+    edit(&f, 1, DateEdit::Custom("2026-12-01T19:30".into())).unwrap();
+    assert_eq!(
+        saved(&f, 1)["apparitionTimestampIfDifferentThanSubmission"],
+        epoch("2026-12-01T19:30:00Z")
+    );
 }

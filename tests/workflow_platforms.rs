@@ -3,7 +3,10 @@ use common::{Fixture, id, row, with_blank_metadata};
 use publicator::{
     config::Config,
     error::Error,
-    workflow::{PlatformOptions, listed_in_publish, owed, save_options, select},
+    scheduling::MoveTarget,
+    workflow::{
+        DateEdit, PlatformOptions, edit_date, listed_in_publish, owed, save_options, select,
+    },
 };
 use serde_json::json;
 
@@ -303,6 +306,65 @@ fn absent_apparitions_behave_like_an_empty_collection() {
     malformed["apparitions"] = json!({});
     f.write(json!([malformed]));
     assert!(select(&f.store, None, "deviantart", true).is_err());
+}
+
+#[test]
+fn a_profile_change_resets_unsent_deviantart_options_to_the_new_defaults() {
+    let config = Config {
+        tiers: vec!["Gold".into(), "Silver".into()],
+        galleries: vec!["Art".into(), "Sketch".into()],
+        schedule: toml::from_str::<toml::Table>(
+            r#"timezone="UTC"
+profiles = [
+    {name="a", day="tuesday", default_tiers=["Gold"], default_galleries=["Art"], default_price=3.5},
+    {name="b", day="thursday", default_tiers=["Silver"]},
+]"#,
+        )
+        .unwrap(),
+        ..Config::default()
+    };
+    let f = Fixture::with_config(config);
+    let other = json!({"platformName":"subscribestar","state":"unpublished","priceIfNotFree":9.0});
+    let mut p = row(1);
+    p["scheduleProfile"] = json!("a");
+    p["apparitions"] = json!([
+        other.clone(),
+        {"platformName":"deviantart","state":"unpublished","tiers":["Silver"],"galleries":["Art","Sketch"],"priceIfNotFree":2.0}
+    ]);
+    f.write(json!([p]));
+    let now = common::epoch("2026-12-04T00:00:00Z");
+    let edit = |edit| edit_date(&f.store, &id(1), edit, now).unwrap();
+    let place = |profile: &str, slot| {
+        DateEdit::Move(MoveTarget::Place {
+            profile: profile.into(),
+            slot: common::epoch(slot),
+            place: 0,
+        })
+    };
+    let options = || f.read()[0]["apparitions"][1].clone();
+
+    let before = options();
+    assert!(!edit(place("a", "2026-12-15T20:00:00Z")));
+    assert_eq!(
+        options(),
+        before,
+        "a move within the profile keeps the options"
+    );
+
+    assert!(edit(place("b", "2026-12-10T20:00:00Z")));
+    assert_eq!(
+        options(),
+        json!({"platformName":"deviantart","state":"unpublished","tiers":["Silver"]})
+    );
+    assert_eq!(f.read()[0]["apparitions"][0], other);
+
+    assert!(edit(DateEdit::Preset("a".into())));
+    assert_eq!(
+        options(),
+        json!({"platformName":"deviantart","state":"unpublished","tiers":["Gold"],"galleries":["Art"],"priceIfNotFree":3.5})
+    );
+    assert_eq!(f.read()[0]["apparitions"][0], other);
+    assert!(!edit(DateEdit::Preset("a".into())));
 }
 
 /// 2026-12-01T00:00:00 Europe/Paris.

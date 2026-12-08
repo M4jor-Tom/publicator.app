@@ -4,7 +4,10 @@ use crate::{
     images::{Candidate, file_sha512, published_file_fields},
     model::{RECORDED_SHA512_KEYS, effective_schedule, has_delivery_success, validate_metadata},
     publish_journal::{PublishJournal, publisher_lock},
-    scheduling::{profiles, repack, resolve_wall_clock},
+    scheduling::{
+        MoveTarget, move_publication, position_of, profiles, repack, resolve_wall_clock,
+        to_queue_end, unlock,
+    },
     store::Store,
 };
 use chrono_tz::Tz;
@@ -49,6 +52,9 @@ pub enum DateEdit {
     Custom(String),
     Epoch(i64),
     Suggested,
+    Move(MoveTarget),
+    Lock,
+    Unlock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,9 +86,8 @@ pub struct MetadataPatch {
 }
 
 fn find_mut<'a>(rows: &'a mut [Value], uuid: &str) -> Result<&'a mut Value> {
-    rows.iter_mut()
-        .find(|row| row.get("uuid").and_then(Value::as_str) == Some(uuid))
-        .ok_or_else(|| Error::NotFound(uuid.to_owned()))
+    let index = position_of(rows, uuid)?;
+    Ok(&mut rows[index])
 }
 
 /// Runs `f` with the uuids that unresolved publish attempts name. The publisher lock, a
@@ -269,13 +274,84 @@ pub fn merge_generated_blanks(
     })
 }
 
-pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<()> {
+/// Returns whether a profile change, by a move or a preset, reset unsent DeviantArt options.
+pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
     with_held(store, |held| {
         store.mutate(|rows| {
-            apply_date_edit(editable(rows, uuid, held)?, edit, store.config())?;
-            repack(rows, store.config(), now, held)
+            let config = store.config();
+            let before = editable(rows, uuid, held)?.get("scheduleProfile").cloned();
+            let follows_profile = matches!(edit, DateEdit::Move(_) | DateEdit::Preset(_));
+            apply_to_queue(rows, uuid, edit, config, now, held)?;
+            repack(rows, config, now, held)?;
+            let row = find_mut(rows, uuid)?;
+            if follows_profile && row.get("scheduleProfile") != before.as_ref() {
+                reset_options(row, config)
+            } else {
+                Ok(false)
+            }
         })
     })
+}
+
+fn apply_to_queue(
+    rows: &mut Vec<Value>,
+    uuid: &str,
+    edit: DateEdit,
+    config: &Config,
+    now: i64,
+    held: &HashSet<String>,
+) -> Result<()> {
+    match edit {
+        DateEdit::Move(target) => move_publication(rows, uuid, &target, config, now, held),
+        DateEdit::Unlock => unlock(rows, uuid, config, held),
+        DateEdit::Preset(name) => preset(rows, uuid, &name, config, held),
+        edit => apply_date_edit(find_mut(rows, uuid)?, edit, config),
+    }
+}
+
+/// Gives every unsent DeviantArt target the row's profile defaults, removing those it lacks.
+fn reset_options(row: &mut Value, config: &Config) -> Result<bool> {
+    let defaults = new_apparition("deviantart", row["scheduleProfile"].as_str(), config)?;
+    let mut reset = false;
+    let apps = row.get_mut("apparitions").and_then(Value::as_array_mut);
+    for app in apps.into_iter().flatten().filter(|app| {
+        app["platformName"] == "deviantart" && app["state"] != "published_or_scheduled"
+    }) {
+        for key in ["tiers", "galleries", "priceIfNotFree"] {
+            match defaults.get(key) {
+                Some(value) => app[key] = value.clone(),
+                None => {
+                    if let Some(object) = app.as_object_mut() {
+                        object.shift_remove(key);
+                    }
+                }
+            }
+        }
+        reset = true;
+    }
+    Ok(reset)
+}
+
+/// Clears the pin and puts the row at the end of profile `name`'s queue.
+fn preset(
+    rows: &mut Vec<Value>,
+    uuid: &str,
+    name: &str,
+    config: &Config,
+    held: &HashSet<String>,
+) -> Result<()> {
+    if !profiles(config)?.iter().any(|profile| profile.name == name) {
+        return Err(Error::Validation(format!(
+            "unknown schedule profile {name:?}"
+        )));
+    }
+    let row = find_mut(rows, uuid)?;
+    row["scheduleProfile"] = json!(name);
+    row["scheduleIsManual"] = json!(false);
+    row.as_object_mut()
+        .unwrap()
+        .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    to_queue_end(rows, uuid, name, config, held)
 }
 
 fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<()> {
@@ -289,24 +365,26 @@ fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<(
             row["apparitionTimestampIfDifferentThanSubmission"] = json!(ts);
             row["scheduleIsManual"] = json!(true);
         }
-        DateEdit::Preset(name) => {
-            if !profiles(config)?.iter().any(|profile| profile.name == name) {
-                return Err(Error::Validation(format!(
-                    "unknown schedule profile {name:?}"
-                )));
-            }
-            row["scheduleProfile"] = json!(name);
-            row["scheduleIsManual"] = json!(false);
-            row.as_object_mut()
-                .unwrap()
-                .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-        }
         DateEdit::Suggested => {
             row["scheduleIsManual"] = json!(false);
             row.as_object_mut()
                 .unwrap()
                 .shift_remove("apparitionTimestampIfDifferentThanSubmission");
             row.as_object_mut().unwrap().shift_remove("scheduleProfile");
+        }
+        DateEdit::Lock => {
+            if row
+                .get("apparitionTimestampIfDifferentThanSubmission")
+                .is_none()
+            {
+                return Err(Error::Validation(
+                    "a publication without a planned date cannot be locked".into(),
+                ));
+            }
+            row["scheduleIsManual"] = json!(true);
+        }
+        DateEdit::Preset(_) | DateEdit::Move(_) | DateEdit::Unlock => {
+            unreachable!("edit_date applies them to the whole queue")
         }
     }
     Ok(())

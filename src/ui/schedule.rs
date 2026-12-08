@@ -14,16 +14,21 @@ use iced::{
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn edit_date(application: &Application, uuid: &str, edit: DateEdit, now: i64) -> Result<()> {
+/// Returns whether a profile change reset the row's unsent DeviantArt options.
+pub fn edit_date(application: &Application, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
     application.mutate(Some(uuid), |store| {
         workflow::edit_date(store, uuid, edit, now)
     })
 }
 
 /// The single path for preset, custom and suggested date saves: any of them supersedes the
-/// row's unsaved custom input.
+/// row's unsaved custom input. A preset that resets DeviantArt options says so.
 pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Message> {
     app.custom_dates.remove(&uuid);
+    let profile = match &edit {
+        DateEdit::Preset(name) => name.clone(),
+        _ => String::new(),
+    };
     let application = app.application.clone();
     app.busy = true;
     Task::perform(
@@ -37,9 +42,13 @@ pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Mes
                 .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
                 .map_err(|error| error.to_string())
         },
-        |result| Message::WorkflowFinished {
-            message: "Saved schedule date".into(),
-            result,
+        move |result| Message::WorkflowFinished {
+            message: if result == Ok(true) {
+                format!("Tiers and price now follow {profile}")
+            } else {
+                "Saved schedule date".into()
+            },
+            result: result.map(|_reset| ()),
         },
     )
 }

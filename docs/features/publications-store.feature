@@ -38,6 +38,15 @@ Feature: Persist publication state in publications.json
       And no selection or delivery changes the publication's fields; delivery is computed from its apparitions, never stored
       And successful deliveries and their URLs are preserved
 
+    Scenario: A profile change resets unsent DeviantArt options
+      Given a publication on profile "a" with an unsent DeviantArt target
+      When a move or the preset picker puts it on profile "b"
+      Then the target's tiers, price and galleries become "b"'s defaults
+      And each default "b" does not set is cleared
+      And sent entries and other platforms' targets are unchanged
+      And the caller is told the options were reset, while a move within "a" resets nothing
+      And after a preset that reset them, the Schedule tab shows "Tiers and price now follow b"
+
     Scenario: A delivery or unresolved attempt was recorded since the list loaded
       When a cell or column is changed under the publisher lock
       Then current receipts and the fresh store protect unresolved rows and successful cells

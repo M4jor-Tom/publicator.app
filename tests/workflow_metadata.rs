@@ -100,7 +100,8 @@ fn title_description_and_date_are_locked_after_delivery() {
             &id(1),
             DateEdit::Epoch(1_900_000_000),
             1_700_000_000,
-        ),
+        )
+        .map(|_reset| ()),
         save_generated_pair(&f.store, &id(1), &row_pair(), &pair),
         merge_generated_blanks(&f.store, &id(1), &row_pair(), &pair),
     ] {

@@ -166,6 +166,55 @@ per_slot = 1"#,
 }
 
 #[tokio::test]
+async fn a_preset_that_resets_deviantart_options_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let config = Config {
+        publicable: vec!["images".into()],
+        tiers: vec!["Gold".into()],
+        schedule: toml::from_str(
+            r#"profiles = [{name="Paid", day="tuesday", default_tiers=["Gold"], default_price=3.5},
+            {name="Free", day="thursday"}]"#,
+        )
+        .unwrap(),
+        ..Config::default()
+    };
+    let store = Arc::new(publicator::store::Store::new(paths, config).unwrap());
+    let mut row = common::row(1);
+    row["scheduleProfile"] = json!("Paid");
+    row["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished",
+        "tiers":["Gold"],"priceIfNotFree":3.5}]);
+    std::fs::write(
+        &store.paths().json,
+        serde_json::to_vec(&json!([row])).unwrap(),
+    )
+    .unwrap();
+    let (mut app, _) = App::from_application(
+        Arc::new(common::offline_app(store.clone())),
+        UiOptions {
+            openrouter_model: None,
+            ai_timeout: Duration::from_secs(300),
+        },
+    );
+    let _ = app.update(Message::LoadFinished(0, Ok(store.read().unwrap().into())));
+    for (profile, status) in [
+        ("Free", "Tiers and price now follow Free"),
+        ("Free", "Saved schedule date"),
+    ] {
+        let task = app.update(Message::PresetDate {
+            uuid: common::id(1),
+            profile: profile.into(),
+        });
+        common::ui::finish_workflow(&mut app, task).await;
+        assert_eq!(app.status_message(), Some(status));
+    }
+    assert_eq!(
+        store.read().unwrap()[0]["apparitions"],
+        json!([{"platformName":"deviantart","state":"unpublished"}])
+    );
+}
+
+#[tokio::test]
 async fn pick_dispatch_persists_candidate_before_refreshing_phase() {
     let (mut app, _application, store, root) = app_with_rows(json!([]));
     let image_dir = root.path().join("images");
