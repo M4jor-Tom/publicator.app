@@ -16,7 +16,7 @@ use iced::{
 use std::path::Path;
 
 pub const ACCENT: Color = color!(0x88aacc);
-const WARNING: Color = color!(0xe0a800);
+pub const WARNING: Color = color!(0xe0a800);
 pub const ERROR: Color = color!(0xff9090);
 pub const MUTED: Color = color!(0x888888);
 pub const TODAY: Color = color!(0x4caf50);
@@ -372,9 +372,13 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// Confirmed events are outlined when upcoming and dimmed when past. Pending frames
-/// are drawn separately over the button.
-pub fn event(upcoming: bool, dashed: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Confirmed Calendar cards are outlined when upcoming and dimmed when past. Pending frames
+/// are drawn separately over the button; a focused card is outlined in the accent instead.
+pub fn event(
+    upcoming: bool,
+    dashed: bool,
+    focused: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         background: Some(
             if status == button::Status::Hovered {
@@ -389,12 +393,31 @@ pub fn event(upcoming: bool, dashed: bool) -> impl Fn(&Theme, button::Status) ->
         } else {
             color!(0x777777)
         },
-        border: Border::default()
-            .rounded(3)
-            .width(if upcoming && !dashed { 2 } else { 0 })
-            .color(EVENT_OUTLINE),
+        border: if focused {
+            Border::default().rounded(3).width(2).color(ACCENT)
+        } else {
+            Border::default()
+                .rounded(3)
+                .width(if upcoming && !dashed { 2 } else { 0 })
+                .color(EVENT_OUTLINE)
+        },
         ..button::Style::default()
     }
+}
+
+/// A Calendar badge outlined in its state's colour.
+pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        boxed(
+            color!(0x1a1a1a),
+            Border::default().rounded(2).width(1).color(color),
+        )
+    }
+}
+
+/// The Calendar's side panel: unlike a card's #2a2a2a, so card probes never take it for one.
+pub fn panel(_: &Theme) -> container::Style {
+    boxed(color!(0x242424), Border::default().rounded(8))
 }
 
 fn field_border(focused: bool) -> Border {

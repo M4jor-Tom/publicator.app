@@ -287,68 +287,107 @@ fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
 /// One line of per-platform delivery: DA, then SubscribeStar, then others in record order.
 /// Undelivered entries of a platform that is not owed the publication are left out.
 pub fn status_line(state: &App, publication: &Value) -> String {
-    let config = state.application.store().config();
+    let apparitions = listed_apparitions(state.application.store().config(), publication);
+    if apparitions.is_empty() {
+        return "No platform selected".into();
+    }
+    apparitions
+        .into_iter()
+        .map(|app| {
+            let label = match platform_name(app) {
+                "deviantart" => "DA",
+                "subscribestar" => "SubscribeStar",
+                other => other,
+            };
+            format!(
+                "{label}: {}",
+                platform_status(state, publication, app).label()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The apparitions a status shows, DA, then SubscribeStar, then others in record order;
+/// undelivered entries of a platform that is not owed the publication are left out.
+pub(super) fn listed_apparitions<'a>(config: &Config, publication: &'a Value) -> Vec<&'a Value> {
     let mut apparitions: Vec<&Value> = publication
         .get("apparitions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|app| {
-            let name = app.get("platformName").and_then(Value::as_str);
             !matches!(
-                delivery(config, publication, name.unwrap_or_default()),
+                delivery(config, publication, platform_name(app)),
                 Delivery::NotOwed
             )
         })
         .collect();
-    if apparitions.is_empty() {
-        return "No platform selected".into();
-    }
-    apparitions.sort_by_key(
-        |app| match app.get("platformName").and_then(Value::as_str) {
-            Some("deviantart") => 0,
-            Some("subscribestar") => 1,
-            _ => 2,
-        },
-    );
+    apparitions.sort_by_key(|app| platform_rank(platform_name(app)));
     apparitions
-        .into_iter()
-        .map(|app| platform_status(state, publication, app))
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
-fn platform_status(state: &App, publication: &Value, apparition: &Value) -> String {
-    let name = apparition
+/// DA first, then SubscribeStar, then the rest.
+pub(super) fn platform_rank(platform: &str) -> u8 {
+    match platform {
+        "deviantart" => 0,
+        "subscribestar" => 1,
+        _ => 2,
+    }
+}
+
+pub(super) fn platform_name(apparition: &Value) -> &str {
+    apparition
         .get("platformName")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let status = if name == "deviantart" {
-        deviantart_status(state, publication)
-    } else if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled") {
-        "sent"
-    } else {
-        "ready"
-    };
-    let label = match name {
-        "deviantart" => "DA",
-        "subscribestar" => "SubscribeStar",
-        other => other,
-    };
-    format!("{label}: {status}")
+        .unwrap_or_default()
 }
 
-fn deviantart_status(state: &App, publication: &Value) -> &'static str {
+/// One platform's delivery status, as the Publish tab and the Calendar badges show it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlatformStatus {
+    Sent,
+    Ready,
+    Incomplete,
+    Failed,
+    Unknown,
+}
+
+impl PlatformStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Ready => "ready",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// DA comes from its publish outcome, else ready when sendable, else incomplete; other
+/// platforms are sent or ready.
+pub fn platform_status(state: &App, publication: &Value, apparition: &Value) -> PlatformStatus {
+    if platform_name(apparition) != "deviantart" {
+        return if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled")
+        {
+            PlatformStatus::Sent
+        } else {
+            PlatformStatus::Ready
+        };
+    }
     let uuid = publication["uuid"].as_str().unwrap_or_default();
     match state
         .publish_cell_outcome(uuid)
         .map(|outcome| outcome.state)
     {
-        Some(PublishCellState::Success) => "sent",
-        Some(PublishCellState::SafeFailed) => "failed",
-        Some(PublishCellState::Unknown) => "unknown",
-        _ if pending_deviantart(state.application.store().config(), publication) => "ready",
-        _ => "incomplete",
+        Some(PublishCellState::Success) => PlatformStatus::Sent,
+        Some(PublishCellState::SafeFailed) => PlatformStatus::Failed,
+        Some(PublishCellState::Unknown) => PlatformStatus::Unknown,
+        _ if pending_deviantart(state.application.store().config(), publication) => {
+            PlatformStatus::Ready
+        }
+        _ => PlatformStatus::Incomplete,
     }
 }
 

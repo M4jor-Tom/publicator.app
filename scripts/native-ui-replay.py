@@ -40,7 +40,7 @@ CONTROL = (0xE9, 0xE9, 0xED)  # browser-grey buttons, pick lists and checked box
 CONTROL_PRESSED = (0xD0, 0xD0, 0xD7)  # active tab or choice; hovered pick list
 HOVER = (0xC7, 0xC7, 0xD9)  # hovered button, checkbox or scrollbar thumb
 PAGE = (0x1A, 0x1A, 0x1A)  # page background, as in the gutters between cards
-CARD = (0x2A, 0x2A, 0x2A)  # workflow cards and calendar chips
+CARD = (0x2A, 0x2A, 0x2A)  # workflow and Calendar cards
 HEADER = (0x11, 0x11, 0x11)  # header and footer bars
 WHITE = (0xFF, 0xFF, 0xFF)  # text inputs and editors
 INK = (0xEE, 0xEE, 0xEE)  # page and viewer text
@@ -50,8 +50,9 @@ ACCENT = (0x88, 0xAA, 0xCC)
 MUTED = (0x88, 0x88, 0x88)
 DAY = (0x22, 0x22, 0x22)
 TODAY = (0x4C, 0xAF, 0x50)  # the current month's heading; today's outline
-CHIP_HOVER = (0x33, 0x33, 0x33)
-CHIP_OUTLINE = (0x21, 0x96, 0xF3)
+CARD_HOVER = (0x33, 0x33, 0x33)  # a hovered Calendar card
+FRAME = (0x21, 0x96, 0xF3)  # a Calendar card's sent (solid) or pending (dashed) frame
+PANEL = (0x24, 0x24, 0x24)  # the Calendar's side panel
 PROMPT_EXACT = (0xEE, 0xF4, 0xEE)
 PROMPT_TEXT = (0xF7, 0xF7, 0xF7)  # a prompt panel's text lines
 RAIL = (0x32, 0x32, 0x32)  # scrollbar rail; also an unchecked checkbox
@@ -884,7 +885,8 @@ def launch_and_close_every_scenario(ctx):
                 app.look(lambda img: not cards(img, content(img)), f"an empty {scenario} {tab}")
         elif scenario == "calendar":
             navigate(app, "Calendar")
-            app.look(lambda img: len(img.boxes(DAY, content(img), 40, 40)) > 20, "calendar month grid")
+            # Today's week of image cards can fill the window: a week of day cells is the grid.
+            app.look(lambda img: len(img.boxes(DAY, content(img), 40, 40)) >= 7, "calendar month grid")
         check(app.digest() == before, f"{scenario}: rendering changed publications.json")
         close_and_wait(app)
 
@@ -1824,13 +1826,6 @@ def gated_publish_survives_every_close_route(ctx):
     check(len(app.lines("worker-calls.jsonl")) == 1, "cancel after current still sent later cells")
 
 
-def month_heading(img):
-    """The top of the current month's (green) heading, or None while it is out of view."""
-    region, _ = list_view(img)
-    heading = [stem for stem in img.stems(TODAY, region) if stem[3] <= 30]
-    return min(stem[1] for stem in heading) if heading else None
-
-
 def on_today(img):
     """The list is scrolled down and shows today's (green) outlined cell. Its week is at the
     top unless the list ends first: late in the month the scroll clamps at the bottom."""
@@ -1838,138 +1833,72 @@ def on_today(img):
     return thumb and thumb[1] > region[1] + 4 and img.boxes(TODAY, region, 60, 60)
 
 
-def calendar_days(img):
-    """The current month's day cells in view, in day order, as boxes from a day's label strip
-    (its #222 fill around the day number, above any event) down to the next week's labels.
-    Days grow with their events and every border anti-aliases, so labels, not borders, locate
-    them. Empty while the current month's heading is out of view."""
-    region, _ = list_view(img)
-    heading = month_heading(img)
-    if heading is None:
-        return []
-    weeks = []
-    strips = [b for b in img.boxes(DAY, (region[0], heading, region[2], region[3]), 100, 8) if labelled(img, b)]
-    for strip in sorted(strips, key=lambda b: b[1]):
-        if weeks and strip[1] - weeks[-1][0][1] <= 4:
-            weeks[-1].append(strip)
-        elif not weeks or strip[1] - weeks[-1][0][1] >= 76:  # a week is at least 78 px tall
-            weeks.append([strip])
-    days = []
-    for index, week in enumerate(weeks):
-        bottom = weeks[index + 1][0][1] - 4 if index + 1 < len(weeks) else region[3]
-        days += [(x, y, w, bottom - y) for x, y, w, _ in sorted(week)]
-    return days
+def panel(img):
+    """The Calendar's side panel, or None while it is closed."""
+    found = img.boxes(PANEL, content(img), 250, 200)
+    return found[0] if found else None
 
 
-def labelled(img, box):
-    """A label strip shows its day number (dim grey #777 text) at its top-left; the space under
-    an event, or beside an opened event's (white) text and (coloured) artwork, does not."""
-    x, y, _, _ = box
-    corner = [img.px(i, j) for j in range(y, y + 12) for i in range(x, x + 20)]
-    return any(p[0] > 0x50 for p in corner) and all(p[0] == p[1] == p[2] <= 0x80 for p in corner)
+def board(img):
+    """The Calendar board: the content area left of the panel, when open."""
+    region = content(img)
+    side = panel(img)
+    return (region[0], region[1], side[0] if side else region[2], region[3])
 
 
-def chips(img, cell=None):
-    """Event chips (#2a2a2a; #333 when hovered), top to bottom, optionally within a day."""
-    region = area(cell) if cell else content(img)
-    found = [box for color in (CARD, CHIP_HOVER) for box in img.boxes(color, region, 30, 10) if box[3] < 80]
-    return sorted(found, key=lambda box: box[1])
+def thumbs(img, palette):
+    """Card thumbnails on the board by fixture image name (the largest box of each colour)."""
+    return dict(palette.blocks(img, board(img)))
 
 
-def day_events(app, day, now):
-    """Titles of the events the calendar shows on `day` of the current month, in its order: one
-    per apparition at its row's schedule, in a stable timestamp sort."""
-    found = []
-    for row in app.rows():
-        local = datetime.datetime.fromtimestamp(schedule_of(row), KIRITIMATI)
-        if (local.year, local.month, local.day) == (now.year, now.month, day):
-            title = "AI metadata pending" if needs_generation(row) else row["title"]
-            found += [(schedule_of(row), title)] * len(row.get("apparitions", []))
-    return [title for _, title in sorted(found, key=lambda event: event[0])]
+def preview_in_panel(img, palette, name):
+    """The panel and its large preview of `name`, once both show."""
+    side = panel(img)
+    big = side and [box for found, box in palette.blocks(img, area(side)) if found == name and box[2] >= 200]
+    return big and (img, side, big[0])
 
 
-def whole_month(app, count):
-    return app.look(lambda img: len(days := calendar_days(img)) == count and days, "the whole current month")
+def select_card(app, palette, name):
+    """Click `name`'s card thumbnail; return the capture, panel and its preview once open."""
+    app.click(center(thumbs(app.last, palette)[name]))
+    return app.look(lambda img: preview_in_panel(img, palette, name), f"{name}'s panel")
 
 
-def artwork(img, rgb):
-    """An opened event's 120 px artwork, letterboxed to its aspect ratio."""
-    return img.boxes(tuple(rgb), content(img), 100, 50)
+def reveal(app, palette, names, what):
+    """From the end of the board (panel closed), scroll up until every image in `names` shows
+    whole; return that capture."""
+    def whole(img):
+        region, _ = list_view(img)
+        found = [thumbs(img, palette).get(name) for name in names]
+        return all(b and b[1] > region[1] + 2 and b[1] + b[3] < region[3] - 2 for b in found) and img
 
-
-def expand(app, count, day, index, rgb):
-    """Open the `index`th event of `day`; once its artwork shows (opening grows the day), scroll
-    the current month's heading to the top, so the whole opened day is in view, and return the
-    capture and the month's cells."""
     jump(app, 1.0)
-    app.click(center(chips(app.last, whole_month(app, count)[day - 1])[index]))
-    img = app.look(lambda img: artwork(img, rgb) and img, "the opened event's artwork")
-    heading = month_heading(img)
-    check(heading is not None, "opening an event scrolled the current month away")
-    scroll_by(app, heading - list_view(img)[0][1] - 4)
-    days = app.look(lambda img: len(days := calendar_days(img)) >= day and days, f"day {day} in view")
-    return app.last, days
+    for _ in range(12):
+        try:
+            return app.look(whole, what, 5)
+        except Failure:
+            pass
+        region, _ = list_view(app.last)
+        known = [b for b in (thumbs(app.last, palette).get(n) for n in names) if b]
+        scroll_by(app, -200 if not known or min(b[1] for b in known) <= region[1] + 2 else 200)
+    raise Failure(f"{what} never all in view")
 
 
-@story
-def calendar_zone_prompts_overflow_url_and_jumps(ctx):
-    """Configured-zone day buckets, exact/nearest/unknown prompts, a long prompt kept inside its
-    growing day, the actual URL opened, and a jump that shows its target."""
-    app = ctx.launch("calendar", size=(1100, 1500))  # a day with its long prompt open fits
-    manifest = {e["title"]: e for e in json.loads((app.fixture / "calendar-fixture-manifest.json").read_text())}
-    now = datetime.datetime.now(KIRITIMATI)
-    count = (datetime.date(now.year + now.month // 12, now.month % 12 + 1, 1) - datetime.timedelta(days=1)).day
-    navigate(app, "Calendar")
-    # First opening: scrolled past the history to today's week.
-    app.look(on_today, "Calendar to open on today's week")
-    jump(app, 1.0)
-    # Zone boundary: local day 1 holds the 00:xx events that are the previous month in UTC, and
-    # shows every one of them (a chip per apparition), however many.
-    first = day_events(app, 1, now)
-    shown = len(chips(app.last, whole_month(app, count)[0]))
-    check(shown == len(first) >= 3, f"day 1 shows {shown} of its {len(first)} events")
-    check(all(datetime.datetime.fromtimestamp(manifest[t]["timestamp"], datetime.timezone.utc).month != now.month
-              for t in first), "fixture boundary events are not across the UTC month")
-    kinds = [manifest[t]["prompt"] for t in first]
-    # Exact prompt: the long panel stays inside its (grown) day; the actual URL opens.
-    exact = manifest[first[kinds.index("exact")]]
-    img, days = expand(app, count, 1, kinds.index("exact"), exact["rgb"])
-    panel = img.boxes(PROMPT_EXACT, content(img), 40, 40)[0]
-    check(panel[3] > 150, f"12-line exact prompt panel only {panel[3]} px tall")
-    check(within(panel, area(days[0])), f"exact prompt panel {panel} overflows day 1 {days[0]}")
-    url, _ = buttons(img, area(days[0]), 40)[:2]
-    status = header_status(img)
-    app.click(center(url))
-    wait_until(lambda: (app.fixture / "opened-urls.log").exists(), "the URL opener")
-    check((app.fixture / "opened-urls.log").read_text() == "https://example.test/calendar-actual\n",
-          "wrong URL opened")
-    img = app.look(lambda img: header_status(img) != status and img, "the opened URL's status line")
-    app.click(center(chips(img, calendar_days(img)[0])[kinds.index("exact")]))
-    app.look(lambda img: not img.boxes(PROMPT_EXACT, content(img), 40, 40), "the exact prompt to close")
-    # Nearest (amber, every lineage) and unknown (muted) prompt states, each inside day 1.
-    for kind, probe in (("nearest", lambda img, day: img.boxes(NOTICE, area(day), 20, 20)),
-                        ("unknown", lambda img, day: img.stems(MUTED, area(day)))):
-        img, days = expand(app, count, 1, kinds.index(kind), manifest[first[kinds.index(kind)]]["rgb"])
-        check(probe(img, days[0]), f"no {kind} prompt state inside day 1")
-        app.click(center(chips(img, days[0])[kinds.index(kind)]))
-        app.look(lambda img: not artwork(img, manifest[first[kinds.index(kind)]]["rgb"]), f"the {kind} event to close")
-    # Jump: open the complete, dated pending target; Publish shows it first, on screen and marked.
-    target = manifest["Calendar jump target pending"]
-    day = datetime.datetime.fromtimestamp(target["timestamp"], KIRITIMATI).day
-    img, days = expand(app, count, day, day_events(app, day, now).index(target["title"]), target["rgb"])
-    app.click(center(buttons(img, area(days[day - 1]), 40)[-1]))  # Open publication
-    app.look(lambda img: tabs(img)[3][1], "Publish to open from Calendar")
-    color = tuple(target["rgb"])
-    app.look(lambda img: any(img.px(x, y) == color for y in range(list_view(img)[0][1], list_view(img)[0][1] + 140, 3)
-                             for x in range(20, 200, 3)) and img.stems(WARNING, list_view(img)[0]),
-             "the jump target first and marked in Publish")
-    close_and_wait(app)
+def card_top(img, thumb):
+    """The time strip (#2a2a2a, #333 hovered) atop the card holding `thumb`: a frame covers the
+    card's side padding, so its background does not reach around the thumbnail."""
+    x, y, w, _ = thumb
+    for color in (CARD, CARD_HOVER):
+        for box in img.boxes(color, (x - 6, y - 30, x + w + 6, y), 20, 6):
+            if box[0] <= x + 2 and box[0] + box[2] >= x + w - 2:
+                return box
+    return None
 
 
-def chip_frame(img, chip):
-    """Measure blue runs at the chip's top edge, just inside its rounded corners."""
-    x, y, w, _ = chip
-    rows = [img.runs(CHIP_OUTLINE, j, x + 6, x + w - 6) for j in range(y - 2, y + 2)]
+def card_frame(img, card):
+    """Measure blue runs at the top edge of a card (its time strip), inside its rounded corners."""
+    x, y, w, _ = card
+    rows = [img.runs(FRAME, j, x + 6, x + w - 6) for j in range(y - 2, y + 2)]
     runs = max(rows, key=lambda runs: sum(b - a for a, b in runs))
     if not runs:
         return "none"
@@ -1980,36 +1909,215 @@ def chip_frame(img, chip):
     return "partial"
 
 
+def focus_edge(img):
+    """The top edge of the keyboard focus's accent outline (badge outlines are narrower)."""
+    edges = img.boxes(ACCENT, board(img), 50, 2)
+    return edges[0] if edges else None
+
+
+def viewer_open(img):
+    """The full-window viewer's black backdrop."""
+    return any(box[2] >= 400 for box in img.boxes((0, 0, 0), None, 400, 300))
+
+
 @story
-def calendar_plans_and_delivery_frames(ctx):
+def calendar_zone_cards_prompts_url_and_jump(ctx):
+    """Configured-zone day buckets with one card per publication, exact/nearest/unknown prompts
+    in the panel, the actual URL opened, and a jump that shows its target."""
+    app = ctx.launch("calendar", size=(1100, 1500))
+    entries = json.loads((app.fixture / "calendar-fixture-manifest.json").read_text())
+    manifest = {e["title"]: e for e in entries}
+    palette = Palette((e["basename"], e["rgb"]) for e in entries if e["rgb"])
+    before = app.digest()
+    now = datetime.datetime.now(KIRITIMATI)
+    navigate(app, "Calendar")
+    # First opening: scrolled past the history to today's week.
+    app.look(on_today, "Calendar to open on today's week")
+    # Zone boundary: local day 1 holds the 00:xx publications that are the previous month in UTC,
+    # one card each, the two-apparition boundary row included, stacked in time order.
+    local = lambda e: datetime.datetime.fromtimestamp(e["timestamp"], KIRITIMATI)
+    first = sorted((e for e in entries if e["rgb"] and local(e).date() == now.date().replace(day=1)
+                    and local(e).hour == 0), key=lambda e: e["timestamp"])
+    check(len(first) == 3, f"day 1 holds {len(first)} fixture publications")
+    check(all(datetime.datetime.fromtimestamp(e["timestamp"], datetime.timezone.utc).month != now.month
+              for e in first), "fixture boundary events are not across the UTC month")
+    img = reveal(app, palette, [e["basename"] for e in first], "day 1's cards")
+    for e in first:
+        shown = len(img.boxes(tuple(e["rgb"]), board(img), 20, 20))
+        check(shown == 1, f"{e['title']} shows {shown} cards")
+    boxes = [thumbs(img, palette)[e["basename"]] for e in first]
+    check(all(abs(b[0] - boxes[0][0]) <= 2 for b in boxes) and [b[1] for b in boxes] == sorted(b[1] for b in boxes),
+          f"day 1's cards are not one column in time order: {boxes}")
+    kinds = {e["prompt"]: e for e in first}
+    # Exact prompt: its long panel; the actual URL opens.
+    img, side, _ = select_card(app, palette, kinds["exact"]["basename"])
+    prompt = img.boxes(PROMPT_EXACT, area(side), 40, 40)
+    check(prompt and prompt[0][3] > 150, f"12-line exact prompt panel missing or short: {prompt}")
+    actions = buttons(img, area(side), 40)
+    check(len(actions) == 3, f"exact panel shows {len(actions)} buttons: Close, Open actual URL, Open publication")
+    status = header_status(img)
+    app.click(center(actions[1]))
+    wait_until(lambda: (app.fixture / "opened-urls.log").exists(), "the URL opener")
+    check((app.fixture / "opened-urls.log").read_text() == "https://example.test/calendar-actual\n",
+          "wrong URL opened")
+    app.look(lambda img: header_status(img) != status and img, "the opened URL's status line")
+    # Nearest (amber) and unknown (a muted line under the muted file name) prompt states.
+    img, side, _ = select_card(app, palette, kinds["nearest"]["basename"])
+    check(img.boxes(NOTICE, area(side), 20, 20), "no nearest prompt state in the panel")
+    img, side, _ = select_card(app, palette, kinds["unknown"]["basename"])
+    rows = sorted({y for _, y, _, _ in img.stems(MUTED, area(side))})
+    lines = [y for index, y in enumerate(rows) if index == 0 or y - rows[index - 1] > 8]
+    check(len(lines) >= 2 and not img.boxes(PROMPT_EXACT, area(side), 20, 20)
+          and not img.boxes(NOTICE, area(side), 20, 20), "no unknown prompt state in the panel")
+    # Jump: open the complete, dated pending target; Publish shows it first, on screen and marked.
+    target = manifest["Calendar jump target pending"]
+    app.park()
+    app.key("Escape")  # the board's scrollbar is at the window's edge only without the panel
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+    reveal(app, palette, [target["basename"]], "the jump target's card")
+    img, side, _ = select_card(app, palette, target["basename"])
+    app.click(center(buttons(img, area(side), 40)[-1]))  # Open publication
+    app.look(lambda img: tabs(img)[3][1], "Publish to open from Calendar")
+    color = tuple(target["rgb"])
+    app.look(lambda img: any(img.px(x, y) == color for y in range(list_view(img)[0][1], list_view(img)[0][1] + 140, 3)
+                             for x in range(20, 200, 3)) and img.stems(WARNING, list_view(img)[0]),
+             "the jump target first and marked in Publish")
+    check(app.digest() == before, "the Calendar changed publications.json")
+    close_and_wait(app)
+
+
+@story
+def calendar_cards_and_frames(ctx):
+    """One card per publication, a dated plan and a two-platform delivery included: dashed while
+    nothing is sent, solid once something is, dimmed without a frame once past and fully sent.
+    The plan's panel offers only Open publication."""
     app = ctx.launch("calendar-plans", size=(1100, 1500))
     before = app.json_path.read_bytes()
+    palette = Palette.files(app.fixture.glob("art/plan-fixture-*.png"))
+    colors = {name: rgb for rgb, name in palette.name.items()}
+    names = [f"plan-fixture-{index}.png" for index in range(3)]  # past sent, future plan, future mixed
     navigate(app, "Calendar")
-    listed = app.look(lambda img: len(found := chips(img)) == 5 and found,
-                      "two past and three future Calendar chips")
-    # Fixture dates are a week before and after today. Within a day, the plan is earlier
-    # than the mixed deliveries; the saved pending entry comes before the confirmed one.
-    img = app.last
-    frames = [chip_frame(img, chip) for chip in listed]
-    check(frames == ["dashed", "none", "dashed", "dashed", "solid"], f"unexpected Calendar frames: {frames}")
-    # The 11 px chip font can have exact-colour strokes only a few pixels wide.
-    check(img.boxes((0x77,) * 3, area(listed[1]), min_w=3), "past confirmed title is not dimmed")
+    img = app.look(lambda img: all(n in thumbs(img, palette) for n in names) and img,
+                   "the past and two future cards' thumbnails")
+    for name in names:
+        shown = len(img.boxes(colors[name], board(img), 20, 20))
+        check(shown == 1, f"{name} shows on {shown} cards")
+    listed = [card_top(img, thumbs(img, palette)[name]) for name in names]
+    check(all(listed), f"a thumbnail has no card above it: {listed}")
+    frames = [card_frame(img, card) for card in listed]
+    check(frames == ["none", "dashed", "solid"], f"unexpected Calendar frames: {frames}")
+    # The 11 px time can have exact-colour strokes only a few pixels wide.
+    check(img.boxes((0x77,) * 3, area(listed[0]), min_w=3), "the past sent card is not dimmed")
     img.save(ctx.root / "frames.png")
 
-    plan = app.row("00000000-0000-4000-8000-000000000002")
-    rgb = file_color(app.fixture / "art" / plan["files"][0]["basename"])
-    app.click(center(listed[2]))
-    img = app.look(lambda img: artwork(img, rgb) and img, "the expanded plan's fixture artwork")
-    actions = buttons(img, content(img), 40)
-    check(len(actions) == 1, f"the plan should have only Open publication, got {len(actions)} actions")
+    img, side, _ = select_card(app, palette, names[1])
+    actions = buttons(img, area(side), 40)
+    check(len(actions) == 2, f"the plan's panel should offer only Close and Open publication, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
-    img.save(ctx.root / "expanded-plan.png")
-    app.click(center(actions[0]))
+    img.save(ctx.root / "plan-panel.png")
+    app.click(center(actions[-1]))
     # Dated with complete metadata, the plan lacks nothing: Publish opens.
     app.look(lambda img: tabs(img)[3][1], "Publish to open from the plan")
     check(app.json_path.read_bytes() == before, "navigating from the plan changed publications.json")
     close_and_wait(app)
     check(app.json_path.read_bytes() == before, "closing the fixture changed publications.json")
+
+
+# The `calendar-board` rows with artwork, in board order (all today); a missing-artwork row follows.
+BOARD = [f"board-{index}-{name}.png" for index, name in
+         enumerate(("not-owed", "ready", "sent", "incomplete", "failed", "unknown"))]
+
+
+def paired(img, palette, minimum):
+    """The day's first two thumbnails side by side, each at least `minimum` px wide."""
+    found = thumbs(img, palette)
+    a, b = found.get(BOARD[0]), found.get(BOARD[1])
+    return a and b and abs(a[1] - b[1]) <= 2 and b[0] >= a[0] + a[2] and min(a[2], b[2]) >= minimum
+
+
+def board_loaded(app, palette):
+    return app.look(lambda img: all(n in thumbs(img, palette) for n in BOARD) and img,
+                    "every board card's thumbnail, without a click")
+
+
+@story
+def calendar_board_layout_and_badges(ctx):
+    """The board spans the window and shows each card's thumbnail and badges unclicked; a day
+    pairs its cards when they fit (also beside the panel) and stacks them in a narrow window."""
+    app = ctx.launch("calendar-board", size=(1440, 900))
+    before = app.json_path.read_bytes()
+    palette = Palette.files(app.fixture.glob("art/board-*.png"))
+    navigate(app, "Calendar")
+    img = board_loaded(app, palette)
+    check(paired(img, palette, 88), f"the day's first thumbnails are not paired ≥ 88 px: {thumbs(img, palette)}")
+    right = max(x + w for x, _, w, _ in img.boxes(DAY, content(img), 40, 40))
+    check(right > img.w - 60, f"the month grid ends at x={right} of {img.w}")
+    img.save(ctx.root / "board-1440x900.png")
+
+    app.click(center(thumbs(img, palette)[BOARD[1]]))
+    img = app.look(lambda img: preview_in_panel(img, palette, BOARD[1]) and paired(img, palette, 64) and img,
+                   "the panel's preview, with the day's thumbnails still paired ≥ 64 px beside it")
+    img.save(ctx.root / "panel-1440x900.png")
+    app.park()
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+
+    app.resize(900, 900)
+
+    def stacked_pair(img):
+        found = thumbs(img, palette)
+        a, b = found.get(BOARD[0]), found.get(BOARD[1])
+        return a and b and b[1] >= a[1] + a[3] and abs(a[0] - b[0]) <= 2 and img
+
+    img = app.look(stacked_pair, "the day's cards stacked in a 900 px window")
+    img.save(ctx.root / "narrow.png")
+    check(app.json_path.read_bytes() == before, "viewing the board changed publications.json")
+    close_and_wait(app)
+
+
+@story
+def calendar_panel_url_viewer_keyboard_and_jump(ctx):
+    """The read-only panel: the stored URL opens, the preview opens the viewer, Escape closes the
+    viewer before the panel, Tab outlines the first card and Enter opens it, Open publication
+    jumps; publications.json never changes."""
+    app = ctx.launch("calendar-board", size=(1440, 900))
+    before = app.json_path.read_bytes()
+    palette = Palette.files(app.fixture.glob("art/board-*.png"))
+    navigate(app, "Calendar")
+    board_loaded(app, palette)
+    img, side, preview = select_card(app, palette, BOARD[2])
+    actions = buttons(img, area(side), 40)
+    check(len(actions) == 3, f"the sent card's panel shows {len(actions)} buttons: Close, Open actual URL, Open publication")
+    status = header_status(img)
+    app.click(center(actions[1]))
+    wait_until(lambda: (app.fixture / "opened-urls.log").exists(), "the URL opener")
+    check((app.fixture / "opened-urls.log").read_text() == "https://example.test/board-sent\n",
+          "wrong URL opened")
+    app.look(lambda img: header_status(img) != status, "the opened URL's status line")
+
+    app.click(center(preview))
+    app.look(viewer_open, "the viewer over the whole window")
+    app.key("Escape")
+    app.look(lambda img: not viewer_open(img) and panel(img), "Escape to close only the viewer")
+    app.park()
+    app.key("Escape")
+    img = app.look(lambda img: not panel(img) and img, "a second Escape to close the panel")
+    check(not focus_edge(img), "a card is outlined before any Tab")
+
+    app.key("Tab")
+    img = app.look(lambda img: focus_edge(img) and img, "Tab to outline a card")
+    edge, first = focus_edge(img), thumbs(img, palette)[BOARD[0]]
+    check(edge[0] <= first[0] and edge[0] + edge[2] >= first[0] + first[2] and edge[1] < first[1],
+          f"Tab outlined {edge}, not the first card in board order {first}")
+    img.save(ctx.root / "focused.png")
+    app.key("Return")
+    img, side, _ = app.look(lambda img: preview_in_panel(img, palette, BOARD[0]),
+                            "Enter to open the focused card's panel")
+    app.click(center(buttons(img, area(side), 40)[-1]))  # Open publication
+    # Complete, dated and pending, the row lacks nothing: Publish opens.
+    app.look(lambda img: tabs(img)[3][1], "Publish to open from the panel")
+    check(app.json_path.read_bytes() == before, "the Calendar changed publications.json")
+    close_and_wait(app)
 
 
 @story

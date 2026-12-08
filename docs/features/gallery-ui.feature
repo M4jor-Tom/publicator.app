@@ -21,10 +21,10 @@ Feature: Review artwork in the native gallery
     Scenario: Scroll to unseen previews
       When pending placeholders come within one thumbnail of the viewport
       Then at most four previews load concurrently and more load as places free up
-      And compact Calendar events request artwork only when expanded
+      And Calendar cards follow the same rule with their own four
 
     Scenario: Inspect a loaded thumbnail
-      When the user clicks a loaded thumbnail in any workflow tab or expanded Calendar event
+      When the user clicks a loaded thumbnail in any workflow tab or the Calendar panel
       Then the original fits a full-window black viewer, or the cached preview is used for mp4
       And the fitted image opens first, with no text visible
       And if the clicked publication has a description, including a current draft, one downward wheel step reveals its wrapped text and further scrolling can reach the end

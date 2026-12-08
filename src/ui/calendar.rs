@@ -1,10 +1,15 @@
-use super::{App, Message, style};
+use super::{
+    App, Message,
+    publish::{self, PlatformStatus},
+    style,
+};
 use crate::{
     artwork,
     calendar::{self, Event},
-    model::Delivery,
+    model::{deliveries_complete, has_delivery_success, metadata_complete, needs_generation},
     prompts::PromptMatch,
     scheduling,
+    workflow::{SELECTION_PLATFORMS, owed},
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use iced::{
@@ -14,7 +19,7 @@ use iced::{
         widget::{Id, Operation, Tree, operation},
     },
     mouse,
-    widget::{button, column, container, row, space, stack, text},
+    widget::{button, column, container, row, scrollable, space, stack, text},
 };
 
 /// The id of the current month's week row that contains today.
@@ -37,7 +42,7 @@ pub struct Preparation {
 
 pub fn view(state: &App) -> Element<'_, Message> {
     let rows = state.publications.as_deref().unwrap_or_default();
-    let mut content = column![].spacing(8).max_width(1100);
+    let mut content = column![].spacing(8);
     if let Some(error) = &state.calendar_error {
         return text(format!("Calendar unavailable: {error}"))
             .color(style::ERROR)
@@ -64,20 +69,81 @@ pub fn view(state: &App) -> Element<'_, Message> {
     let today = DateTime::<Utc>::from_timestamp(now, 0)
         .map(|instant| instant.with_timezone(&zone).date_naive());
     content = content.push(text(format!("Publication dates — {zone}")).color(style::MUTED));
+    let cards = cards(rows, &events);
     match calendar::months(&events, zone, now) {
         Ok(months) => {
             for month in months {
-                content = content.push(month_view(state, &events, month, today, now, zone));
+                content = content.push(month_view(state, &cards, month, today, now, zone));
             }
         }
         Err(error) => content = content.push(text(error.to_string())),
     }
-    super::tab_scrollable(super::Tab::Calendar, content).into()
+    // The board keeps its tree slot whether or not the panel follows it, so no scroll resets.
+    let panel = state
+        .calendar_selected
+        .as_deref()
+        .and_then(|uuid| panel_view(state, uuid));
+    row![super::tab_scrollable(super::Tab::Calendar, content)]
+        .push(panel)
+        .spacing(PANEL_GAP)
+        .into()
+}
+
+/// The selected publication's panel width, right of the board.
+const PANEL_WIDTH: f32 = 320.0;
+const PANEL_GAP: f32 = 16.0;
+/// The page's padding on each side of the board.
+const PAGE_PADDING: f32 = 20.0;
+const DAY_PADDING: f32 = 2.0;
+const CARD_PADDING: f32 = 2.0;
+const CARD_GAP: f32 = 4.0;
+/// The tallest card thumbnail; it is as wide as its card.
+const THUMB_HEIGHT: f32 = 120.0;
+
+/// One card per dated publication, in board order (`timeline`'s stable timestamp order): the
+/// publication's first event, which carries its shared date, and its row.
+pub(super) fn cards<'e, 'r>(rows: &'r [Value], events: &'e [Event]) -> Vec<(&'e Event, &'r Value)> {
+    let by_uuid = rows
+        .iter()
+        .filter_map(|row| Some((row.get("uuid")?.as_str()?, row)))
+        .collect::<HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    events
+        .iter()
+        .filter(|event| seen.insert(event.uuid.as_str()))
+        .filter_map(|event| Some((event, *by_uuid.get(event.uuid.as_str())?)))
+        .collect()
+}
+
+/// The card uuids in board order, as Tab moves through them.
+pub(super) fn card_order(rows: &[Value]) -> Vec<String> {
+    let events = calendar::timeline(rows).unwrap_or_default();
+    cards(rows, &events)
+        .into_iter()
+        .map(|(event, _)| event.uuid.clone())
+        .collect()
+}
+
+/// Whether a day's cards fit two to a row: each thumbnail at least 88 px wide, or 64 px
+/// beside the panel. Otherwise they stack.
+fn paired(window_width: f32, panel_open: bool) -> bool {
+    let (panel, minimum) = if panel_open {
+        (PANEL_WIDTH + PANEL_GAP, 64.0)
+    } else {
+        (0.0, 88.0)
+    };
+    let day = (window_width - 2.0 * PAGE_PADDING - panel) / 7.0;
+    (day - 2.0 * DAY_PADDING - CARD_GAP) / 2.0 - 2.0 * CARD_PADDING >= minimum
+}
+
+/// The preview key of a Calendar card's thumbnail; other tabs' loaders ignore it.
+pub(super) fn preview_key(uuid: &str) -> String {
+    format!("calendar:{uuid}")
 }
 
 pub(super) fn month_view<'a>(
     state: &'a App,
-    events: &[Event],
+    cards: &[(&Event, &'a Value)],
     month: NaiveDate,
     today: Option<NaiveDate>,
     now: i64,
@@ -91,6 +157,7 @@ pub(super) fn month_view<'a>(
     };
     let days = days_in_month(month);
     let first_weekday = month.weekday().num_days_from_monday() as usize;
+    let pairs = paired(state.window_width, state.calendar_selected.is_some());
     // A grid cell is its background and, laid out apart, its content (see the week stack below).
     let background = || container(space()).width(Length::Fill).height(Length::Fill);
     let blank = || -> (Element<'a, Message>, Element<'a, Message>) {
@@ -114,20 +181,31 @@ pub(super) fn month_view<'a>(
     let mut cells = (0..first_weekday).map(|_| blank()).collect::<Vec<_>>();
     for day in 1..=days {
         let date = month.with_day(day).unwrap();
-        let mut cell =
-            column![text(day.to_string()).size(11).color(iced::color!(0x777777))].spacing(2);
-        for event in events
+        let day_cards = cards
             .iter()
-            .filter(|event| event_date(event, zone) == Some(date))
-        {
-            cell = cell.push(event_view(state, event, now, zone));
+            .filter(|(event, _)| event_date(event, zone) == Some(date))
+            .map(|(event, publication)| card_view(state, event, publication, now, zone))
+            .collect::<Vec<_>>();
+        let mut cell =
+            column![text(day.to_string()).size(11).color(iced::color!(0x777777))].spacing(CARD_GAP);
+        let mut day_cards = day_cards.into_iter();
+        while let Some(first) = day_cards.next() {
+            cell = cell.push(if pairs {
+                // A lone last card keeps its half, so every thumbnail of the day is as wide.
+                let second = day_cards
+                    .next()
+                    .unwrap_or_else(|| space().width(Length::Fill).into());
+                row![first, second].spacing(CARD_GAP).into()
+            } else {
+                first
+            });
         }
-        // Like the web's 78px table cell: a minimum that grows to show every event.
+        // Like the web's 78px table cell: a minimum that grows to show every card.
         cells.push((
             background().style(style::day(Some(date) == today)).into(),
             container(row![space().height(74.0), cell])
                 .width(Length::Fill)
-                .padding(2)
+                .padding(DAY_PADDING)
                 .into(),
         ));
     }
@@ -157,13 +235,6 @@ pub(super) fn month_view<'a>(
     section.push(weeks).into()
 }
 
-fn event_key(event: &Event) -> String {
-    match &event.apparition {
-        Some(apparition) => format!("{}:{}", event.uuid, apparition.index),
-        None => format!("{}:plan", event.uuid),
-    }
-}
-
 fn days_in_month(month: NaiveDate) -> u32 {
     let next = if month.month() == 12 {
         NaiveDate::from_ymd_opt(month.year() + 1, 1, 1).unwrap()
@@ -173,20 +244,25 @@ fn days_in_month(month: NaiveDate) -> u32 {
     (next - month).num_days() as u32
 }
 
-pub(super) fn event_prompt_view<'a>(state: &'a App, event: &Event) -> Option<Element<'a, Message>> {
-    let artwork = state.calendar_art(&event.uuid).map(|(path, _)| path);
+pub(super) fn prompt_view<'a>(state: &'a App, publication: &Value) -> Option<Element<'a, Message>> {
+    let uuid = publication.get("uuid")?.as_str()?;
+    let artwork = state.calendar_art(uuid).map(|(path, _)| path);
     let data_dir = &state.application.store().paths().data_dir;
     state
         .prompt_matches
-        .get(&prompt_path(artwork, data_dir, event)?)
+        .get(&prompt_path(artwork, data_dir, basename(publication))?)
         .map(super::prompt::view)
 }
 
-/// Where an event's prompt is matched: its resolved artwork, else `data_dir/<basename>`.
-fn prompt_path(artwork: Option<&Path>, data_dir: &Path, event: &Event) -> Option<PathBuf> {
+fn basename(publication: &Value) -> Option<&str> {
+    publication.pointer("/files/0/basename")?.as_str()
+}
+
+/// Where a publication's prompt is matched: its resolved artwork, else `data_dir/<basename>`.
+fn prompt_path(artwork: Option<&Path>, data_dir: &Path, basename: Option<&str>) -> Option<PathBuf> {
     artwork
         .map(Path::to_owned)
-        .or_else(|| event.basename.as_deref().map(|name| data_dir.join(name)))
+        .or_else(|| basename.map(|name| data_dir.join(name)))
 }
 
 fn event_date(event: &Event, zone: chrono_tz::Tz) -> Option<NaiveDate> {
@@ -194,60 +270,240 @@ fn event_date(event: &Event, zone: chrono_tz::Tz) -> Option<NaiveDate> {
         .map(|instant| instant.with_timezone(&zone).date_naive())
 }
 
-fn event_view<'a>(
+fn card_view<'a>(
     state: &'a App,
     event: &Event,
+    publication: &'a Value,
     now: i64,
     zone: chrono_tz::Tz,
 ) -> Element<'a, Message> {
+    let uuid = event.uuid.as_str();
     let local_time = DateTime::<Utc>::from_timestamp(event.timestamp, 0)
         .map(|instant| instant.with_timezone(&zone).format("%H:%M").to_string())
         .unwrap_or_else(|| "time unavailable".into());
-    let key = event_key(event);
-    let expanded = state.calendar_expanded.contains(&key);
-    let dashed = event
-        .apparition
-        .as_ref()
-        .is_none_or(|apparition| apparition.delivery == Delivery::Unpublished);
-    let chip = button(text(format!("{local_time} {}", event.title)).size(11))
-        .padding([2, 4])
-        .width(Length::Fill)
-        .style(style::event(event.timestamp >= now, dashed))
-        .on_press(Message::ToggleCalendarEvent(key));
-    let chip = if dashed {
-        stack![chip].push(Element::new(DashedFrame)).into()
-    } else {
-        Element::from(chip)
+    let thumbnail = match state.calendar_artwork.get(uuid) {
+        Some(Err(_)) => text("Artwork unavailable")
+            .size(11)
+            .color(style::MUTED)
+            .into(),
+        // The card selects on press: its thumbnail does not open the viewer.
+        _ => style::art(
+            state.calendar_previews.get(uuid),
+            None,
+            false,
+            THUMB_HEIGHT,
+            &preview_key(uuid),
+            None,
+        ),
     };
-    if !expanded {
-        return chip;
+    let sent = has_delivery_success(publication);
+    let finished = event.timestamp < now && deliveries_complete(publication);
+    let focused = state.calendar_focus.as_deref() == Some(uuid);
+    let card = button(
+        column![
+            text(local_time).size(11),
+            thumbnail,
+            row(badges(state, publication).into_iter().map(badge_view))
+                .spacing(2)
+                .wrap()
+                .vertical_spacing(2),
+        ]
+        .spacing(2),
+    )
+    .padding(CARD_PADDING)
+    .width(Length::Fill)
+    .style(style::event(!finished, !sent, focused))
+    .on_press(Message::SelectCalendarCard(Some(uuid.to_owned())));
+    if sent || focused {
+        card.into()
+    } else {
+        stack![card].push(Element::new(DashedFrame)).into()
     }
-    let label = event
-        .apparition
-        .as_ref()
-        .map_or("Planned", |apparition| apparition.platform.as_str());
-    let mut item = column![
-        chip,
-        text(format!("{local_time} — {label} — {}", event.title)).size(12),
-        artwork_view(state, event),
+}
+
+/// A Calendar badge: letters and an ASCII status symbol, so no state is told by colour alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Badge {
+    pub text: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Accent,
+    Warn,
+    Bad,
+    Muted,
+}
+
+/// Description, then each badged platform (DA, SubscribeStar, others in record order), then
+/// the lock.
+pub fn badges(state: &App, publication: &Value) -> Vec<Badge> {
+    let badge = |text: String, tone| Badge { text, tone };
+    let mut badges = vec![if metadata_complete(publication) {
+        badge("D+".into(), Tone::Good)
+    } else {
+        badge("D-".into(), Tone::Bad)
+    }];
+    for (platform, status) in platforms(state, publication) {
+        let (symbol, tone) = mark(status.map(|(_, status)| status));
+        badges.push(badge(format!("{}{symbol}", platform_label(platform)), tone));
+    }
+    if publication.get("scheduleIsManual").and_then(Value::as_bool) == Some(true)
+        || has_delivery_success(publication)
+    {
+        badges.push(badge("lock".into(), Tone::Muted));
+    }
+    badges
+}
+
+/// The badged platforms in order, each with its apparition and status; none for a selection
+/// platform that is owed the publication but has no entry ("off").
+fn platforms<'a>(
+    state: &App,
+    publication: &'a Value,
+) -> Vec<(&'a str, Option<(&'a Value, PlatformStatus)>)> {
+    let config = state.application.store().config();
+    let mut found = publish::listed_apparitions(config, publication)
+        .into_iter()
+        .map(|app| {
+            let status = publish::platform_status(state, publication, app);
+            (publish::platform_name(app), Some((app, status)))
+        })
+        .collect::<Vec<_>>();
+    let entries = publication
+        .get("apparitions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for platform in SELECTION_PLATFORMS {
+        if !entries
+            .iter()
+            .any(|app| publish::platform_name(app) == platform)
+            && owed(config, publication, platform)
+        {
+            found.push((platform, None));
+        }
+    }
+    found.sort_by_key(|(platform, _)| publish::platform_rank(platform));
+    found
+}
+
+/// A platform badge's symbol and tone; `None` is "off".
+fn mark(status: Option<PlatformStatus>) -> (char, Tone) {
+    match status {
+        None => ('o', Tone::Muted),
+        Some(PlatformStatus::Sent) => ('+', Tone::Good),
+        Some(PlatformStatus::Ready) => ('*', Tone::Accent),
+        Some(PlatformStatus::Incomplete) => ('!', Tone::Warn),
+        Some(PlatformStatus::Failed) => ('x', Tone::Bad),
+        Some(PlatformStatus::Unknown) => ('?', Tone::Bad),
+    }
+}
+
+fn platform_label(platform: &str) -> String {
+    match platform {
+        "deviantart" => "DA".into(),
+        "subscribestar" => "SS".into(),
+        "pixiv" => "PX".into(),
+        other => other.chars().take(2).collect::<String>().to_uppercase(),
+    }
+}
+
+fn badge_view<'a>(badge: Badge) -> Element<'a, Message> {
+    let color = match badge.tone {
+        Tone::Good => style::TODAY,
+        Tone::Accent => style::ACCENT,
+        Tone::Warn => style::WARNING,
+        Tone::Bad => style::ERROR,
+        Tone::Muted => style::MUTED,
+    };
+    container(text(badge.text).size(10).color(color))
+        .padding([0, 2])
+        .style(style::badge(color))
+        .into()
+}
+
+/// The selected publication, read-only: nothing here writes the store.
+fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
+    let publication = state.publication(uuid)?;
+    let preview = match state.calendar_artwork.get(uuid) {
+        None => text("Checking artwork…").into(),
+        Some(Err(error)) => text(format!("Artwork unavailable: {error}")).into(),
+        // At most the cached 300 px thumbnail, never scaled up; it opens the viewer.
+        Some(Ok((original, _))) => style::art(
+            state.calendar_previews.get(uuid),
+            Some(original),
+            false,
+            300.0,
+            &preview_key(uuid),
+            Some(uuid),
+        ),
+    };
+    let title = if needs_generation(publication) {
+        "AI metadata pending"
+    } else {
+        publication
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let mut panel = column![
+        row![
+            text("Publication").font(style::BOLD).width(Length::Fill),
+            button(text("Close").size(12)).on_press(Message::SelectCalendarCard(None)),
+        ]
+        .align_y(iced::Alignment::Center),
+        preview,
+        text(basename(publication).unwrap_or_default())
+            .size(12)
+            .color(style::MUTED),
+        text(title).font(style::BOLD),
+        text(
+            publication
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        )
+        .size(13),
+        text(super::schedule::date_label(state, publication)),
     ]
-    .spacing(4);
-    if let Some(prompt) = event_prompt_view(state, event) {
-        item = item.push(prompt);
+    .spacing(8);
+    for (platform, status) in platforms(state, publication) {
+        let label = status.map_or("off", |(_, status)| status.label());
+        let mut line = row![
+            text(format!("{}: {label}", platform_label(platform)))
+                .size(13)
+                .width(Length::Fill)
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if let Some(url) = status
+            .and_then(|(app, _)| app.get("url")?.as_str())
+            .filter(|url| actual_http_url(url).is_ok())
+        {
+            line = line.push(
+                button(text("Open actual URL").size(12))
+                    .on_press(Message::OpenActualUrl(url.to_owned())),
+            );
+        }
+        panel = panel.push(line);
     }
-    if let Some(url) = event.url().filter(|url| actual_http_url(url).is_ok()) {
-        item = item.push(
-            button(text("Open actual URL").size(12))
-                .on_press(Message::OpenActualUrl(url.to_owned())),
-        );
+    if let Some(prompt) = prompt_view(state, publication) {
+        panel = panel.push(prompt);
     }
-    if state.publication_exists(&event.uuid) {
-        item = item.push(
-            button(text("Open publication").size(12))
-                .on_press(Message::JumpToPublication(event.uuid.clone())),
-        );
-    }
-    item.into()
+    panel = panel.push(
+        button(text("Open publication").size(12))
+            .on_press(Message::JumpToPublication(uuid.to_owned())),
+    );
+    Some(
+        container(scrollable(panel.padding(10)).height(Length::Fill))
+            .width(PANEL_WIDTH)
+            .height(Length::Fill)
+            .style(style::panel)
+            .into(),
+    )
 }
 
 /// Iced borders are solid. Paint dashes over the stock button without handling input.
@@ -313,25 +569,6 @@ impl Widget<Message, Theme, Renderer> for DashedFrame {
                 offset += 8.0;
             }
         }
-    }
-}
-
-fn artwork_view<'a>(state: &'a App, event: &Event) -> Element<'a, Message> {
-    match state.calendar_artwork.get(&event.uuid) {
-        None => text("Checking artwork…").into(),
-        Some(Err(error)) => text(format!("Artwork unavailable: {error}")).into(),
-        Some(Ok((original, _))) => match state.calendar_previews.get(&event.uuid) {
-            None | Some(None) => text("Loading thumbnail…").into(),
-            Some(Some(Ok(path))) => style::opens(
-                iced::widget::image(iced::widget::image::Handle::from_path(path))
-                    .width(Length::Fixed(120.0))
-                    .height(Length::Fixed(120.0)),
-                original,
-                path,
-                Some(&event.uuid),
-            ),
-            Some(Some(Err(error))) => text(format!("Preview unavailable: {error}")).into(),
-        },
     }
 }
 
@@ -419,7 +656,8 @@ pub(super) fn prepare_task(state: &mut App) -> Task<Message> {
                     .iter()
                     .filter_map(|event| {
                         let found = artwork.get(&event.uuid).and_then(|art| art.as_ref().ok());
-                        prompt_path(found.map(|(path, _)| path.as_path()), &data_dir, event)
+                        let basename = event.basename.as_deref();
+                        prompt_path(found.map(|(path, _)| path.as_path()), &data_dir, basename)
                     })
                     .collect();
                 let prompts = super::resolve_prompt_matches(
@@ -436,12 +674,10 @@ pub(super) fn prepare_task(state: &mut App) -> Task<Message> {
     )
 }
 
-/// Thumbnails for expanded events; collapsed chips show none.
+/// Thumbnails for the cards reported near the viewport and the selected one, at most 4 in
+/// flight; each finished one starts the next.
 pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
     let Some(rows) = state.publications.as_deref() else {
-        return Task::none();
-    };
-    let Ok(events) = calendar::timeline(rows) else {
         return Task::none();
     };
     let capacity = 4usize.saturating_sub(
@@ -451,16 +687,17 @@ pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
             .filter(|result| result.is_none())
             .count(),
     );
-    let mut seen = HashSet::new();
-    let records = events
+    let records = rows
         .iter()
-        .filter(|event| state.calendar_expanded.contains(&event_key(event)))
-        .filter_map(|event| {
-            let (source, sha) = state.calendar_art(&event.uuid)?;
-            if !seen.insert(&event.uuid) || state.calendar_previews.contains_key(&event.uuid) {
+        .filter_map(|row| {
+            let uuid = row.get("uuid")?.as_str()?;
+            let wanted = state.shown_previews.contains(&preview_key(uuid))
+                || state.calendar_selected.as_deref() == Some(uuid);
+            if !wanted || state.calendar_previews.contains_key(uuid) {
                 return None;
             }
-            Some((event.uuid.clone(), source.to_owned(), sha.to_owned()))
+            let (source, sha) = state.calendar_art(uuid)?;
+            Some((uuid.to_owned(), source.to_owned(), sha.to_owned()))
         })
         .take(capacity)
         .collect::<Vec<_>>();
@@ -535,7 +772,7 @@ pub(super) fn system_open_url(value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_date, event_key};
+    use super::event_date;
     use crate::calendar::timeline;
     use chrono::{NaiveDate, TimeZone, Utc};
     use chrono_tz::Europe::Paris;
@@ -573,7 +810,7 @@ mod tests {
             "apparitionTimestampIfDifferentThanSubmission":Utc.with_ymd_and_hms(2026, 1, 5, 23, 30, 0).unwrap().timestamp()
         });
         let event = timeline(&[row]).unwrap().remove(0);
-        assert_eq!(event_key(&event), "picked:plan");
+        assert_eq!(event.apparition, None);
         assert_eq!(
             event_date(&event, Paris),
             Some(NaiveDate::from_ymd_opt(2026, 1, 6).unwrap())
