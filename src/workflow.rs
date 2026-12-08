@@ -5,7 +5,8 @@ use crate::{
     model::{RECORDED_SHA512_KEYS, has_delivery_success, validate_metadata},
     publish_journal::{PublishJournal, publisher_lock},
     scheduling::{
-        MoveTarget, move_publication, position_of, profiles, repack, resolve_wall_clock, unlock,
+        MoveTarget, move_publication, position_of, profiles, repack, resolve_wall_clock,
+        to_queue_end, unlock,
     },
     store::Store,
 };
@@ -280,7 +281,7 @@ fn apply_to_queue(
     match edit {
         DateEdit::Move(target) => move_publication(rows, uuid, &target, config, now, held),
         DateEdit::Unlock => unlock(rows, uuid, config, held),
-        DateEdit::Preset(name) => preset(rows, uuid, &name, config),
+        DateEdit::Preset(name) => preset(rows, uuid, &name, config, held),
         edit => apply_date_edit(find_mut(rows, uuid)?, edit, config),
     }
 }
@@ -309,21 +310,25 @@ fn reset_options(row: &mut Value, config: &Config) -> Result<bool> {
 }
 
 /// Clears the pin and puts the row at the end of profile `name`'s queue.
-fn preset(rows: &mut Vec<Value>, uuid: &str, name: &str, config: &Config) -> Result<()> {
+fn preset(
+    rows: &mut Vec<Value>,
+    uuid: &str,
+    name: &str,
+    config: &Config,
+    held: &HashSet<String>,
+) -> Result<()> {
     if !profiles(config)?.iter().any(|profile| profile.name == name) {
         return Err(Error::Validation(format!(
             "unknown schedule profile {name:?}"
         )));
     }
-    let mut row = rows.remove(position_of(rows, uuid)?);
+    let row = find_mut(rows, uuid)?;
     row["scheduleProfile"] = json!(name);
     row["scheduleIsManual"] = json!(false);
     row.as_object_mut()
         .unwrap()
         .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-    // The array end is after every other member of the profile's queue.
-    rows.push(row);
-    Ok(())
+    to_queue_end(rows, uuid, name, config, held)
 }
 
 fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<()> {

@@ -527,6 +527,29 @@ fn move_to_place(
     Ok(())
 }
 
+/// Moves the row just after the last other member of `profile`'s queue, if one follows it.
+pub fn to_queue_end(
+    rows: &mut Publications,
+    uuid: &str,
+    profile: &str,
+    config: &Config,
+    held: &HashSet<String>,
+) -> Result<()> {
+    let index = position_of(rows, uuid)?;
+    let all_profiles = profiles(config)?;
+    let fallback = all_profiles
+        .first()
+        .ok_or_else(|| config_error("profiles is empty"))?;
+    let last = rows
+        .iter()
+        .rposition(|row| in_queue(row, profile, &fallback.name, held));
+    if let Some(last) = last.filter(|last| *last > index) {
+        let row = rows.remove(index);
+        rows.insert(last, row);
+    }
+    Ok(())
+}
+
 /// Clears the lock and puts the row back in its profile's queue before the first member dated
 /// at or after it. A row of an unknown profile only loses its lock; the caller repacks.
 pub fn unlock(

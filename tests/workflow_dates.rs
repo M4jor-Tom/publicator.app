@@ -338,7 +338,8 @@ fn preset_puts_the_row_unlocked_at_the_end_of_that_profiles_queue() {
     edit(&f, 1, DateEdit::Lock).unwrap();
     // A profile change without a DeviantArt target resets nothing.
     assert!(!edit(&f, 1, DateEdit::Preset("other".into())).unwrap());
-    assert_eq!(order(&f), ids(&[3, 4, 5, 2, 1]));
+    // No other row is in the `other` queue, so the row keeps its place in the array.
+    assert_eq!(order(&f), ids(&[1, 3, 4, 5, 2]));
     let moved = saved(&f, 1);
     assert_eq!(moved["scheduleProfile"], "other");
     assert_eq!(moved["scheduleIsManual"], false);
