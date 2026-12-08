@@ -1881,17 +1881,19 @@ def reveal(app, palette, names, what):
     raise Failure(f"{what} never all in view")
 
 
-def card_around(img, thumb):
-    """The card (#2a2a2a, #333 hovered) holding `thumb`."""
+def card_top(img, thumb):
+    """The time strip (#2a2a2a, #333 hovered) atop the card holding `thumb`: a frame covers the
+    card's side padding, so its background does not reach around the thumbnail."""
+    x, y, w, _ = thumb
     for color in (CARD, CARD_HOVER):
-        for box in img.boxes(color, board(img), 30, 30):
-            if within(thumb, area(box)):
+        for box in img.boxes(color, (x - 6, y - 30, x + w + 6, y), 20, 6):
+            if box[0] <= x + 2 and box[0] + box[2] >= x + w - 2:
                 return box
     return None
 
 
 def card_frame(img, card):
-    """Measure blue runs at the card's top edge, just inside its rounded corners."""
+    """Measure blue runs at the top edge of a card (its time strip), inside its rounded corners."""
     x, y, w, _ = card
     rows = [img.runs(FRAME, j, x + 6, x + w - 6) for j in range(y - 2, y + 2)]
     runs = max(rows, key=lambda runs: sum(b - a for a, b in runs))
@@ -1995,8 +1997,8 @@ def calendar_cards_and_frames(ctx):
     for name in names:
         shown = len(img.boxes(colors[name], board(img), 20, 20))
         check(shown == 1, f"{name} shows on {shown} cards")
-    listed = [card_around(img, thumbs(img, palette)[name]) for name in names]
-    check(all(listed), f"a thumbnail is outside any card: {listed}")
+    listed = [card_top(img, thumbs(img, palette)[name]) for name in names]
+    check(all(listed), f"a thumbnail has no card above it: {listed}")
     frames = [card_frame(img, card) for card in listed]
     check(frames == ["none", "dashed", "solid"], f"unexpected Calendar frames: {frames}")
     # The 11 px time can have exact-colour strokes only a few pixels wide.
