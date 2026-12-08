@@ -12,7 +12,7 @@ use crate::{
     application::{Application as CoreApplication, BatchEvent},
     images::{BasenameIndex, Candidate},
     metadata::{GenerationRequest, LocalStatus, ModelOption, Source, VISION_MODELS},
-    model::{has_delivery_success, has_planned_date, metadata_complete},
+    model::{has_delivery_success, metadata_complete},
     prompts::{PromptArchive, PromptMatch, SearchMatches},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{
@@ -38,16 +38,14 @@ use drafts::{Draft, Field, SentDraft};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Tab {
     Pick,
-    Schedule,
     Describe,
     Publish,
     Calendar,
 }
 
 impl Tab {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 4] = [
         (Self::Pick, "Pick"),
-        (Self::Schedule, "Schedule"),
         (Self::Describe, "Describe"),
         (Self::Publish, "Publish"),
         (Self::Calendar, "Calendar"),
@@ -97,7 +95,7 @@ fn publish_keyboard_event(
         return None;
     };
     if status == iced::event::Status::Captured {
-        return Some(Message::PublishKeyboardExit);
+        return Some(Message::KeyCaptured);
     }
     if key == Named::Tab && modifiers == iced::keyboard::Modifiers::SHIFT {
         return Some(Message::PublishKeyboardNext { reverse: true });
@@ -301,7 +299,10 @@ pub enum Message {
         uuid: String,
         profile: String,
     },
-    SuggestedDate(String),
+    SetLock {
+        uuid: String,
+        locked: bool,
+    },
     AskDeletePublication(String),
     ConfirmDeletePublication,
     CancelDeletePublication,
@@ -346,6 +347,10 @@ pub enum Message {
     /// Enter: opens the focused Calendar card.
     PublishKeyboardEnter,
     PublishKeyboardExit,
+    /// A named key a widget, such as a focused text field, already handled.
+    KeyCaptured,
+    /// A Calendar card key (Tab, Enter) to apply once no panel field has the focus.
+    CalendarKey(Box<Message>),
     OptionPriceChanged {
         uuid: String,
         value: String,
@@ -902,7 +907,9 @@ impl App {
             | Message::PublishKeyboardNext { .. }
             | Message::PublishKeyboardToggleCell
             | Message::PublishKeyboardEnter
-            | Message::PublishKeyboardExit => self.update_keyboard(message),
+            | Message::PublishKeyboardExit
+            | Message::KeyCaptured
+            | Message::CalendarKey(..) => self.update_keyboard(message),
             Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::SelectDescribeLayout(..)
@@ -989,7 +996,7 @@ impl App {
             | Message::CustomTime { .. }
             | Message::SaveCustomDate(..)
             | Message::PresetDate { .. }
-            | Message::SuggestedDate(..)
+            | Message::SetLock { .. }
             | Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
@@ -1017,6 +1024,8 @@ impl App {
             | Message::PublishKeyboardToggleCell
             | Message::PublishKeyboardEnter
             | Message::PublishKeyboardExit
+            | Message::KeyCaptured
+            | Message::CalendarKey(..)
             | Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::SelectDescribeLayout(..)
@@ -1157,8 +1166,8 @@ impl App {
                 return self.on_publish_keyboard_next(reverse);
             }
             Message::PublishKeyboardToggleCell => return self.on_publish_keyboard_toggle_cell(),
-            Message::PublishKeyboardEnter => {}
-            Message::PublishKeyboardExit => {
+            Message::PublishKeyboardEnter | Message::CalendarKey(..) => {}
+            Message::PublishKeyboardExit | Message::KeyCaptured => {
                 self.publish_keyboard_mode = false;
                 self.publish_keyboard_focus = None;
             }
@@ -1167,9 +1176,40 @@ impl App {
         Task::none()
     }
 
+    /// A key a widget captured, such as one typed in a panel field, does nothing. Tab and Enter
+    /// reach the board even from a focused field, so while the panel has fields they first ask
+    /// whether one has the focus.
+    fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::KeyCaptured => Task::none(),
+            Message::PublishKeyboardNext { .. } | Message::PublishKeyboardEnter
+                if self
+                    .calendar_selected
+                    .as_deref()
+                    .and_then(|uuid| self.publication(uuid))
+                    .is_some_and(|row| !has_delivery_success(row)) =>
+            {
+                let key = Message::CalendarKey(Box::new(message));
+                iced::advanced::widget::operate(
+                    iced::advanced::widget::operation::focusable::find_focused(),
+                )
+                .collect()
+                .then(move |focused| {
+                    if focused.is_empty() {
+                        Task::done(key.clone())
+                    } else {
+                        Task::none()
+                    }
+                })
+            }
+            Message::CalendarKey(message) => self.calendar_card_key(*message),
+            message => self.calendar_card_key(message),
+        }
+    }
+
     /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
     /// focused card's panel and Escape closes it; during a drag, Escape only cancels the drag.
-    fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
+    fn calendar_card_key(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PublishKeyboardExit if self.calendar_drag.is_some() => {
                 self.calendar_drag = None;
@@ -1618,8 +1658,13 @@ impl App {
             Message::PresetDate { uuid, profile } => {
                 return schedule::date_task(self, uuid, workflow::DateEdit::Preset(profile));
             }
-            Message::SuggestedDate(uuid) => {
-                return schedule::date_task(self, uuid, workflow::DateEdit::Suggested);
+            Message::SetLock { uuid, locked } => {
+                let edit = if locked {
+                    workflow::DateEdit::Lock
+                } else {
+                    workflow::DateEdit::Unlock
+                };
+                return schedule::date_task(self, uuid, edit);
             }
             // Calendar drags edit dates too.
             message @ (Message::CalendarGrab(..)
@@ -2453,11 +2498,9 @@ impl App {
             self.result = Some(format!("Publication not found: {uuid}"));
             return Task::none();
         };
-        // The tab for whatever the publication still lacks; delivered rows are read-only there.
+        // Describe while the title or description is blank; delivered rows are read-only there.
         let target = if has_delivery_success(row) {
             Tab::Publish
-        } else if !has_planned_date(row) {
-            Tab::Schedule
         } else if !metadata_complete(row) {
             Tab::Describe
         } else {
@@ -3063,7 +3106,6 @@ impl App {
     fn tab_count(&self, rows: &[Value], tab: Tab) -> Option<usize> {
         match tab {
             Tab::Pick => Some(self.candidates.len()),
-            Tab::Schedule => Some(schedule::ordered_rows(rows, None).len()),
             Tab::Describe => Some(describe::ordered_rows(rows, &[], None).len()),
             Tab::Publish => {
                 Some(publish::ordered_rows(rows, self.application.store().config(), None).len())
@@ -3093,7 +3135,6 @@ impl App {
         }
         let mut content = column![match self.active_tab {
             Tab::Pick => pick::view(self),
-            Tab::Schedule => schedule::view(self),
             Tab::Describe => describe::view(self),
             Tab::Publish => publish::view(self),
             Tab::Calendar => calendar::view(self),
@@ -3384,7 +3425,7 @@ mod tests {
                 iced::event::Status::Captured,
                 window,
             ),
-            Some(Message::PublishKeyboardExit)
+            Some(Message::KeyCaptured)
         ));
         assert!(matches!(
             publish_keyboard_event(
@@ -3490,7 +3531,7 @@ mod tests {
     #[test]
     fn viewer_opens_and_closes_on_the_same_tab() {
         let (mut app, _root) = app();
-        app.active_tab = Tab::Schedule;
+        app.active_tab = Tab::Describe;
         let _ = app.update(Message::OpenViewer {
             path: PathBuf::from("/art/a.png"),
             publication: None,
@@ -3498,7 +3539,7 @@ mod tests {
         assert_eq!(app.viewer, Some((PathBuf::from("/art/a.png"), None)));
         let _ = app.update(Message::CloseViewer);
         assert!(app.viewer.is_none());
-        assert_eq!(app.active_tab, Tab::Schedule);
+        assert_eq!(app.active_tab, Tab::Describe);
     }
 
     #[test]
@@ -3857,7 +3898,7 @@ mod tests {
     fn phase_switch_waits_for_successful_flush() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Schedule));
+        let _task = app.update(Message::Navigate(Tab::Describe));
         assert_eq!(app.active_tab, Tab::Pick);
         assert!(app.busy);
         let _task = app.update(Message::SaveFinished {
@@ -3865,7 +3906,7 @@ mod tests {
             sent: sent(),
             result: Ok(()),
         });
-        assert_eq!(app.active_tab, Tab::Schedule);
+        assert_eq!(app.active_tab, Tab::Describe);
         assert!(!app.any_dirty());
         assert_eq!(
             app.drafts.get("id").unwrap().last_sent(Field::Title),
@@ -3877,7 +3918,7 @@ mod tests {
     fn failed_save_keeps_current_tab_and_draft_dirty() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Schedule));
+        let _task = app.update(Message::Navigate(Tab::Describe));
         let _task = app.update(Message::SaveFinished {
             uuid: "id".into(),
             sent: sent(),
@@ -4506,7 +4547,7 @@ done
     }
 
     #[test]
-    fn custom_date_input_ends_at_a_date_save_or_refresh() {
+    fn calendar_panel_date_input_ends_at_a_date_save_or_refresh() {
         let (mut app, root) = app();
         let [first, second] = [1, 2].map(uuid);
         for id in [&first, &second] {
@@ -5177,8 +5218,14 @@ done
             drag_row(2, "Second", "tue", Some(tue[1])),
         ];
         let mut app = drag_app(root.path(), &rows).await;
+        let typed = ("2031-02-03".to_owned(), "04:05".to_owned());
+        app.custom_dates.insert(uuid(2), typed);
         let task = drop_on(&mut app, 2, free(tue[3], "tue"));
         assert!(app.busy);
+        assert!(
+            app.custom_dates.is_empty(),
+            "the move discards unsaved panel input"
+        );
         send(&mut app, Message::Refresh).await;
         let refreshed = app.load_generation;
         dispatch(&mut app, task).await;
@@ -5268,5 +5315,226 @@ done
             status.starts_with("Could not move Late: ") && status.contains("into the past"),
             "{status}"
         );
+    }
+
+    /// Lock keeps the card's date and shows its badge; Unlock puts a locked card back at the end
+    /// of its queue, where the next free slot is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_lock_and_unlock_flip_the_store_and_unlock_rejoins_the_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let mut locked = drag_row(1, "Locked", "tue", Some(tue[3]));
+        locked["scheduleIsManual"] = true.into();
+        let rows = [locked, drag_row(2, "Queue", "tue", Some(tue[0]))];
+        let mut app = drag_app(root.path(), &rows).await;
+        let stored = |app: &App, n| {
+            let rows = app.application.store().read().unwrap();
+            let row = rows.iter().find(|row| row["uuid"] == uuid(n)).unwrap();
+            let at = &row["apparitionTimestampIfDifferentThanSubmission"];
+            (row["scheduleIsManual"].as_bool(), at.as_i64())
+        };
+        let lock = |n, locked| Message::SetLock {
+            uuid: uuid(n),
+            locked,
+        };
+        let has_lock_badge = |app: &App, n| {
+            let row = app.publication(&uuid(n)).unwrap();
+            calendar::badges(app, row)
+                .iter()
+                .any(|badge| badge.text == "lock")
+        };
+        assert!(!has_lock_badge(&app, 2));
+        send(&mut app, lock(2, true)).await;
+        assert_eq!(stored(&app, 2), (Some(true), Some(tue[0])));
+        assert!(has_lock_badge(&app, 2), "the badge follows the reload");
+        assert_eq!(app.status_message(), Some("Saved schedule date"));
+        send(&mut app, lock(1, false)).await;
+        assert_eq!(stored(&app, 1), (Some(false), Some(tue[1])));
+        assert!(!has_lock_badge(&app, 1));
+        assert!(app.calendar_moved.is_empty(), "a panel save marks no move");
+    }
+
+    /// Lock on an undated card, and every control while a save or publish run is under way,
+    /// write nothing; the status line says why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_refusals_leave_the_store_byte_identical_and_say_why() {
+        let root = tempfile::tempdir().unwrap();
+        let mut strip = drag_row(1, "Strip", "tue", None);
+        strip["scheduleIsManual"] = false.into();
+        let mut app = drag_app(root.path(), &[strip]).await;
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        send(
+            &mut app,
+            Message::SetLock {
+                uuid: uuid(1),
+                locked: true,
+            },
+        )
+        .await;
+        let status = app.status_message().unwrap();
+        assert!(
+            status.starts_with("Could not save the date: ") && status.contains("cannot be locked"),
+            "{status}"
+        );
+        assert!(!app.busy);
+        let _ = app.update(Message::CustomDate {
+            uuid: uuid(1),
+            value: "2031-02-03".into(),
+        });
+        let save = "Wait for the current save to finish before moving a card";
+        let publish = "Publishing is active; move cards after it finishes";
+        for (busy, publish_active, wait) in [(true, false, save), (false, true, publish)] {
+            (app.busy, app.publish_active) = (busy, publish_active);
+            for message in [
+                Message::PresetDate {
+                    uuid: uuid(1),
+                    profile: "thu".into(),
+                },
+                Message::SaveCustomDate(uuid(1)),
+                Message::SetLock {
+                    uuid: uuid(1),
+                    locked: true,
+                },
+            ] {
+                app.result = None;
+                let task = app.update(message);
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert_eq!(app.status_message(), Some(wait));
+            }
+        }
+        assert!(
+            app.custom_dates.contains_key(&uuid(1)),
+            "a refusal keeps the input"
+        );
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+    }
+
+    #[test]
+    fn calendar_panel_offers_no_controls_on_a_sent_publication() {
+        let (app, _root) = app();
+        let unsent = calendar_row(1, "a.png");
+        let mut sent = calendar_row(2, "b.png");
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        assert!(schedule::panel_controls(&app, &unsent).is_some());
+        assert!(schedule::panel_controls(&app, &sent).is_none());
+    }
+
+    /// Delete… asks first: Cancel writes nothing, a queued generation refuses, and Confirm
+    /// removes the entry and its unsaved input; the panel closes and the artwork stays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_closes_after_a_confirmed_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let rows = [art_row(root.path(), 1), art_row(root.path(), 2)];
+        let mut app = loaded_offline_app(root.path(), &rows).await;
+        app.active_tab = Tab::Calendar;
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        let _ = app.update(Message::CustomDate {
+            uuid: uuid(1),
+            value: "2031-02-03".into(),
+        });
+        let _ = app.update(Message::AskDeletePublication(uuid(1)));
+        let _ = app.update(Message::CancelDeletePublication);
+        assert!(
+            send(&mut app, Message::ConfirmDeletePublication)
+                .await
+                .is_empty()
+        );
+        app.generation_states
+            .insert(uuid(1), GenerationState::Queued);
+        let _ = app.update(Message::AskDeletePublication(uuid(1)));
+        assert_eq!(app.pending_publication_delete, None);
+        assert_eq!(app.status_message(), Some(WAIT_FOR_GENERATION));
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+
+        app.generation_states.clear();
+        let _ = app.update(Message::AskDeletePublication(uuid(1)));
+        assert!(schedule::delete_banner(&app).is_some());
+        send(&mut app, Message::ConfirmDeletePublication).await;
+        let stored = app.application.store().read().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0]["uuid"], uuid(2));
+        assert_eq!(app.calendar_selected, None);
+        assert!(app.custom_dates.is_empty());
+        assert!(root.path().join("1.png").exists(), "the artwork stays");
+    }
+
+    /// A panel field query: runs `task`, answering its focus query as a focused panel field
+    /// would (`focused`) or as a board without one; returns what it produced.
+    async fn with_panel_field(task: Task<Message>, focused: bool) -> Vec<Message> {
+        struct Field;
+        impl iced::advanced::widget::operation::Focusable for Field {
+            fn is_focused(&self) -> bool {
+                true
+            }
+            fn focus(&mut self) {}
+            fn unfocus(&mut self) {}
+        }
+        let mut actions = iced_runtime::task::into_stream(task).expect("a focus query");
+        let mut messages = Vec::new();
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::Widget(mut operation) => {
+                    if focused {
+                        let id = iced::advanced::widget::Id::new(schedule::DATE_INPUT);
+                        operation.focusable(Some(&id), iced::Rectangle::default(), &mut Field);
+                    }
+                    let _ = operation.finish();
+                }
+                Action::Output(message) => messages.push(message),
+                _ => {}
+            }
+        }
+        messages
+    }
+
+    /// Typing in a panel field leaves the panel and the card focus alone: a key the field
+    /// captured does nothing, and Tab and Enter ask first whether a field has the focus. With
+    /// none, Tab moves the focus and Escape closes the panel as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_typed_keys_leave_the_panel_and_the_card_focus() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png"), calendar_row(2, "b.png")]);
+        app.active_tab = Tab::Calendar;
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        app.calendar_focus = Some(uuid(1));
+        let unchanged = |app: &App| {
+            assert_eq!(app.calendar_selected, Some(uuid(1)));
+            assert_eq!(app.calendar_focus, Some(uuid(1)));
+        };
+        let window = iced::window::Id::unique();
+        for key in [
+            Named::Backspace,
+            Named::ArrowLeft,
+            Named::Space,
+            Named::Escape,
+        ] {
+            let event = key_event(key, Modifiers::NONE);
+            let captured = publish_keyboard_event(event, iced::event::Status::Captured, window);
+            assert!(matches!(captured, Some(Message::KeyCaptured)), "{key:?}");
+            let _ = app.update(captured.unwrap());
+            unchanged(&app);
+        }
+        for key in [
+            Message::PublishKeyboardNext { reverse: false },
+            Message::PublishKeyboardEnter,
+        ] {
+            let task = app.update(key);
+            assert!(with_panel_field(task, true).await.is_empty());
+            unchanged(&app);
+        }
+        let task = app.update(Message::PublishKeyboardNext { reverse: false });
+        for message in with_panel_field(task, false).await {
+            let _ = app.update(message);
+        }
+        assert_eq!(
+            app.calendar_focus,
+            Some(uuid(2)),
+            "Tab with no field focused"
+        );
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert_eq!(app.calendar_selected, None, "Escape with no field focused");
     }
 }

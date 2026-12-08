@@ -104,7 +104,7 @@ fn every_date_edit_applies_to_a_dated_row_with_complete_metadata() {
         DateEdit::Epoch(1_800_000_000),
         DateEdit::Custom("2027-01-01T19:30".into()),
         DateEdit::Preset("default".into()),
-        DateEdit::Suggested,
+        DateEdit::Unlock,
     ] {
         edit_date(&f.store, &common::id(1), edit.clone(), 1_700_000_000).unwrap();
         let saved = &f.store.read().unwrap()[0];
@@ -118,7 +118,7 @@ fn every_date_edit_applies_to_a_dated_row_with_complete_metadata() {
 }
 
 #[test]
-fn preset_and_suggested_edits_clear_manual_pin_and_reallocate() {
+fn preset_and_unlock_edits_clear_manual_pin_and_reallocate() {
     let f = Fixture::new();
     let mut publication = row(1);
     publication["apparitionTimestampIfDifferentThanSubmission"] = json!(1_800_000_000);
@@ -147,11 +147,11 @@ fn preset_and_suggested_edits_clear_manual_pin_and_reallocate() {
         1_800_000_000
     );
     assert_eq!(preset["apparitions"], json!([historical.clone()]));
-    edit_date(&f.store, &common::id(1), DateEdit::Suggested, 1_700_000_000).unwrap();
-    let suggested = &f.store.read().unwrap()[0];
-    assert_eq!(suggested["scheduleProfile"], "default");
-    assert_eq!(suggested["scheduleIsManual"], false);
-    assert_eq!(suggested["apparitions"], json!([historical]));
+    edit_date(&f.store, &common::id(1), DateEdit::Unlock, 1_700_000_000).unwrap();
+    let unlocked = &f.store.read().unwrap()[0];
+    assert_eq!(unlocked["scheduleProfile"], "default");
+    assert_eq!(unlocked["scheduleIsManual"], false);
+    assert_eq!(unlocked["apparitions"], json!([historical]));
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn date_edits_are_locked_after_delivery_success() {
     for edit in [
         DateEdit::Epoch(1_810_000_000),
         DateEdit::Preset("default".into()),
-        DateEdit::Suggested,
+        DateEdit::Unlock,
     ] {
         let result = edit_date(&f.store, &common::id(1), edit, 1_800_000_000);
         assert!(

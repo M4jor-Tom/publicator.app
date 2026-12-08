@@ -51,7 +51,6 @@ pub enum DateEdit {
     Preset(String),
     Custom(String),
     Epoch(i64),
-    Suggested,
     Move(MoveTarget),
     Lock,
     Unlock,
@@ -364,13 +363,6 @@ fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<(
         DateEdit::Epoch(ts) => {
             row["apparitionTimestampIfDifferentThanSubmission"] = json!(ts);
             row["scheduleIsManual"] = json!(true);
-        }
-        DateEdit::Suggested => {
-            row["scheduleIsManual"] = json!(false);
-            row.as_object_mut()
-                .unwrap()
-                .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-            row.as_object_mut().unwrap().shift_remove("scheduleProfile");
         }
         DateEdit::Lock => {
             if row

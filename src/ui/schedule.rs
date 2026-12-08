@@ -9,7 +9,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{column, pick_list, row, text, text_input},
+    widget::{checkbox, column, pick_list, row, text, text_input},
 };
 use serde_json::Value;
 use std::{
@@ -37,9 +37,14 @@ pub(super) async fn edit_off_thread(
         .map_err(|error| error.to_string())
 }
 
-/// The single path for preset, custom and suggested date saves: any of them supersedes the
-/// row's unsaved custom input. A preset that resets DeviantArt options says so.
+/// The single path for the panel's profile, custom date, lock and unlock saves: any of them
+/// supersedes the row's unsaved custom input. While a save or publish run is under way it
+/// changes nothing and says why. A preset that resets DeviantArt options says so.
 pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Message> {
+    if let Some(wait) = super::calendar::moves_blocked(app) {
+        app.result = Some(wait.into());
+        return Task::none();
+    }
     app.custom_dates.remove(&uuid);
     let profile = match &edit {
         DateEdit::Preset(name) => name.clone(),
@@ -49,10 +54,10 @@ pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Mes
     app.busy = true;
     Task::perform(edit_off_thread(application, uuid, edit), move |result| {
         Message::WorkflowFinished {
-            message: if result == Ok(true) {
-                format!("Tiers and price now follow {profile}")
-            } else {
-                "Saved schedule date".into()
+            message: match result {
+                Ok(true) => format!("Tiers and price now follow {profile}"),
+                Ok(false) => "Saved schedule date".into(),
+                Err(_) => "Could not save the date".into(),
             },
             result: result.map(|_reset| ()),
         }
@@ -94,7 +99,7 @@ pub(super) fn delete_task(app: &mut App) -> Task<Message> {
     )
 }
 
-/// The confirmation for a tile's Delete…, floating over the Schedule and Describe lists.
+/// The confirmation for a Delete…, floating over the Calendar and the Describe list.
 pub(super) fn delete_banner(state: &App) -> Option<Element<'_, Message>> {
     let uuid = state.pending_publication_delete.as_deref()?;
     let title = state
@@ -109,7 +114,7 @@ pub(super) fn delete_banner(state: &App) -> Option<Element<'_, Message>> {
     ))
 }
 
-/// A tile's button asking to delete its publication entry.
+/// A button asking to delete its publication entry.
 pub(super) fn delete_button<'a>(uuid: String) -> iced::widget::Button<'a, Message> {
     style::wide("Delete…").on_press(Message::AskDeletePublication(uuid))
 }
@@ -145,84 +150,58 @@ fn local_schedule(row: &Value, zone: chrono_tz::Tz) -> Option<DateTime<chrono_tz
         .map(|date| date.with_timezone(&zone))
 }
 
-pub fn view(state: &App) -> Element<'_, Message> {
-    let config = state.application.store().config();
-    let configured_profiles = profiles(config).unwrap_or_default();
-    let rows = ordered_rows(
-        state.publications.as_deref().unwrap_or_default(),
-        state.revealed_publication(),
-    );
-    let mut cards = Vec::new();
-    for row in rows {
-        let Some(uuid) = row.get("uuid").and_then(Value::as_str) else {
-            continue;
-        };
-        let uuid = uuid.to_owned();
-        let title = row
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled");
-        cards.push(date_card(state, row, uuid, title, &configured_profiles));
-    }
-    column![text("Schedule dates are shown in the configured timezone.").color(style::MUTED)]
-        .push(super::floating(
-            super::tab_scrollable(super::Tab::Schedule, style::cards(cards)),
-            delete_banner(state),
-        ))
-        .spacing(8)
-        .into()
-}
+/// The panel's date inputs. `find_focused` sees only widgets with an id: Tab and Enter typed
+/// there must not reach the board.
+pub(super) const DATE_INPUT: &str = "calendar-panel-date";
+const TIME_INPUT: &str = "calendar-panel-time";
 
-fn date_card<'a>(
-    state: &'a App,
-    row: &Value,
-    uuid: String,
-    title: &str,
-    configured_profiles: &[crate::scheduling::Profile],
-) -> Element<'a, Message> {
-    let (date, time) = date_parts(state, row);
-    let mut card = column![
-        state.row_art(&uuid, 240.0),
-        text(format!("{title} — {}", date_label(state, row))),
-    ]
-    .spacing(8);
-    if state.revealed_publication() == Some(uuid.as_str()) {
-        card = card.push(style::warning("Opened from Calendar"));
+/// The Calendar panel's date controls: Profile, the custom date and time with Save custom, and
+/// Lock. None once something was sent: its date is locked.
+pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a, Message>> {
+    if has_delivery_success(row) {
+        return None;
     }
-    let names: Vec<String> = configured_profiles.iter().map(|p| p.name.clone()).collect();
+    let uuid = row.get("uuid")?.as_str()?.to_owned();
+    let names: Vec<String> = profiles(state.application.store().config())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|profile| profile.name)
+        .collect();
     let current = row
         .get("scheduleProfile")
         .and_then(Value::as_str)
         .filter(|name| names.iter().any(|known| known == name))
         .map(str::to_owned);
-    let preset_uuid = uuid.clone();
-    card = card.push(
-        row![
-            text("Preset"),
-            pick_list(names, current, move |profile| Message::PresetDate {
-                uuid: preset_uuid.clone(),
-                profile,
-            })
-            .placeholder("Custom / unassigned")
-            .style(style::select),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    );
-    let date_uuid = uuid.clone();
-    let time_uuid = uuid.clone();
-    card = card
-        .push(text("Date"))
-        .push(
+    let locked = row.get("scheduleIsManual").and_then(Value::as_bool) == Some(true);
+    let (date, time) = date_parts(state, row);
+    let (preset_uuid, date_uuid, time_uuid, lock_uuid) =
+        (uuid.clone(), uuid.clone(), uuid.clone(), uuid.clone());
+    Some(
+        column![
             row![
+                text("Profile"),
+                pick_list(names, current, move |profile| Message::PresetDate {
+                    uuid: preset_uuid.clone(),
+                    profile,
+                })
+                .placeholder("Custom / unassigned")
+                .style(style::select)
+                .width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                text("Date"),
                 text_input("YYYY-MM-DD", &date)
+                    .id(DATE_INPUT)
                     .on_input(move |value| Message::CustomDate {
                         uuid: date_uuid.clone(),
                         value
                     })
-                    .style(style::input),
+                    .style(style::input)
+                    .width(Length::Fill),
                 text_input("HH:MM", &time)
+                    .id(TIME_INPUT)
                     .on_input(move |value| Message::CustomTime {
                         uuid: time_uuid.clone(),
                         value
@@ -230,36 +209,17 @@ fn date_card<'a>(
                     .style(style::input)
                     .width(Length::Fixed(80.0)),
             ]
-            .spacing(6),
-        )
-        .push(style::wide("Save Custom").on_press(Message::SaveCustomDate(uuid.clone())));
-    if effective_schedule(row).is_some() {
-        card = card
-            .push(style::wide("Use suggestion").on_press(Message::SuggestedDate(uuid.clone())))
-            .push(text("Suggested date available"));
-    } else {
-        card = card
-            .push(style::wide("Use suggestion (unavailable)"))
-            .push(style::warning("No suggestion available"));
-    }
-    style::card(card.push(delete_button(uuid))).into()
-}
-
-pub(super) fn ordered_rows<'a>(rows: &'a [Value], target: Option<&str>) -> Vec<&'a Value> {
-    super::revealed_rows(rows.iter().filter(|row| !has_delivery_success(row)), target)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn revealed_schedule_publication_is_first_in_the_scroll_list() {
-        let rows = vec![
-            serde_json::json!({"uuid":"first"}),
-            serde_json::json!({"uuid":"target"}),
-        ];
-        let ordered = ordered_rows(&rows, Some("target"));
-        assert_eq!(ordered[0]["uuid"], "target");
-    }
+            .spacing(6)
+            .align_y(Alignment::Center),
+            style::wide("Save custom").on_press(Message::SaveCustomDate(uuid)),
+            checkbox(locked)
+                .label("Lock")
+                .on_toggle(move |locked| Message::SetLock {
+                    uuid: lock_uuid.clone(),
+                    locked,
+                }),
+        ]
+        .spacing(8)
+        .into(),
+    )
 }

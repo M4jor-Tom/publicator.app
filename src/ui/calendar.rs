@@ -97,13 +97,13 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .as_deref()
         .and_then(|uuid| panel_view(state, uuid));
     let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip));
-    row![column![
+    let page = row![column![
         column![].push(strip),
         super::tab_scrollable(super::Tab::Calendar, content)
     ]]
     .push(panel)
-    .spacing(PANEL_GAP)
-    .into()
+    .spacing(PANEL_GAP);
+    super::floating(page, super::schedule::delete_banner(state))
 }
 
 /// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
@@ -655,8 +655,8 @@ pub(super) fn mark_moved(state: &mut App) {
 const WAIT_FOR_SAVE: &str = "Wait for the current save to finish before moving a card";
 const WAIT_FOR_PUBLISH: &str = "Publishing is active; move cards after it finishes";
 
-/// Why no card can move now.
-fn moves_blocked(state: &App) -> Option<&'static str> {
+/// Why no card can move, and no panel control save a date, now.
+pub(super) fn moves_blocked(state: &App) -> Option<&'static str> {
     if state.busy {
         Some(WAIT_FOR_SAVE)
     } else if state.publish_active {
@@ -718,6 +718,8 @@ fn drop_card(state: &mut App) -> Task<Message> {
     let Some(target) = dropped(state, &drag, now()) else {
         return Task::none();
     };
+    // Like every date save, the move supersedes the card's unsaved panel input.
+    state.custom_dates.remove(&drag.uuid);
     let before = placements(state.publications.as_deref().unwrap_or_default());
     state.calendar_move = Some(Move {
         uuid: drag.uuid.clone(),
@@ -1231,7 +1233,8 @@ fn badge_view<'a>(badge: Badge) -> Element<'a, Message> {
         .into()
 }
 
-/// The selected publication, read-only: nothing here writes the store.
+/// The selected publication. An unsent one's date controls follow its date line, and its
+/// Delete… ends the panel.
 fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
     let publication = state.publication(uuid)?;
     let preview = match state.calendar_artwork.get(uuid) {
@@ -1276,6 +1279,9 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
         text(super::schedule::date_label(state, publication)),
     ]
     .spacing(8);
+    let controls = super::schedule::panel_controls(state, publication);
+    let unsent = controls.is_some();
+    panel = panel.push(controls);
     for (platform, status) in platforms(state, publication) {
         let label = status.map_or("off", |(_, status)| status.label());
         let mut line = row![
@@ -1303,6 +1309,9 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
         button(text("Open publication").size(12))
             .on_press(Message::JumpToPublication(uuid.to_owned())),
     );
+    if unsent {
+        panel = panel.push(super::schedule::delete_button(uuid.to_owned()));
+    }
     Some(
         container(scrollable(panel.padding(10)).height(Length::Fill))
             .width(PANEL_WIDTH)
