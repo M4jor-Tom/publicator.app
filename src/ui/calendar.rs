@@ -9,18 +9,21 @@ use crate::{
     config::Config,
     model::{deliveries_complete, has_delivery_success, metadata_complete, needs_generation},
     prompts::PromptMatch,
-    scheduling,
-    workflow::{SELECTION_PLATFORMS, owed},
+    scheduling::{self, MoveTarget},
+    workflow::{DateEdit, SELECTION_PLATFORMS, owed},
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use iced::{
-    Element, Length, Padding, Rectangle, Renderer, Size, Task, Theme, Vector,
+    Color, Element, Length, Padding, Point, Rectangle, Renderer, Size, Task, Theme, Vector,
     advanced::{
-        Layout, Widget, layout, renderer,
-        widget::{Id, Operation, Tree, operation},
+        Clipboard, Layout, Shell, Widget, layout, renderer,
+        widget::{Id, Operation, Tree, operation, tree},
     },
     mouse,
-    widget::{Column, button, column, container, row, scrollable, space, stack, text},
+    widget::{
+        Column, button, column, container, image, mouse_area, pin, row, scrollable, space, stack,
+        text,
+    },
 };
 
 /// The id of the current month's week row that contains today.
@@ -30,6 +33,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -62,19 +66,26 @@ pub fn view(state: &App) -> Element<'_, Message> {
     };
     let config = state.application.store().config();
     let now = now();
-    let empty = HashSet::new();
-    let held = state.publish_locks.as_ref().unwrap_or(&empty);
+    let held = held(state);
     let board = match board(rows, &events, config, held, now) {
         Ok(board) => board,
         Err(error) => return column![text("Calendar unavailable"), text(error.to_string())].into(),
     };
     let zone = board.zone;
     let today = local_date(now, zone);
+    let dragging = (state.calendar_drag.as_ref()).map(|drag| Dragging {
+        board: &board,
+        drag,
+        now,
+        held,
+    });
     content = content.push(text(format!("Publication dates — {zone}")).color(style::MUTED));
     match calendar::months(&events, zone, now) {
         Ok(months) => {
             for month in months {
-                content = content.push(month_view(state, &board.days, month, today, now, zone));
+                let (days, dragging) = (&board.days, dragging.as_ref());
+                let month = month_view(state, days, month, today, now, zone, dragging);
+                content = content.push(month);
             }
         }
         Err(error) => content = content.push(text(error.to_string())),
@@ -101,7 +112,7 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value]) -> Element<'a, Message> {
     let cards = rows.iter().filter_map(|publication| {
         let uuid = publication.get("uuid")?.as_str()?;
         Some(
-            container(card_view(state, uuid, publication, None, false))
+            container(card_view(state, uuid, publication, None, false, None))
                 .width(STRIP_CARD_WIDTH)
                 .into(),
         )
@@ -284,8 +295,7 @@ pub(super) fn card_order(state: &App, now: i64) -> Vec<String> {
     let Ok(events) = calendar::timeline(rows) else {
         return Vec::new();
     };
-    let empty = HashSet::new();
-    let held = state.publish_locks.as_ref().unwrap_or(&empty);
+    let held = held(state);
     let Ok(board) = board(rows, &events, state.application.store().config(), held, now) else {
         return Vec::new();
     };
@@ -300,6 +310,503 @@ pub(super) fn card_order(state: &App, now: i64) -> Vec<String> {
         .flat_map(Item::cards)
         .map(|(event, _)| event.uuid.as_str());
     strip.chain(days).map(str::to_owned).collect()
+}
+
+/// The uuids a send in flight or an unresolved attempt holds, as far as they are known.
+fn held(state: &App) -> &HashSet<String> {
+    static NONE: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    state.publish_locks.as_ref().unwrap_or(&NONE)
+}
+
+fn uuid_of(row: &Value) -> Option<&str> {
+    row.get("uuid")?.as_str()
+}
+
+/// What the pointer is over while a card is dragged: a board card, a slot's free place, or a
+/// day's background. The Unscheduled strip holds none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Card(String),
+    /// The `index`th free place of `profile`'s slot at `at`.
+    Free {
+        at: i64,
+        profile: String,
+        index: usize,
+    },
+    Day(NaiveDate),
+}
+
+/// A card being dragged.
+#[derive(Clone, Debug)]
+pub(super) struct Drag {
+    pub uuid: String,
+    /// The spot under the pointer.
+    pub over: Option<Spot>,
+    /// The pointer in window coordinates, once it moves.
+    pub cursor: Option<Point>,
+}
+
+impl Drag {
+    /// The pointer entered (`inside`) or left `spot`. Leaving a spot other than the current
+    /// one changes nothing: the next one's entry can come first.
+    fn hover(&mut self, spot: Spot, inside: bool) {
+        if inside {
+            self.over = Some(spot);
+        } else if self.over.as_ref() == Some(&spot) {
+            self.over = None;
+        }
+    }
+}
+
+/// A move dropped on the board, until the reload that follows it.
+pub(super) struct Move {
+    pub uuid: String,
+    /// `load_generation` at the drop: a reply after a newer reload request marks nothing.
+    pub dropped: u64,
+    /// The reload its success requested, whose rows set the markers.
+    pub reload: Option<u64>,
+    /// The move reset DeviantArt options to the new profile's defaults.
+    pub reset: bool,
+    /// Each publication's placement as the board showed it at the drop.
+    pub before: HashMap<String, Option<i64>>,
+}
+
+/// How a spot looks while a card is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+    /// A drop here moves the card.
+    Target,
+    /// The target under the pointer.
+    Over,
+    /// A past day, or a card on one or that cannot be displaced.
+    Refused,
+    /// Neither, like the dragged card's own place or the empty part of a slot's day.
+    Plain,
+}
+
+/// The board as the dragged card sees it.
+pub(super) struct Dragging<'b, 'e, 'r> {
+    board: &'b Board<'e, 'r>,
+    drag: &'b Drag,
+    now: i64,
+    held: &'b HashSet<String>,
+}
+
+impl Dragging<'_, '_, '_> {
+    fn look(&self, spot: &Spot) -> Look {
+        let dragged = self.drag.uuid.as_str();
+        if refused(self.board, dragged, spot, self.now, self.held) {
+            Look::Refused
+        } else if drop_target(self.board, dragged, spot, self.now, self.held).is_none() {
+            Look::Plain
+        } else if self.drag.over.as_ref() == Some(spot) {
+            Look::Over
+        } else {
+            Look::Target
+        }
+    }
+}
+
+fn look(dragging: Option<&Dragging>, spot: &Spot) -> Option<Look> {
+    dragging.map(|dragging| dragging.look(spot))
+}
+
+/// `content` as a drop spot: while a card is dragged (`look`), it reports the pointer entering
+/// and leaving it, and shows the pointer whether a drop there is refused.
+fn spotted<'a>(
+    content: impl Into<Element<'a, Message>>,
+    spot: Spot,
+    look: Option<Look>,
+) -> Element<'a, Message> {
+    let area = mouse_area(content);
+    let Some(look) = look else {
+        return area.into();
+    };
+    area.on_enter(Message::CalendarHover(spot.clone(), true))
+        .on_exit(Message::CalendarHover(spot, false))
+        .interaction(if look == Look::Refused {
+            mouse::Interaction::NotAllowed
+        } else {
+            mouse::Interaction::Grabbing
+        })
+        .into()
+}
+
+/// The move a drop of `dragged` on `spot` asks for, if any. A slot's card or free place gives
+/// that place, counted as the board shows the slot; a day from today on without an upcoming
+/// slot gives the day. A card that cannot be displaced, a past day, the empty part of a slot's
+/// day and wherever the dragged card already is give none.
+pub(super) fn drop_target(
+    board: &Board,
+    dragged: &str,
+    spot: &Spot,
+    now: i64,
+    held: &HashSet<String>,
+) -> Option<MoveTarget> {
+    let today = local_date(now, board.zone)?;
+    match spot {
+        Spot::Card(uuid) => card_target(board, dragged, uuid, today, held),
+        Spot::Free { at, profile, index } => free_target(board, dragged, *at, profile, *index),
+        Spot::Day(date) => day_target(board, dragged, *date, today),
+    }
+}
+
+fn card_target(
+    board: &Board,
+    dragged: &str,
+    uuid: &str,
+    today: NaiveDate,
+    held: &HashSet<String>,
+) -> Option<MoveTarget> {
+    let (date, item, place) = locate(board, uuid)?;
+    if uuid == dragged || !displaceable(item.cards()[place].1, held) {
+        return None;
+    }
+    match item {
+        Item::Slot { at, profile, .. } => Some(MoveTarget::Place {
+            profile: profile.clone(),
+            slot: *at,
+            place,
+        }),
+        Item::Card(_) => day_target(board, dragged, date, today),
+    }
+}
+
+fn free_target(
+    board: &Board,
+    dragged: &str,
+    at: i64,
+    profile: &str,
+    index: usize,
+) -> Option<MoveTarget> {
+    let (cards, free) = board.days.values().flatten().find_map(|item| match item {
+        Item::Slot {
+            at: slot,
+            profile: name,
+            cards,
+            free,
+        } if *slot == at && name == profile => Some((cards, *free)),
+        _ => None,
+    })?;
+    let own = cards.iter().any(|(event, _)| event.uuid == dragged);
+    (index < free && !own).then(|| MoveTarget::Place {
+        profile: profile.to_owned(),
+        slot: at,
+        place: cards.len() + index,
+    })
+}
+
+/// A day from `today` on that holds no upcoming slot, unless the dragged card is on it.
+fn day_target(
+    board: &Board,
+    dragged: &str,
+    date: NaiveDate,
+    today: NaiveDate,
+) -> Option<MoveTarget> {
+    let items = board.days.get(&date).map(Vec::as_slice).unwrap_or_default();
+    let taken = items.iter().any(|item| match item {
+        Item::Slot { .. } => true,
+        Item::Card((event, _)) => event.uuid == dragged,
+    });
+    (date >= today && !taken).then_some(MoveTarget::Day(date))
+}
+
+/// Whether a drop on `spot` is refused outright: a day before today, or a card other than the
+/// dragged one that is on such a day or cannot be displaced.
+pub(super) fn refused(
+    board: &Board,
+    dragged: &str,
+    spot: &Spot,
+    now: i64,
+    held: &HashSet<String>,
+) -> bool {
+    let Some(today) = local_date(now, board.zone) else {
+        return false;
+    };
+    match spot {
+        Spot::Card(uuid) if uuid != dragged => {
+            locate(board, uuid).is_some_and(|(date, item, place)| {
+                date < today || !displaceable(item.cards()[place].1, held)
+            })
+        }
+        Spot::Day(date) => *date < today,
+        _ => false,
+    }
+}
+
+/// The day and item of `uuid`'s board card, and its place in that item.
+fn locate<'b, 'e, 'r>(
+    board: &'b Board<'e, 'r>,
+    uuid: &str,
+) -> Option<(NaiveDate, &'b Item<'e, 'r>, usize)> {
+    board.days.iter().find_map(|(date, items)| {
+        items.iter().find_map(|item| {
+            let place = item
+                .cards()
+                .iter()
+                .position(|(event, _)| event.uuid == uuid)?;
+            Some((*date, item, place))
+        })
+    })
+}
+
+/// A card a drop may push aside: not locked, nothing sent for it and no send holding it.
+fn displaceable(row: &Value, held: &HashSet<String>) -> bool {
+    row.get("scheduleIsManual").and_then(Value::as_bool) != Some(true)
+        && !has_delivery_success(row)
+        && !uuid_of(row).is_some_and(|uuid| held.contains(uuid))
+}
+
+/// Why `row` cannot be dragged, if it cannot.
+fn pinned(row: &Value, held: &HashSet<String>) -> Option<&'static str> {
+    if has_delivery_success(row) {
+        Some("something was sent for it")
+    } else if uuid_of(row).is_some_and(|uuid| held.contains(uuid)) {
+        Some("a send in flight or unresolved holds it")
+    } else {
+        None
+    }
+}
+
+/// How the status line names a publication: its title, else its file's basename.
+pub(super) fn name(row: &Value) -> &str {
+    (row.get("title").and_then(Value::as_str))
+        .filter(|title| !title.is_empty())
+        .or_else(|| basename(row))
+        .unwrap_or_default()
+}
+
+/// The status line after a move: where `name` went, how many other publications it moved, and
+/// the profile whose defaults the moved one's DeviantArt options now follow, if they were reset.
+pub(super) fn summary(name: &str, to: &str, others: usize, reset: Option<&str>) -> String {
+    let mut line = format!("{name} moved to {to}");
+    match others {
+        0 => {}
+        1 => line.push_str("; 1 other rescheduled"),
+        others => line.push_str(&format!("; {others} others rescheduled")),
+    }
+    if let Some(profile) = reset {
+        line.push_str(&format!(". Tiers and price now follow {profile}"));
+    }
+    line
+}
+
+/// Each publication's Calendar placement: its event's timestamp, or none in the strip.
+pub(super) fn placements(rows: &[Value]) -> HashMap<String, Option<i64>> {
+    let events = calendar::timeline(rows).unwrap_or_default();
+    let dated = (events.iter())
+        .map(|event| (event.uuid.as_str(), event.timestamp))
+        .collect::<HashMap<_, _>>();
+    (rows.iter().filter_map(uuid_of))
+        .map(|uuid| (uuid.to_owned(), dated.get(uuid).copied()))
+        .collect()
+}
+
+/// The publications placed differently `after` than `before`, each captioned with where it
+/// was: "from Tue 8", or "from Unscheduled".
+fn moved_from(
+    before: &HashMap<String, Option<i64>>,
+    after: &HashMap<String, Option<i64>>,
+    zone: chrono_tz::Tz,
+) -> HashMap<String, String> {
+    after
+        .iter()
+        .filter_map(|(uuid, at)| {
+            let was = *before.get(uuid)?;
+            let from = was.and_then(|ts| local_label(ts, zone, "%a %-d"));
+            (was != *at).then(|| {
+                let from = from.unwrap_or_else(|| "Unscheduled".into());
+                (uuid.clone(), format!("from {from}"))
+            })
+        })
+        .collect()
+}
+
+/// Ends the last move's markers at a store reload. The reload that followed a move instead
+/// marks every publication it placed differently, and sums the move up on the status line.
+pub(super) fn mark_moved(state: &mut App) {
+    state.calendar_moved.clear();
+    let generation = state.rows_generation;
+    let Some(pending) = (state.calendar_move).take_if(|pending| pending.reload == Some(generation))
+    else {
+        return;
+    };
+    let Some(rows) = state.publications.as_deref() else {
+        return;
+    };
+    let Ok(zone) = scheduling::timezone(state.application.store().config()) else {
+        return;
+    };
+    let after = placements(rows);
+    let moved = moved_from(&pending.before, &after, zone);
+    if let Some(row) = rows.iter().find(|row| uuid_of(row) == Some(&pending.uuid)) {
+        let to = (after.get(&pending.uuid).copied().flatten())
+            .and_then(|ts| local_label(ts, zone, "%a %-d %b"))
+            .unwrap_or_else(|| "Unscheduled".into());
+        let others = moved.keys().filter(|uuid| **uuid != pending.uuid).count();
+        let profile = (pending.reset)
+            .then(|| row.get("scheduleProfile").and_then(Value::as_str))
+            .flatten();
+        state.result = Some(summary(name(row), &to, others, profile));
+    }
+    state.calendar_moved = moved;
+}
+
+const WAIT_FOR_SAVE: &str = "Wait for the current save to finish before moving a card";
+const WAIT_FOR_PUBLISH: &str = "Publishing is active; move cards after it finishes";
+
+/// Why no card can move now.
+fn moves_blocked(state: &App) -> Option<&'static str> {
+    if state.busy {
+        Some(WAIT_FOR_SAVE)
+    } else if state.publish_active {
+        Some(WAIT_FOR_PUBLISH)
+    } else {
+        None
+    }
+}
+
+pub(super) fn update_drag(state: &mut App, message: Message) -> Task<Message> {
+    match message {
+        Message::CalendarGrab(uuid) => grab(state, uuid),
+        Message::CalendarHover(spot, inside) => {
+            if let Some(drag) = &mut state.calendar_drag {
+                drag.hover(spot, inside);
+            }
+        }
+        Message::CalendarDragMoved(cursor) => {
+            if let Some(drag) = &mut state.calendar_drag {
+                drag.cursor = Some(cursor);
+            }
+        }
+        Message::CalendarDrop => return drop_card(state),
+        Message::CalendarMoved(result) => return moved(state, result),
+        _ => unreachable!("message routed to calendar drag handler"),
+    }
+    Task::none()
+}
+
+/// Starts dragging `uuid`, unless a save or publish run is under way or the card cannot move;
+/// the status line then says why.
+fn grab(state: &mut App, uuid: String) {
+    let refusal = moves_blocked(state).map(str::to_owned).or_else(|| {
+        let row = state.publication(&uuid)?;
+        pinned(row, held(state)).map(|why| format!("{} cannot move: {why}", name(row)))
+    });
+    match refusal {
+        Some(refusal) => state.result = Some(refusal),
+        None => {
+            state.calendar_drag = Some(Drag {
+                uuid,
+                over: None,
+                cursor: None,
+            });
+        }
+    }
+}
+
+/// Ends the drag. A drop on a target while no save or publish run is under way moves the card
+/// off the UI thread; any other drop changes nothing.
+fn drop_card(state: &mut App) -> Task<Message> {
+    let Some(drag) = state.calendar_drag.take() else {
+        return Task::none();
+    };
+    if let Some(wait) = moves_blocked(state) {
+        state.result = Some(wait.into());
+        return Task::none();
+    }
+    let Some(target) = dropped(state, &drag, now()) else {
+        return Task::none();
+    };
+    let before = placements(state.publications.as_deref().unwrap_or_default());
+    state.calendar_move = Some(Move {
+        uuid: drag.uuid.clone(),
+        dropped: state.load_generation,
+        reload: None,
+        reset: false,
+        before,
+    });
+    state.calendar_moved.clear();
+    state.busy = true;
+    let application = state.application.clone();
+    Task::perform(
+        super::schedule::edit_off_thread(application, drag.uuid, DateEdit::Move(target)),
+        Message::CalendarMoved,
+    )
+}
+
+/// The move a drop of the dragged card asks for on the board as it shows now.
+fn dropped(state: &App, drag: &Drag, now: i64) -> Option<MoveTarget> {
+    let rows = state.publications.as_deref()?;
+    let events = calendar::timeline(rows).ok()?;
+    let held = held(state);
+    let board = board(rows, &events, state.application.store().config(), held, now).ok()?;
+    drop_target(&board, &drag.uuid, drag.over.as_ref()?, now, held)
+}
+
+/// The move's reply. A refusal says why. A success reloads the store and, unless a newer
+/// reload was requested since the drop, that reload marks what moved.
+fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
+    state.busy = false;
+    let Some(mut pending) = state.calendar_move.take() else {
+        return Task::none();
+    };
+    let reset = match result {
+        Ok(reset) => reset,
+        Err(reason) => {
+            let name = state
+                .publication(&pending.uuid)
+                .map_or(&*pending.uuid, name);
+            let line = format!("Could not move {name}: {reason}");
+            state.result = Some(line);
+            return Task::none();
+        }
+    };
+    let current = pending.dropped == state.load_generation;
+    let reload = state.reload_task();
+    if current {
+        pending.reset = reset;
+        pending.reload = Some(state.load_generation);
+        state.calendar_move = Some(pending);
+    }
+    reload
+}
+
+/// While a card is dragged: the pointer moving, and the release that drops it.
+pub(super) fn drag_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::CalendarDragMoved(position))
+        }
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Some(Message::CalendarDrop)
+        }
+        _ => None,
+    }
+}
+
+/// The dragged card's copy: its thumbnail, or its name until that loads, below and right of
+/// the pointer.
+pub(super) fn drag_copy(state: &App) -> Option<Element<'_, Message>> {
+    let drag = state.calendar_drag.as_ref()?;
+    let at = drag.cursor?;
+    let copy: Element<'_, Message> = match state.calendar_previews.get(&drag.uuid) {
+        Some(Some(Ok(path))) => image(image::Handle::from_path(path))
+            .width(Length::Fill)
+            .into(),
+        _ => text(state.publication(&drag.uuid).map_or("", name))
+            .size(11)
+            .into(),
+    };
+    let copy = container(copy)
+        .padding(CARD_PADDING)
+        .width(STRIP_CARD_WIDTH)
+        .style(style::drag_copy);
+    Some(pin(copy).position(at + Vector::new(12.0, 12.0)).into())
 }
 
 /// Whether a day's cards fit two to a row: each thumbnail at least 88 px wide, or 64 px
@@ -326,6 +833,7 @@ pub(super) fn month_view<'a>(
     today: Option<NaiveDate>,
     now: i64,
     zone: chrono_tz::Tz,
+    dragging: Option<&Dragging>,
 ) -> Element<'a, Message> {
     let current = today.and_then(|today| today.with_day(1)) == Some(month);
     let title = if current {
@@ -360,10 +868,16 @@ pub(super) fn month_view<'a>(
     for day in 1..=length {
         let date = month.with_day(day).unwrap();
         let items = days.get(&date).map(Vec::as_slice).unwrap_or_default();
-        let cell = day_view(state, day, items, pairs, now, zone);
+        let cell = day_view(state, day, items, pairs, now, zone, dragging);
+        let spot = Spot::Day(date);
+        let look = look(dragging, &spot);
         // Like the web's 78px table cell: a minimum that grows to show every card.
         cells.push((
-            background().style(style::day(Some(date) == today)).into(),
+            spotted(
+                background().style(style::day(Some(date) == today, fill(look))),
+                spot,
+                look,
+            ),
             container(row![space().height(74.0), cell])
                 .width(Length::Fill)
                 .padding(DAY_PADDING)
@@ -404,9 +918,19 @@ fn day_view<'a>(
     pairs: bool,
     now: i64,
     zone: chrono_tz::Tz,
+    dragging: Option<&Dragging>,
 ) -> Column<'a, Message> {
     let mut cell =
         column![text(day.to_string()).size(11).color(iced::color!(0x777777))].spacing(CARD_GAP);
+    let card = |uuid: &str, publication: &'a Value, time: Option<String>, finished: bool| {
+        let spot = Spot::Card(uuid.to_owned());
+        let look = look(dragging, &spot);
+        spotted(
+            card_view(state, uuid, publication, time, finished, look),
+            spot,
+            look,
+        )
+    };
     // Consecutive cards outside slots pair up like a slot's places.
     let mut loose = Vec::new();
     for item in items {
@@ -415,13 +939,7 @@ fn day_view<'a>(
                 let time =
                     local_time(event.timestamp, zone).unwrap_or_else(|| "time unavailable".into());
                 let finished = event.timestamp < now && deliveries_complete(publication);
-                loose.push(card_view(
-                    state,
-                    &event.uuid,
-                    publication,
-                    Some(time),
-                    finished,
-                ));
+                loose.push(card(&event.uuid, publication, Some(time), finished));
             }
             Item::Slot {
                 at,
@@ -437,10 +955,18 @@ fn day_view<'a>(
                         .wrapping(text::Wrapping::WordOrGlyph),
                 );
                 // An upcoming slot's cards are never finished; its header carries the time.
-                let cards = cards.iter().map(|(event, publication)| {
-                    card_view(state, &event.uuid, publication, None, false)
+                let cards = (cards.iter())
+                    .map(|(event, publication)| card(&event.uuid, publication, None, false));
+                let free = (0..*free).map(|index| {
+                    let spot = Spot::Free {
+                        at: *at,
+                        profile: profile.clone(),
+                        index,
+                    };
+                    let look = look(dragging, &spot);
+                    spotted(free_place(look), spot, look)
                 });
-                cell = places(cell, cards.chain((0..*free).map(|_| free_place())), pairs);
+                cell = places(cell, cards.chain(free), pairs);
             }
         }
     }
@@ -468,15 +994,26 @@ fn places<'a>(
     cell
 }
 
-/// A slot's free place: it is never pressed, focused or in `card_order`.
-fn free_place<'a>() -> Element<'a, Message> {
+/// A slot's free place: it is never pressed, focused or in `card_order`, only dropped on.
+fn free_place<'a>(look: Option<Look>) -> Element<'a, Message> {
     stack![
         container(text("free").size(11).color(style::MUTED))
             .center(Length::Fill)
             .height(THUMB_HEIGHT)
+            .style(style::free_place(fill(look)))
     ]
     .push(Element::new(DashedFrame))
     .into()
+}
+
+/// A day's or free place's background while a card is dragged.
+fn fill(look: Option<Look>) -> Option<Color> {
+    match look? {
+        Look::Over => Some(style::DROP_OVER),
+        Look::Target => Some(style::DROP_FILL),
+        Look::Refused => Some(style::REFUSED_FILL),
+        Look::Plain => None,
+    }
 }
 
 fn days_in_month(month: NaiveDate) -> u32 {
@@ -512,17 +1049,24 @@ fn local_date(timestamp: i64, zone: chrono_tz::Tz) -> Option<NaiveDate> {
 }
 
 fn local_time(timestamp: i64, zone: chrono_tz::Tz) -> Option<String> {
-    DateTime::<Utc>::from_timestamp(timestamp, 0)
-        .map(|instant| instant.with_timezone(&zone).format("%H:%M").to_string())
+    local_label(timestamp, zone, "%H:%M")
 }
 
-/// A publication's card, with its `time` line when given; a `finished` one is dimmed.
-fn card_view<'a>(
+/// `timestamp` in the schedule zone, as chrono's `format` writes it.
+fn local_label(timestamp: i64, zone: chrono_tz::Tz, format: &str) -> Option<String> {
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|instant| instant.with_timezone(&zone).format(format).to_string())
+}
+
+/// A publication's card, with its `time` line when given; a `finished` one is dimmed. It selects
+/// on a click and is dragged when pressed and moved; `look` is how a drag sees it.
+pub(super) fn card_view<'a>(
     state: &'a App,
     uuid: &str,
     publication: &'a Value,
     time: Option<String>,
     finished: bool,
+    look: Option<Look>,
 ) -> Element<'a, Message> {
     let thumbnail = match state.calendar_artwork.get(uuid) {
         Some(Err(_)) => text("Artwork unavailable")
@@ -541,6 +1085,8 @@ fn card_view<'a>(
     };
     let sent = has_delivery_success(publication);
     let focused = state.calendar_focus.as_deref() == Some(uuid);
+    let moved = state.calendar_moved.get(uuid);
+    let (outline, fill) = frame(look, focused, moved.is_some());
     let card = button(
         column![]
             .push(time.map(|time| text(time).size(11)))
@@ -551,16 +1097,33 @@ fn card_view<'a>(
                     .wrap()
                     .vertical_spacing(2),
             )
+            .push(moved.map(|from| text(from).size(11).color(style::MOVED)))
             .spacing(2),
     )
     .padding(CARD_PADDING)
     .width(Length::Fill)
-    .style(style::event(!finished, !sent, focused))
+    .style(style::event(!finished, !sent, outline, fill))
     .on_press(Message::SelectCalendarCard(Some(uuid.to_owned())));
-    if sent || focused {
+    let card = if sent || outline.is_some() {
         card.into()
     } else {
         stack![card].push(Element::new(DashedFrame)).into()
+    };
+    Element::new(Grab {
+        card,
+        uuid: uuid.to_owned(),
+        dragging: state.calendar_drag.is_some(),
+    })
+}
+
+/// A card's outline and fill: how a drag sees it, else the keyboard focus, else a move marker.
+fn frame(look: Option<Look>, focused: bool, moved: bool) -> (Option<Color>, Option<Color>) {
+    match look {
+        Some(Look::Over) => (Some(style::DROP), Some(style::DROP_OVER)),
+        Some(Look::Target) => (Some(style::DROP), None),
+        Some(Look::Refused) => (Some(style::REFUSED), None),
+        _ if focused => (Some(style::ACCENT), None),
+        _ => (moved.then_some(style::MOVED), None),
     }
 }
 
@@ -812,6 +1375,161 @@ impl Widget<Message, Theme, Renderer> for DashedFrame {
                 offset += 8.0;
             }
         }
+    }
+}
+
+/// How far, in logical pixels, a pressed card moves before it is dragged rather than clicked.
+const DRAG_THRESHOLD: f32 = 4.0;
+
+/// A card's button, which selects it on a click. Moved past `DRAG_THRESHOLD` while pressed, the
+/// card asks to be dragged instead, and its button lets go without selecting.
+struct Grab<'a> {
+    card: Element<'a, Message>,
+    uuid: String,
+    /// A drag is under way: the spot under the pointer shows its cursor, not the card.
+    dragging: bool,
+}
+
+/// Where the card was pressed, and whether it has moved past the threshold since.
+#[derive(Default)]
+struct Press {
+    origin: Option<Point>,
+    moved: bool,
+}
+
+impl Widget<Message, Theme, Renderer> for Grab<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Press>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Press::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.card)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.card));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.card.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        (self.card.as_widget_mut()).layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        (self.card.as_widget_mut()).operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        mut cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let press = tree.state.downcast_mut::<Press>();
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(layout.bounds()) =>
+            {
+                *press = Press {
+                    origin: cursor.position(),
+                    moved: false,
+                };
+            }
+            // The cursor, not the event, carries a scrolled list's content coordinates.
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let at = cursor.land().position();
+                if let (Some(origin), Some(at), false) = (press.origin, at, press.moved)
+                    && origin.distance(at) > DRAG_THRESHOLD
+                {
+                    press.moved = true;
+                    shell.publish(Message::CalendarGrab(self.uuid.clone()));
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                // The release ends every press; after a drag the button sees no click.
+                let dragged = std::mem::take(press).moved;
+                cursor = if dragged {
+                    mouse::Cursor::Unavailable
+                } else {
+                    cursor
+                };
+            }
+            _ => {}
+        }
+        self.card.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if self.dragging {
+            return mouse::Interaction::None;
+        }
+        (self.card.as_widget()).mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        (self.card.as_widget()).draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
     }
 }
 
@@ -1187,5 +1905,121 @@ mod tests {
         assert_eq!(strip, ["row-7", "row-8"]);
         let on_board = board.days.values().flatten().flat_map(Item::cards);
         assert!(on_board.count() == 6 && events.iter().all(|e| !strip.contains(&&json!(e.uuid))));
+    }
+
+    /// A drop on a slot card or free place gives that place as the board counts it, in the
+    /// slot's own profile; a day from today on without an upcoming slot gives the day. A past
+    /// day, a card that cannot be displaced, the strip, a slot day's empty part and wherever
+    /// the dragged card already is give nothing.
+    #[test]
+    fn a_drop_resolves_to_the_place_or_day_the_board_shows() {
+        use super::{Spot, drop_target, refused};
+        use crate::scheduling::MoveTarget::{Day, Place};
+        let config = Config {
+            schedule: toml::from_str(
+                "timezone = 'UTC'\n\
+                 [[profiles]]\nname = 'tue'\nday = 'tuesday'\nhour = 20\n\
+                 [[profiles]]\nname = 'thu'\nday = 'thursday'\nhour = 18\nper_slot = 1",
+            )
+            .unwrap(),
+            ..Config::default()
+        };
+        let now = utc(2026, 1, 5, 12, 0); // a Monday
+        let tuesday = |day| utc(2026, 1, day, 20, 0);
+        let queued = |n, at: Option<i64>, locked| {
+            let mut row = row(n, at, locked);
+            row["scheduleProfile"] = "tue".into();
+            row
+        };
+        let mut sent = queued(6, Some(utc(2026, 1, 7, 10, 0)), true);
+        sent["apparitions"] =
+            json!([{"platformName": "deviantart", "state": "published_or_scheduled"}]);
+        let rows = [
+            queued(1, Some(tuesday(6)), false),
+            queued(2, Some(tuesday(6)), false),
+            queued(3, Some(tuesday(13)), true),
+            queued(4, Some(tuesday(13)), false), // held
+            queued(5, Some(tuesday(20)), false), // dragged
+            sent,
+            queued(7, Some(utc(2026, 1, 1, 9, 0)), true), // past
+            queued(8, Some(utc(2026, 1, 9, 12, 0)), false), // loose
+            queued(9, None, false),                       // strip
+        ];
+        let events = timeline(&rows).unwrap();
+        let held = std::collections::HashSet::from(["row-4".to_owned()]);
+        let board = board(&rows, &events, &config, &held, now).unwrap();
+        let date = |d| NaiveDate::from_ymd_opt(2026, 1, d).unwrap();
+        let card = |n| Spot::Card(format!("row-{n}"));
+        let free = |at, profile: &str, index| Spot::Free {
+            at,
+            profile: profile.into(),
+            index,
+        };
+        let place = |profile: &str, slot, place| {
+            Some(Place {
+                profile: profile.into(),
+                slot,
+                place,
+            })
+        };
+        let target = |spot: &Spot| drop_target(&board, "row-5", spot, now, &held);
+        assert_eq!(target(&card(1)), place("tue", tuesday(6), 0));
+        assert_eq!(target(&card(2)), place("tue", tuesday(6), 1));
+        assert_eq!(
+            target(&free(tuesday(27), "tue", 1)),
+            place("tue", tuesday(27), 1)
+        );
+        let thursday = utc(2026, 1, 8, 18, 0);
+        assert_eq!(target(&free(thursday, "thu", 0)), place("thu", thursday, 0));
+        for day in [5, 7, 9] {
+            assert_eq!(
+                target(&Spot::Day(date(day))),
+                Some(Day(date(day))),
+                "Jan {day}"
+            );
+        }
+        assert_eq!(
+            target(&card(8)),
+            Some(Day(date(9))),
+            "a loose card stands for its day"
+        );
+        let nothing = [
+            card(3),
+            card(4),
+            card(6),
+            card(7),
+            card(9),
+            Spot::Day(date(1)),
+            Spot::Day(date(6)),
+            card(5),
+            free(tuesday(20), "tue", 0),
+        ];
+        for spot in &nothing {
+            assert_eq!(target(spot), None, "{spot:?}");
+        }
+        let on_its_day = drop_target(&board, "row-8", &Spot::Day(date(9)), now, &held);
+        assert_eq!(on_its_day, None, "the dragged card is already on that day");
+        let refusals = nothing.map(|spot| refused(&board, "row-5", &spot, now, &held));
+        assert_eq!(
+            refusals,
+            [true, true, true, true, false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_move_summary_counts_the_others_and_names_the_new_profile() {
+        use super::summary;
+        assert_eq!(
+            summary("Sea", "Tue 8 Dec", 0, None),
+            "Sea moved to Tue 8 Dec"
+        );
+        assert_eq!(
+            summary("Sea", "Tue 8 Dec", 1, None),
+            "Sea moved to Tue 8 Dec; 1 other rescheduled"
+        );
+        assert_eq!(
+            summary("Sea", "Tue 8 Dec", 4, Some("thu")),
+            "Sea moved to Tue 8 Dec; 4 others rescheduled. Tiers and price now follow thu"
+        );
     }
 }

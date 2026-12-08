@@ -21,6 +21,16 @@ pub const ERROR: Color = color!(0xff9090);
 pub const MUTED: Color = color!(0x888888);
 pub const TODAY: Color = color!(0x4caf50);
 pub(super) const EVENT_OUTLINE: Color = color!(0x2196f3);
+/// The outline of a Calendar card whose placement the last move changed, and its caption.
+pub const MOVED: Color = color!(0xc06cff);
+/// While a Calendar card is dragged: a card it can drop on is outlined, a day or free place it
+/// can drop on is filled, and the one under the pointer is filled brighter.
+pub(super) const DROP: Color = color!(0x26c6da);
+pub(super) const DROP_FILL: Color = color!(0x203c40);
+pub(super) const DROP_OVER: Color = color!(0x2e6670);
+/// While a Calendar card is dragged: a card (outline) or past day (fill) it cannot drop on.
+pub(super) const REFUSED: Color = color!(0x8a3a3a);
+pub(super) const REFUSED_FILL: Color = color!(0x2e1c1c);
 const CONTROL: Color = color!(0xe9e9ed);
 const CONTROL_PRESSED: Color = color!(0xd0d0d7);
 const CONTROL_BORDER: Color = color!(0x8f8f9d);
@@ -340,15 +350,32 @@ pub fn prompt_text(_: &Theme) -> container::Style {
     }
 }
 
-pub fn day(today: bool) -> impl Fn(&Theme) -> container::Style {
+/// A day cell; `fill` replaces its background while a drag shows what it accepts.
+pub fn day(today: bool, fill: Option<Color>) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let border = if today {
             Border::default().width(2).color(TODAY)
         } else {
             Border::default().width(1).color(color!(0x333333))
         };
-        boxed(color!(0x222222), border)
+        boxed(fill.unwrap_or(color!(0x222222)), border)
     }
+}
+
+/// A free slot place's inside: the day's own background, unless a drag fills it.
+pub fn free_place(fill: Option<Color>) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: fill.map(Background::Color),
+        ..container::Style::default()
+    }
+}
+
+/// The copy of a dragged Calendar card that follows the pointer.
+pub fn drag_copy(_: &Theme) -> container::Style {
+    boxed(
+        color!(0x2a2a2a),
+        Border::default().rounded(3).width(2).color(DROP),
+    )
 }
 
 pub fn other_day(_: &Theme) -> container::Style {
@@ -373,19 +400,21 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 
 /// Confirmed Calendar cards are outlined when upcoming and dimmed when past. Pending frames
-/// are drawn separately over the button; a focused card is outlined in the accent instead.
+/// are drawn separately over the button; an `outline` (focus, drop or move) replaces the frame
+/// and a `fill` the background.
 pub fn event(
     upcoming: bool,
     dashed: bool,
-    focused: bool,
+    outline: Option<Color>,
+    fill: Option<Color>,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         background: Some(
-            if status == button::Status::Hovered {
+            fill.unwrap_or(if status == button::Status::Hovered {
                 color!(0x333333)
             } else {
                 color!(0x2a2a2a)
-            }
+            })
             .into(),
         ),
         text_color: if upcoming || dashed {
@@ -393,13 +422,12 @@ pub fn event(
         } else {
             color!(0x777777)
         },
-        border: if focused {
-            Border::default().rounded(3).width(2).color(ACCENT)
-        } else {
-            Border::default()
+        border: match outline {
+            Some(color) => Border::default().rounded(3).width(2).color(color),
+            None => Border::default()
                 .rounded(3)
                 .width(if upcoming && !dashed { 2 } else { 0 })
-                .color(EVENT_OUTLINE)
+                .color(EVENT_OUTLINE),
         },
         ..button::Style::default()
     }

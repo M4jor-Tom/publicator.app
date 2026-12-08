@@ -1,4 +1,4 @@
-Feature: Read-only publication calendar
+Feature: Publication calendar, scheduled by dragging cards
 
   Scenario: One card per dated publication
     Given dated publications, one with two saved apparitions and one with none
@@ -94,6 +94,80 @@ Feature: Read-only publication calendar
     Then an accent outline moves through the Unscheduled strip's cards, then the board's in on-screen order
     And the board's order is days by date, a day's items by time and a slot's cards in place order, never a free placeholder
     And Enter or Space opens the outlined card's panel
+
+  Scenario: Drag a card to move it
+    Given a card on the board or in the Unscheduled strip with nothing sent and no send in flight or unresolved holding it
+    When the user presses it with the left button and moves the pointer more than about 4 pixels
+    Then a copy of the card follows the pointer
+    And every place, free place and day the card can drop on is highlighted, the one under the pointer more brightly
+    And days before today and cards that are locked, sent or held show as not allowed, and so does the pointer over them
+    And the rest of the board, the selection and the panel stay as they are
+
+  Scenario: A click still selects
+    When the user presses and releases a card moving the pointer less than the drag threshold
+    Then the card is selected and its panel opens, whether or not it can be dragged
+    And a free place still does nothing
+
+  Scenario: Refuse to drag a sent or held card
+    Given a card with something sent for it, or held by a send in flight or unresolved
+    When the user moves it past the drag threshold
+    Then no drag starts and the status line says why, like "Sea cannot move: something was sent for it"
+
+  Scenario: Refuse to drag while saving or publishing
+    Given a save or a publish run is under way
+    When the user moves a card past the drag threshold
+    Then no drag starts and the status line says "Wait for the current save to finish before moving a card" or "Publishing is active; move cards after it finishes"
+    And when one starts during a drag, the drop is cancelled with the same message
+
+  Scenario: Cancel a drag
+    Given a card is being dragged
+    When the user presses Escape, or releases it anywhere that accepts no drop
+    Then the drag ends without writing anything or marking any card
+    And Escape closes neither the panel nor the viewer
+
+  Scenario: Drop on a slot's card or free place
+    Given an upcoming slot
+    When a card is dropped on the slot's card at place i, or on its k-th free place
+    Then the move operation moves it to that slot's place i, or to place n + k where n is the slot's card count, counting places from 0
+    And a locked, sent or held card accepts no drop
+    And a drop on another profile's slot changes the card's profile
+
+  Scenario: Drop beyond the end of the queue
+    When a queue card is dropped on a free slot after the last card of its queue
+    Then the move operation locks it on that slot and its card shows the lock badge
+
+  Scenario: Drop on a day without a slot
+    Given a day from today on that holds no upcoming slot of any profile, with or without cards
+    When a card is dropped on it
+    Then the move operation gives the card a locked custom date on that day at its current time of day
+    And on a day that holds an upcoming slot only that slot's places and cards accept a drop
+    And a day before today and the Unscheduled strip never accept one
+
+  Scenario: Drop where the card already is
+    When a card is dropped on its own place, a free place of its own slot or the day it is already on
+    Then nothing is written
+
+  Scenario: Report a refused move
+    When the move operation refuses a drop, like a day whose time of day has already passed
+    Then publications.json is unchanged, no card is marked and the status line reads "Could not move <name>: <reason>"
+
+  Scenario: Show what a move changed
+    When a move succeeds and the store reloads
+    Then every card whose date changed, or that left or joined the Unscheduled strip, has a moved outline and a caption naming where it was, like "from Tue 8" or "from Unscheduled"
+    And the keyboard focus outline wins over the moved outline while a card is focused
+    And the status line reads "<name> moved to <Ddd D Mon>; <n> others rescheduled", saying "1 other" for one and nothing for none, where the name is the title, or the file name while the title is empty
+    And when the move reset unsent DeviantArt tiers, galleries and price it adds ". Tiers and price now follow <profile>"
+
+  Scenario: Keep the markers until the next reload or drop
+    Given cards marked by a move
+    When the user scrolls, selects a card, opens the panel or the viewer, or presses Tab
+    Then the markers stay
+    And they clear at the next drop or the next store reload: Refresh, another save, or the end of a publish run
+
+  Scenario: Ignore a move reply after a newer reload
+    Given a reload was requested after a drop
+    When the move's reply arrives
+    Then it marks nothing and sums nothing up, and the app reloads the store again
 
   Scenario: Load card thumbnails near the viewport
     When cards, Unscheduled strip cards included, come within one thumbnail of the viewport

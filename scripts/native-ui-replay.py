@@ -53,6 +53,9 @@ TODAY = (0x4C, 0xAF, 0x50)  # the current month's heading; today's outline
 CARD_HOVER = (0x33, 0x33, 0x33)  # a hovered Calendar card
 FRAME = (0x21, 0x96, 0xF3)  # a Calendar card's sent (solid) or pending (dashed) frame
 PANEL = (0x24, 0x24, 0x24)  # the Calendar's side panel
+MOVED = (0xC0, 0x6C, 0xFF)  # the outline of a Calendar card the last move placed differently
+DROP_FILL = (0x20, 0x3C, 0x40)  # during a drag: a day or free place the card can drop on
+DROP_OVER = (0x2E, 0x66, 0x70)  # during a drag: the drop target under the pointer
 PROMPT_EXACT = (0xEE, 0xF4, 0xEE)
 PROMPT_TEXT = (0xF7, 0xF7, 0xF7)  # a prompt panel's text lines
 RAIL = (0x32, 0x32, 0x32)  # scrollbar rail; also an unchecked checkbox
@@ -1868,21 +1871,25 @@ def reveal(app, palette, names, what):
     """From the end of the board (panel closed), scroll up until every image in `names` shows
     whole, with room for its card's time line above; return that capture. Upcoming slots make
     months tall: it takes up to 30 steps of 200 px."""
-    def whole(img):
-        region, _ = list_view(img)
-        found = [thumbs(img, palette).get(name) for name in names]
-        return all(b and b[1] > region[1] + 24 and b[1] + b[3] < region[3] - 2 for b in found) and img
-
     jump(app, 1.0)
     for _ in range(30):
         try:
-            return app.look(whole, what, 5)
+            return app.look(lambda img: whole(img, palette, names) and img, what, 5)
         except Failure:
             pass
         region, _ = list_view(app.last)
         known = [b for b in (thumbs(app.last, palette).get(n) for n in names) if b]
         scroll_by(app, -200 if not known or min(b[1] for b in known) <= region[1] + 24 else 200)
     raise Failure(f"{what} never all in view")
+
+
+def whole(img, palette, names):
+    """The boxes of the images in `names`, when each shows whole in the list with room for its
+    card's time line above it."""
+    region, _ = list_view(img)
+    shown = thumbs(img, palette)
+    found = [shown.get(name) for name in names]
+    return all(b and b[1] > region[1] + 24 and b[1] + b[3] < region[3] - 2 for b in found) and found
 
 
 def card_top(img, thumb):
@@ -2158,16 +2165,17 @@ def dashed_edges(img, region):
     return edges
 
 
-def free_places(img, region):
+def free_places(img, region, inside=(DAY,)):
     """Free slot places (x, y, w, h) in `region`: dashed frames 120 px tall (the tallest
-    thumbnail) around the day's own background, where a pending card shows its own."""
+    thumbnail) around the day's own background, where a pending card shows its own; during a
+    drag, `inside` can name the fills of those it may drop on."""
     edges = dashed_edges(img, region)
     found = []
     for x0, x1, y in edges:
         bottom = any(abs(e[0] - x0) <= 2 and abs(e[1] - x1) <= 2 and abs(e[2] - y - 118) <= 2 for e in edges)
         if not bottom or any(abs(f[0] - x0) <= 3 and abs(f[1] - y) <= 3 for f in found):
             continue
-        if img.px((x0 + x1) // 2, y + 12) == DAY:
+        if img.px((x0 + x1) // 2, y + 12) in inside:
             found.append((x0 - 3, y, x1 - x0 + 6, 120))
     return found
 
@@ -2325,6 +2333,282 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
     check(strip_height(img) < 30, f"calendar-board shows a {strip_height(img)} px strip")
     img.save(ctx.root / "no-strip.png")
     close_and_wait(other)
+
+
+# The `calendar-drag` images by role (see `calendar_drag_fixture`), in stored order.
+DRAG = {name: f"drag-{index}-{name}.png" for index, name in enumerate(
+    ("first-1", "first-2", "thursday-first", "queue-1", "queue-2", "locked", "queue-3", "queue-4",
+     "unscheduled"), 1)}
+WEEKLY = 7 * 86400  # Kiritimati has no daylight saving: a profile's slots are a week apart
+
+
+def follows(img, point, color):
+    """The dragged card's copy shows its image below and right of the pointer at `point`."""
+    return img.px(point[0] + 30, point[1] + 30) == color
+
+
+def over(img, point):
+    """The drop target under the pointer at `point` shows its brighter fill."""
+    x, y = point
+    return bool(img.boxes(DROP_OVER, (x - 70, y - 90, x + 70, y + 90), 6, 6))
+
+
+def drag(app, start, end, color, onto=True, release=True):
+    """Drag on the app window from `start` to `end`: mouse down, stepped moves with short
+    pauses, then mouse up. Iced applies a batch of input at once, so each phase first waits for
+    what it shows: the card's copy (of `color`) following the pointer once past the threshold
+    and, `onto` a target, that target's under-pointer fill. Returns the last capture."""
+    def move(point):
+        app.x("mousemove", "--window", app.wid, *point)
+
+    path = [(start[0] + (end[0] - start[0]) * step // 8, start[1] + (end[1] - start[1]) * step // 8)
+            for step in range(1, 9)]
+    # The first move starts the drag; the copy shows from a later one, so nudge until it does.
+    nudges = [path[0], (path[0][0] + 1, path[0][1])]
+
+    def started():
+        nudges.append(nudges.pop(0))
+        move(nudges[0])
+        time.sleep(0.1)
+        return follows(app.shot(), nudges[0], color)
+
+    move(start)
+    # Press only on the card itself: input can lag the captures it was found in by seconds.
+    app.look(lambda img: img.px(*start) == color, "the dragged card under the pointer")
+    app.x("mousedown", 1)
+    try:
+        wait_until(started, "the dragged card's copy at the pointer")
+        for point in path[1:]:
+            move(point)
+            time.sleep(0.05)
+        img = app.look(lambda img: follows(img, end, color) and (not onto or over(img, end)) and img,
+                       "the copy at the drop point" + (" over a target" if onto else ""))
+    except Failure:
+        app.x("mouseup", 1)  # a held button would break the next story's clicks
+        raise
+    if release:
+        app.x("mouseup", 1)
+    return img
+
+
+def drag_fixture(ctx):
+    """The `calendar-drag` scenario on the Calendar; its palette and its colours by name."""
+    app = ctx.launch("calendar-drag", size=(1440, 1500))
+    palette = Palette.files(app.fixture.glob("art/drag-*.png"))
+    navigate(app, "Calendar")
+    return app, palette, {name: rgb for rgb, name in palette.name.items()}
+
+
+def by_name(app):
+    return {row["files"][0]["basename"]: row for row in app.rows()}
+
+
+def moved(img, palette):
+    """The images whose card shows the moved outline along its top edge."""
+    edges = img.boxes(MOVED, board(img), 50, 1)
+    return {name for name, box in thumbs(img, palette).items()
+            if any(e[0] <= box[0] and e[0] + e[2] >= box[0] + box[2] and 0 < box[1] - e[1] < 40 for e in edges)}
+
+
+def into_view(app, palette, names, what):
+    """Like `reveal`, but a mouse wheel step scrolls as far whatever the scrollbar thumb's size,
+    where a rail click lands on the large thumb of a list barely two views long. A drag starts
+    from what the capture shows, so the images must also stay put for two captures in a row,
+    each after a pointer nudge: a wheel scroll can stall until the next input event."""
+    jump(app, 1.0)
+    region, thumb = list_view(app.shot())
+    nudges = [(region[0] + 30, (region[1] + region[3]) // 2), (region[0] + 31, (region[1] + region[3]) // 2)]
+    shown = []
+
+    def settled():
+        nudges.append(nudges.pop(0))
+        app.x("mousemove", "--window", app.wid, *nudges[0])
+        time.sleep(0.3)
+        img = app.shot()
+        boxes = whole(img, palette, names)
+        shown[:] = [boxes] + shown[:1]
+        return boxes and shown[1:] == [boxes] and img
+
+    for _ in range(25):
+        shown.clear()  # only captures after the last wheel step count
+        try:  # a probe of this capture size takes seconds: leave room for two
+            return wait_until(settled, what, 12)
+        except Failure:
+            pass
+        region, thumb = list_view(app.last)
+        found = [thumbs(app.last, palette).get(n) for n in names]
+        # From the end, a card not seen yet is above.
+        up = not all(found) or min(b[1] for b in found) <= region[1] + 24
+        app.x("mousemove", "--window", app.wid, *nudges[0], "click", 4 if up else 5)
+        try:  # the app can take a second or two to apply the wheel
+            app.look(lambda img: list_view(img)[1] != thumb, "the wheel to scroll the list", 5)
+        except Failure:
+            pass  # at the list's end
+    raise Failure(f"{what} never all in view")
+
+
+def outlined_moves(app, palette, names, kept, what):
+    """Bring `names` and `kept` into view; return the capture once exactly `names` among them
+    show the moved outline."""
+    into_view(app, palette, names + kept, what)
+    return app.look(lambda img: (found := moved(img, palette)) >= set(names)
+                    and not found & set(kept) and img, what)
+
+
+def muted(img, thumb):
+    """Muted grey pixels, anti-aliased included, in the badges under `thumb`: the lock badge
+    adds its outline and text to SubscribeStar's off badge, the only other muted one. Badges
+    sit at fractional positions, so count rather than trace them."""
+    x, y, w, h = thumb
+    pixels = crop(img, (x - 4, y + h, w + 8, 40))
+    return sum(pixels[i] == pixels[i + 1] == pixels[i + 2] and 0x50 <= pixels[i] <= MUTED[0]
+               for i in range(0, len(pixels), 3))
+
+
+def free_below(img, card, what):
+    """The first free place in `card`'s day column below its day: the next slot of that
+    profile with one."""
+    cell = day_cell(img, card)
+    below = [p for p in free_places(img, board(img))
+             if p[1] > cell[1] + cell[3] and cell[0] <= center(p)[0] <= cell[0] + cell[2]]
+    check(below, f"no {what} in view below {cell}")
+    return min(below, key=lambda p: (p[1] // 8, p[0]))
+
+
+def saved(app, uuid, what, changed):
+    """Wait until the stored row `uuid` satisfies `changed`; return it."""
+    return wait_until(lambda: changed(row := app.row(uuid)) and row, what)
+
+
+@story
+def calendar_drag_cascade_keeps_the_locked_card(ctx):
+    """(a) A queue card dropped on an earlier occupied place takes that place; the queue cards
+    after it move one place later, and each card whose date changed shows the moved outline and
+    the header sums the move up. (b) The locked card in that range keeps its date and shows no
+    outline, nor does the queue card that stays."""
+    app, palette, colors = drag_fixture(ctx)
+    q1, q2, q3, q4, locked = (DRAG[n] for n in ("queue-1", "queue-2", "queue-3", "queue-4", "locked"))
+    before = by_name(app)
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    status, found = header_status(img), thumbs(img, palette)
+    drag(app, center(found[q4]), center(found[q1]), colors[q4])
+    saved(app, before[q4]["uuid"], "queue-4 saved in queue-1's place",
+          lambda row: schedule_of(row) == schedule_of(before[q1]))
+    after = by_name(app)
+    for name, place in ((q2, locked), (q3, q4)):
+        check(schedule_of(after[name]) == schedule_of(before[place]), f"{name} is not where {place} was")
+    for name in (q1, locked):
+        check(after[name] == before[name], f"{name} changed")
+    img = outlined_moves(app, palette, [q4, q2, q3], [q1, locked], "the moved cards outlined")
+    check(header_status(img) != status, "the header shows no move summary")
+    img.save(ctx.root / "cascade.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_drag_onto_a_day_without_a_slot(ctx):
+    """(c) A queue card dropped on an upcoming day without a slot gets a locked custom date on
+    that day at its own time of day, and the moved outline."""
+    app, palette, colors = drag_fixture(ctx)
+    q3, locked = DRAG["queue-3"], DRAG["locked"]
+    before = by_name(app)
+    img = into_view(app, palette, [q3, locked], "queue-3 in the locked card's slot")
+    tuesday = day_cell(img, thumbs(img, palette)[locked])
+
+    def beside(offset):  # Monday or Wednesday: a week row ends at its month's edge
+        try:
+            return week_cell(img, tuesday, offset)
+        except Failure:
+            return None
+
+    offset = 1 if beside(1) else -1
+    target = beside(offset)
+    check(target, "neither Monday nor Wednesday beside the locked card's Tuesday is shown")
+    drag(app, center(thumbs(img, palette)[q3]), center(target), colors[q3])
+    row = saved(app, before[q3]["uuid"], "queue-3's custom date", lambda row: row["scheduleIsManual"])
+    local = lambda row: datetime.datetime.fromtimestamp(schedule_of(row), KIRITIMATI)
+    day = local(before[locked]).date() + datetime.timedelta(days=offset)
+    check(local(row).date() == day and local(row).time() == local(before[q3]).time(),
+          f"queue-3 is at {local(row)}, not {day} at its own time")
+    img = outlined_moves(app, palette, [q3], [locked], "queue-3 outlined on its new day")
+    img.save(ctx.root / "day-without-slot.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_drag_beyond_the_queue_locks(ctx):
+    """(d) A queue card dropped on a free slot after the end of the queue is locked there: it
+    takes that slot's date, and its card shows the lock badge and the moved outline."""
+    app, palette, colors = drag_fixture(ctx)
+    q1, q4 = DRAG["queue-1"], DRAG["queue-4"]
+    before = by_name(app)
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    found = thumbs(img, palette)
+    badges = muted(img, found[q1])
+    beyond = free_below(img, found[q4], "free slot after the queue")
+    drag(app, center(found[q1]), center(beyond), colors[q1])
+    row = saved(app, before[q1]["uuid"], "queue-1 locked", lambda row: row["scheduleIsManual"])
+    check(schedule_of(row) == schedule_of(before[q4]) + WEEKLY, "queue-1 is not on the slot after the queue")
+    img = outlined_moves(app, palette, [q1], [], "queue-1 outlined after the queue")
+    locked = muted(img, thumbs(img, palette)[q1])
+    check(locked >= badges * 3 // 2, f"queue-1 shows no lock badge: {badges} then {locked} muted pixels")
+    img.save(ctx.root / "beyond-the-queue.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_drag_across_profiles(ctx):
+    """(e) A queue card dropped on another profile's free slot joins that profile: it takes
+    that slot's date, its unsent DeviantArt tiers and price become the new profile's defaults,
+    and the header says so."""
+    app, palette, colors = drag_fixture(ctx)
+    q2, first = DRAG["queue-2"], DRAG["thursday-first"]
+    before = by_name(app)
+    img = into_view(app, palette, [q2, first], "queue-2 and Thursday's first card")
+    status, found = header_status(img), thumbs(img, palette)
+    thursday = free_below(img, found[first], "Thursday free slot")
+    drag(app, center(found[q2]), center(thursday), colors[q2])
+    row = saved(app, before[q2]["uuid"], "queue-2 on Thursday",
+                lambda row: row["scheduleProfile"] == "thursday")
+    check(schedule_of(row) == schedule_of(before[first]) + WEEKLY, "queue-2 is not on Thursday's next slot")
+    deviantart = da(row)
+    check(deviantart["tiers"] == ["Fixture Premium"] and deviantart.get("priceIfNotFree") == 5,
+          f"DeviantArt options do not follow thursday: {deviantart}")
+    img = outlined_moves(app, palette, [q2], [first], "queue-2 outlined on Thursday")
+    check(header_status(img) != status, "the header shows no move summary")
+    img.save(ctx.root / "across-profiles.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_drag_cancels(ctx):
+    """(f) While a card is dragged, its copy follows the pointer and the free places it can
+    drop on are highlighted. Escape mid-drag, or a release where nothing accepts the card,
+    cancels: publications.json stays byte-identical and no card is outlined."""
+    app, palette, colors = drag_fixture(ctx)
+    before = app.json_path.read_bytes()
+    q1, q4 = DRAG["queue-1"], DRAG["queue-4"]
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    found = thumbs(img, palette)
+    spare = free_places(img, area(day_cell(img, found[q4])))
+    check(spare, "queue-4's slot shows no free place")
+    img = drag(app, center(found[q1]), center(spare[0]), colors[q1], release=False)
+    check(free_places(img, board(img), inside=(DROP_FILL, DROP_OVER)), "no free place is highlighted")
+    img.save(ctx.root / "mid-drag.png")
+    app.key("Escape")
+    app.look(lambda img: not follows(img, center(spare[0]), colors[q1])
+             and not img.boxes(DROP_FILL, board(img), 20, 20), "Escape to cancel the drag")
+    app.x("mouseup", 1)
+    stays(lambda: app.json_path.read_bytes() == before, "publications.json after Escape")
+
+    header = (app.shot().w - 150, content(app.last)[1] // 2)  # accepts no card
+    drag(app, center(found[q1]), header, colors[q1], onto=False)
+    img = app.look(lambda img: not follows(img, header, colors[q1]) and img, "the release to end the drag")
+    stays(lambda: app.json_path.read_bytes() == before, "publications.json after a release on the header")
+    check(not app.shot().boxes(MOVED, board(app.last), 50, 1), "a cancelled drag outlined a card")
+    app.last.save(ctx.root / "cancelled.png")
+    close_and_wait(app)
+    check(app.json_path.read_bytes() == before, "closing changed publications.json")
 
 
 @story
