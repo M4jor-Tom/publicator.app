@@ -96,7 +96,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|calendar-drag|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -711,7 +711,7 @@ fn calendar_slots_fixture(art: &Path) -> (Vec<Value>, Config) {
     let partly = *slots[1].iter().find(|&&at| date(at) == thursday).unwrap();
     let over = slots[0][week + 1];
     let tuesday = "tuesday";
-    let rows = [
+    let roles = [
         ("full-queue", Some(full), false, tuesday),
         ("full-locked", Some(full), true, tuesday),
         (
@@ -731,33 +731,123 @@ fn calendar_slots_fixture(art: &Path) -> (Vec<Value>, Config) {
         ("over-3", Some(over), true, tuesday),
         ("unscheduled-1", None, false, tuesday),
         ("unscheduled-2", None, false, tuesday),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, (name, at, locked, profile))| {
-        let basename = format!("slots-{}-{name}.png", index + 1);
-        let path = art.join(&basename);
-        // fixture_color(0) is a near-black grey.
-        image(&path, fixture_color(index + 1));
-        let title = format!("Slots {name}");
-        let mut row = calendar_publication(
-            index as u64 + 1,
-            &title,
-            at.unwrap_or(now),
-            &basename,
-            Some(&path),
-            json!([]),
-        );
-        row["scheduleIsManual"] = json!(locked);
-        row["scheduleProfile"] = json!(profile);
-        if at.is_none() {
-            row.as_object_mut()
-                .unwrap()
-                .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+    ];
+    let rows = role_rows(art, ("slots", "Slots"), &roles, now, |_, _| json!([]));
+    (rows, config)
+}
+
+/// A fixture row's role: its name, planned time (none: no planned date), lock and profile.
+type Role<'a> = (&'a str, Option<i64>, bool, &'a str);
+
+/// One row per role, in order, numbered from 1: image `<prefix>-<n>-<role>.png` in its own
+/// fixture colour, titled `<title> <role>`, submitted the day before its time (`now` without
+/// one), with the apparitions `apparitions` gives its profile and whether it is dated.
+fn role_rows(
+    art: &Path,
+    (prefix, title): (&str, &str),
+    roles: &[Role],
+    now: i64,
+    apparitions: impl Fn(&str, bool) -> Value,
+) -> Vec<Value> {
+    (roles.iter().enumerate())
+        .map(|(index, &(name, at, locked, profile))| {
+            let basename = format!("{prefix}-{}-{name}.png", index + 1);
+            let path = art.join(&basename);
+            // fixture_color(0) is a near-black grey.
+            image(&path, fixture_color(index + 1));
+            let mut row = calendar_publication(
+                index as u64 + 1,
+                &format!("{title} {name}"),
+                at.unwrap_or(now),
+                &basename,
+                Some(&path),
+                apparitions(profile, at.is_some()),
+            );
+            row["scheduleIsManual"] = json!(locked);
+            row["scheduleProfile"] = json!(profile);
+            if at.is_none() {
+                row.as_object_mut()
+                    .unwrap()
+                    .shift_remove("apparitionTimestampIfDifferentThanSubmission");
+            }
+            row
+        })
+        .collect()
+}
+
+/// The `calendar-drag` profiles: Tuesday's queue with two places a slot, and Thursday with
+/// one. Each gives DeviantArt its own default tier; Thursday adds a price.
+const DRAG_PROFILES: &str = r#"
+[[profiles]]
+name = "tuesday"
+day = "tuesday"
+hour = 20
+per_slot = 2
+default_tiers = ["Fixture Basic"]
+
+[[profiles]]
+name = "thursday"
+day = "thursday"
+hour = 18
+per_slot = 1
+default_tiers = ["Fixture Premium"]
+default_price = 5
+"#;
+
+/// The `calendar-drag` rows, each image `drag-<n>-<role>.png`, each dated row with an unsent
+/// DeviantArt target holding its profile's defaults. Outcomes do not depend on when a run
+/// starts: each profile's first upcoming slot is full of locked rows, and the queue sits
+/// where repacking puts it from Tuesday's second slot on, so a first slot passing during a
+/// run moves nothing and every drop lands from the second week on. Tuesday's second slot
+/// holds queue-1 and queue-2; its third a locked row, then queue-3; its fourth queue-4 and a
+/// free place; its fifth and later are free, beyond the queue. Thursday's second slot is free.
+/// Mondays and Wednesdays have no slot. A platformless locked row has no date: the
+/// Unscheduled strip (an unlocked one would join the queue at the first move's repack).
+fn calendar_drag_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let zone = chrono_tz::Pacific::Kiritimati;
+    let mut config = Config {
+        publicable: vec!["art".into()],
+        // `main` sets these again; the profiles' default tiers must be configured ones.
+        tiers: FixtureSettings::default().tiers,
+        ..Config::default()
+    };
+    config
+        .schedule
+        .insert("timezone".into(), toml::Value::String(zone.to_string()));
+    config
+        .schedule
+        .extend(toml::from_str::<toml::Table>(DRAG_PROFILES).unwrap());
+    let now = chrono::Utc::now().timestamp();
+    let slots = publicator::scheduling::profiles(&config)
+        .unwrap()
+        .iter()
+        .map(|profile| publicator::scheduling::slots(profile, zone, now).unwrap())
+        .collect::<Vec<_>>();
+    let (tuesday, thursday) = (&slots[0], &slots[1]);
+    let roles = [
+        ("first-1", Some(tuesday[0]), true, "tuesday"),
+        ("first-2", Some(tuesday[0]), true, "tuesday"),
+        ("thursday-first", Some(thursday[0]), true, "thursday"),
+        ("queue-1", Some(tuesday[1]), false, "tuesday"),
+        ("queue-2", Some(tuesday[1]), false, "tuesday"),
+        ("locked", Some(tuesday[2]), true, "tuesday"),
+        ("queue-3", Some(tuesday[2]), false, "tuesday"),
+        ("queue-4", Some(tuesday[3]), false, "tuesday"),
+        ("unscheduled", None, true, "tuesday"),
+    ];
+    let rows = role_rows(art, ("drag", "Drag"), &roles, now, |profile, dated| {
+        let deviantart = match profile {
+            "thursday" => json!({"platformName": "deviantart", "state": "unpublished",
+                "tiers": ["Fixture Premium"], "priceIfNotFree": 5.0}),
+            _ => json!({"platformName": "deviantart", "state": "unpublished",
+                "tiers": ["Fixture Basic"]}),
+        };
+        if dated {
+            json!([deviantart])
+        } else {
+            json!([])
         }
-        row
-    })
-    .collect();
+    });
     (rows, config)
 }
 
@@ -1346,14 +1436,13 @@ mod tests {
         ));
     }
 
-    /// The rows sit where `calendar_slots_fixture` says, as `scheduling` reads them.
-    #[test]
-    fn calendar_slots_fixture_is_schema_valid_with_every_slot_state_and_distinct_colours() {
-        use publicator::{calendar, scheduling};
+    /// A fixture's rows and config, after checking that the store accepts its rows unchanged
+    /// and that every image has its own colour.
+    fn stored_fixture(fixture: fn(&Path) -> (Vec<Value>, Config)) -> (Vec<Value>, Config) {
         let dir = tempfile::tempdir().unwrap();
         let art = dir.path().join("art");
         fs::create_dir_all(&art).unwrap();
-        let (rows, config) = calendar_slots_fixture(&art);
+        let (rows, config) = fixture(&art);
         let paths = Paths::resolve(Some(dir.path()), None).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
         let store = Store::new(paths, config.clone()).unwrap();
@@ -1369,6 +1458,14 @@ mod tests {
             })
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(colors.len(), rows.len(), "every image has its own colour");
+        (rows, config)
+    }
+
+    /// The rows sit where `calendar_slots_fixture` says, as `scheduling` reads them.
+    #[test]
+    fn calendar_slots_fixture_is_schema_valid_with_every_slot_state_and_distinct_colours() {
+        use publicator::{calendar, scheduling};
+        let (rows, config) = stored_fixture(calendar_slots_fixture);
 
         let zone = scheduling::timezone(&config).unwrap();
         let profiles = scheduling::profiles(&config).unwrap();
@@ -1446,6 +1543,103 @@ mod tests {
                 .iter()
                 .all(|event| local(event.timestamp).date_naive() < last)
         );
+    }
+
+    /// The rows sit where `calendar_drag_fixture` says, already packed as `scheduling` packs
+    /// them, so the outcome of a drop does not depend on when it happens.
+    #[test]
+    fn calendar_drag_fixture_is_schema_valid_packed_with_free_places_and_distinct_colours() {
+        use publicator::{calendar, scheduling};
+        let (rows, config) = stored_fixture(calendar_drag_fixture);
+        let profiles = scheduling::profiles(&config).unwrap();
+        assert_ne!(profiles[0].default_tiers, profiles[1].default_tiers);
+        let prices = (profiles[0].default_price, profiles[1].default_price);
+        assert_eq!(prices, (None, Some(5.0)));
+        let now = chrono::Utc::now().timestamp();
+        let mut packed = rows.clone();
+        scheduling::repack(&mut packed, &config, now, &Default::default()).unwrap();
+        assert_eq!(
+            packed, rows,
+            "every row already sits where repacking puts it"
+        );
+
+        let zone = scheduling::timezone(&config).unwrap();
+        let slots = (profiles.iter())
+            .map(|profile| scheduling::slots(profile, zone, now).unwrap())
+            .collect::<Vec<_>>();
+        let row_of = |role: &str| {
+            let suffix = format!("-{role}.png");
+            let found = rows.iter().find(|row| {
+                (row["files"][0]["basename"].as_str()).is_some_and(|name| name.ends_with(&suffix))
+            });
+            found.unwrap()
+        };
+        let planned =
+            |role: &str| row_of(role)["apparitionTimestampIfDifferentThanSubmission"].as_i64();
+        let locked = |role: &str| row_of(role)["scheduleIsManual"] == true;
+        let at = |ts: i64| {
+            (rows.iter())
+                .filter(|row| row["apparitionTimestampIfDifferentThanSubmission"] == ts)
+                .count()
+        };
+        // Each first upcoming slot is full of locked rows.
+        assert!(
+            ["first-1", "first-2", "thursday-first"]
+                .map(locked)
+                .iter()
+                .all(|&l| l)
+        );
+        assert_eq!((at(slots[0][0]), at(slots[1][0])), (2, 1));
+        // The queue from Tuesday's second slot, the locked row inside it, then free places.
+        let queue = ["queue-1", "queue-2", "queue-3", "queue-4"];
+        assert!(queue.iter().all(|&name| !locked(name)));
+        assert_eq!(
+            queue.map(planned),
+            [1, 1, 2, 3].map(|week| Some(slots[0][week]))
+        );
+        assert_eq!(
+            (planned("locked"), locked("locked")),
+            (Some(slots[0][2]), true)
+        );
+        assert_eq!(
+            (at(slots[0][3]), at(slots[0][4]), at(slots[1][1])),
+            (1, 0, 0)
+        );
+        // Monday and Wednesday of the locked row's week hold no slot.
+        let date = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .with_timezone(&zone)
+                .date_naive()
+        };
+        let tuesday = date(slots[0][2]);
+        let slot_days = slots
+            .iter()
+            .flatten()
+            .map(|&ts| date(ts))
+            .collect::<Vec<_>>();
+        for day in [tuesday.pred_opt().unwrap(), tuesday.succ_opt().unwrap()] {
+            assert!(!slot_days.contains(&day), "{day} holds a slot");
+        }
+        // Every dated row has an unsent DeviantArt target with its profile's tiers; one
+        // platformless row has no event: the strip.
+        let events = calendar::timeline(&rows).unwrap();
+        for row in &rows {
+            let dated = events.iter().any(|event| event.uuid == row["uuid"]);
+            let tiers = &row["apparitions"][0]["tiers"];
+            let profile = profiles.iter().find(|p| row["scheduleProfile"] == *p.name);
+            let defaults = json!(profile.unwrap().default_tiers);
+            assert!(
+                !dated || (row["apparitions"][0]["state"] == "unpublished" && *tiers == defaults)
+            );
+            assert_eq!(
+                dated,
+                !row["files"][0]["basename"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("-unscheduled.png")
+            );
+        }
     }
 
     #[test]
@@ -1941,13 +2135,22 @@ fn fixture_store(paths: Paths, config: Config, rows: &[Value], scenario: &str) -
     store
 }
 
+/// A `calendar-*` scenario's rows and config, built in the art directory alone.
+fn calendar_art_fixture(scenario: &str, art: &Path) -> (Vec<Value>, Config) {
+    match scenario {
+        "calendar-plans" => calendar_plans_fixture(art),
+        "calendar-board" => calendar_board_fixture(art),
+        "calendar-slots" => calendar_slots_fixture(art),
+        "calendar-drag" => calendar_drag_fixture(art),
+        _ => usage(),
+    }
+}
+
 /// The scenario's rows and config.
 fn scenario_fixture(scenario: &str, dir: &Path, art: &Path) -> (Vec<Value>, Config) {
     match scenario {
         "calendar" => calendar_fixture(dir),
-        "calendar-plans" => calendar_plans_fixture(art),
-        "calendar-board" => calendar_board_fixture(art),
-        "calendar-slots" => calendar_slots_fixture(art),
+        calendar if calendar.starts_with("calendar-") => calendar_art_fixture(calendar, art),
         "publish-start-date" => publish_start_date_fixture(art),
         "prompt-search" => prompt_search_fixture(dir),
         "prompt-search-missing-archive" => prompt_search_missing_archive_fixture(dir),
