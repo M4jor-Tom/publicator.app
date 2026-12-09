@@ -2932,7 +2932,7 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
 
     img, side, _ = select_card(app, palette, q1)
     digest = app.digest()
-    date = inputs(img, area(side))[0]
+    date = date_inputs(img, side)[0]
     app.click((date[0] + 8, date[1] + date[3] // 2))
     app.key("l")
     stays(lambda: preview_in_panel(app.shot(), palette, q1), "the panel while typing L in the Date field")
@@ -3039,13 +3039,19 @@ def calendar_panel_describe_save_failure_retry_and_restart(ctx):
     literal markup, saves once or twice; a multi-line Description persists verbatim and Escape
     leaves it with the panel open; Save draft persists; a failed save keeps the text and Retry
     save lands it; closing saves a dirty title; the text survives a restart. The panel stays on
-    its card throughout."""
+    its card throughout, and L and l typed in the fields never toggle the focused card's lock."""
     app = ctx.launch("gallery", size=(1100, 1500))
     palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
     target = blank_strip(app, 1)[0]
     name, stored = target["files"][0]["basename"], lambda: app.row(target["uuid"])
     navigate(app, "Calendar")
     strip_card(app, palette, name)
+    # With the card focused, an L reaching the board would toggle its lock: typed in a field,
+    # none may. Its lock is on and it has no date, so a toggle would change scheduleIsManual.
+    app.park()
+    app.key("Tab")
+    app.look(lambda img: outlined(img, palette, name), f"Tab to outline {name}")
+    check(stored()["scheduleIsManual"], f"{name} is not locked")
 
     def fields():
         """Title, Description, Generate and Save draft, located afresh while the panel shows
@@ -3070,6 +3076,8 @@ def calendar_panel_describe_save_failure_retry_and_restart(ctx):
     wait_until(lambda: stored()["description"] == "\n".join(lines), "description save")
     app.key("Escape")
     stays(lambda: preview_in_panel(app.shot(), palette, name), "the panel after Escape in Description", 1)
+    check(stored()["scheduleIsManual"] and outlined(app.last, palette, name),
+          "L typed in Description toggled the lock or moved the card focus")
     app.last.save(ctx.root / "described.png")
     # Explicit save: Save draft persists before the debounce would.
     title, editor, _, save = fields()
@@ -3096,6 +3104,7 @@ def calendar_panel_describe_save_failure_retry_and_restart(ctx):
     type_into(app, title, "Saved by close")
     close_and_wait(app)
     check(stored()["title"] == "Saved by close", "close lost the dirty title")
+    check(stored()["scheduleIsManual"], "L or l typed in a field toggled the card's lock")
     app = ctx.launch("gallery", size=(1100, 1500))
     check(stored()["description"] == "\n".join(lines), "restart lost the description")
     navigate(app, "Calendar")
