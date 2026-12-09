@@ -6,7 +6,9 @@ use crate::{
 use iced::{
     Element, Length, Rectangle, Renderer, Size, Task, Theme,
     advanced::{Layout, Widget, layout, mouse, renderer, text::paragraph, widget::Tree},
-    widget::{Column, button, column, container, row, text, text_editor, text_input},
+    widget::{
+        Column, button, column, container, row, text, text_editor, text_editor::Binding, text_input,
+    },
 };
 use serde_json::Value;
 
@@ -69,37 +71,73 @@ pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
     Task::batch(tasks)
 }
 
+/// A provider, model or layout choice: compact in a row, else as wide as its column; the current
+/// one shows pressed.
+fn choice<'a>(
+    label: String,
+    selected: bool,
+    message: Message,
+    compact: bool,
+) -> Element<'a, Message> {
+    let button = if compact {
+        button(text(label)).padding([5, 10])
+    } else {
+        style::wide(label)
+    };
+    button.style(style::tab(selected)).on_press(message).into()
+}
+
+/// The AI provider choices, shared by Describe and the Calendar toolbar.
+fn provider_choices<'a>(state: &App, compact: bool) -> Vec<Element<'a, Message>> {
+    let providers = crate::metadata::available_sources().iter();
+    providers
+        .map(|&source| {
+            let label = match source {
+                Source::OpenRouter => "OpenRouter",
+                Source::Local => "Local Ollama",
+            };
+            let selected = state.source == source;
+            choice(
+                label.into(),
+                selected,
+                Message::SelectSource(source),
+                compact,
+            )
+        })
+        .collect()
+}
+
+/// The vision model choices, shared by Describe and the Calendar toolbar.
+fn model_choices<'a>(state: &App, compact: bool) -> Vec<Element<'a, Message>> {
+    (VISION_MODELS.iter())
+        .map(|model| {
+            let message = Message::SelectModel(model.clone());
+            choice(
+                model.ollama_name.clone(),
+                state.model == *model,
+                message,
+                compact,
+            )
+        })
+        .collect()
+}
+
+/// A labelled row of choices.
+fn group<'a>(
+    label: &'static str,
+    choices: Vec<Element<'a, Message>>,
+) -> iced::widget::Row<'a, Message> {
+    row![text(label)]
+        .extend(choices)
+        .spacing(6)
+        .align_y(iced::Alignment::Center)
+}
+
 /// The provider, model and layout choices, Generate marked and its summary.
 fn controls(state: &App) -> Column<'_, Message> {
     let compact = state.describe_layout == DescribeLayout::Rows;
-    let choice = |label: String, selected, message| {
-        let button = if compact {
-            button(text(label)).padding([5, 10])
-        } else {
-            style::wide(label)
-        };
-        button.style(style::tab(selected)).on_press(message)
-    };
-    let providers = crate::metadata::available_sources().iter().map(|&source| {
-        let label = match source {
-            Source::OpenRouter => "OpenRouter",
-            Source::Local => "Local Ollama",
-        };
-        choice(
-            label.into(),
-            state.source == source,
-            Message::SelectSource(source),
-        )
-        .into()
-    });
-    let models = VISION_MODELS.iter().map(|model| {
-        choice(
-            model.ollama_name.clone(),
-            state.model == *model,
-            Message::SelectModel(model.clone()),
-        )
-        .into()
-    });
+    let providers = provider_choices(state, compact);
+    let models = model_choices(state, compact);
     let layouts = [
         (DescribeLayout::Grid, "Grid"),
         (DescribeLayout::Rows, "Rows"),
@@ -110,24 +148,15 @@ fn controls(state: &App) -> Column<'_, Message> {
             label.into(),
             state.describe_layout == layout,
             Message::SelectDescribeLayout(layout),
+            compact,
         )
-        .into()
     });
     let mut controls = column![].spacing(8);
     if compact {
-        fn group<'a>(
-            label: &'static str,
-            choices: Vec<Element<'a, Message>>,
-        ) -> iced::widget::Row<'a, Message> {
-            row![text(label)]
-                .extend(choices)
-                .spacing(6)
-                .align_y(iced::Alignment::Center)
-        }
         controls = controls.push(
             row![
-                group("AI provider", providers.collect()),
-                group("Model", models.collect()),
+                group("AI provider", providers),
+                group("Model", models),
                 group("Layout", layouts.collect()),
                 button("Generate marked")
                     .padding([5, 10])
@@ -172,25 +201,139 @@ pub fn view(state: &App) -> Element<'_, Message> {
     } else {
         list
     };
-    let mut content =
-        column![super::floating(list, super::schedule::delete_banner(state))].spacing(12);
-    if state.local_install_consent_pending() {
-        content = content.push(
-            container(
-                row![
-                    text(format!("Install {} and generate?", state.model.ollama_name))
-                        .width(Length::Fill),
-                    button("Confirm install and generate").on_press(Message::ConfirmLocalInstall),
-                    button("Cancel").on_press(Message::CancelLocalInstall),
-                ]
-                .spacing(8),
-            )
-            .padding(8)
-            .width(Length::Fill)
-            .style(style::notice),
-        );
+    column![super::floating(list, super::schedule::delete_banner(state))]
+        .push(consent_row(state))
+        .spacing(12)
+        .into()
+}
+
+/// The local install confirmation, while it waits; Describe and the Calendar toolbar show it.
+pub fn consent_row(state: &App) -> Option<Element<'_, Message>> {
+    state.local_install_consent_pending().then(|| {
+        container(
+            row![
+                text(format!("Install {} and generate?", state.model.ollama_name))
+                    .width(Length::Fill),
+                button("Confirm install and generate").on_press(Message::ConfirmLocalInstall),
+                button("Cancel").on_press(Message::CancelLocalInstall),
+            ]
+            .spacing(8),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .style(style::notice)
+        .into()
+    })
+}
+
+/// The Calendar's toolbar: the provider and model choices, Generate missing (N) with N the
+/// undelivered publications lacking a title or description, then the batch summary, the local
+/// fit and the install confirmation when they apply. It is always present and keeps its
+/// optional lines inside, so the months' list keeps its tree slot.
+pub(super) fn toolbar(state: &App) -> Element<'_, Message> {
+    let missing = state.marked_generation_ids().len();
+    let generate = button(text(format!("Generate missing ({missing})")))
+        .padding([5, 10])
+        .on_press(Message::GenerateMarked);
+    column![
+        row![
+            group("AI provider", provider_choices(state, true)),
+            group("Model", model_choices(state, true)),
+            generate,
+        ]
+        .spacing(16)
+        .wrap()
+        .vertical_spacing(6)
+    ]
+    .push(batch_summary(state).map(text))
+    .push((state.source == Source::Local).then(|| local_fit_view(state)))
+    .push(consent_row(state))
+    .spacing(6)
+    .padding(iced::Padding {
+        bottom: 8.0,
+        ..iced::Padding::ZERO
+    })
+    .into()
+}
+
+/// The Calendar panel's title input and description editor. `find_focused` sees only widgets
+/// with an id: Tab and Enter typed there must not reach the board.
+pub(super) const TITLE_INPUT: &str = "calendar-panel-title";
+pub(super) const DESCRIPTION_EDITOR: &str = "calendar-panel-description";
+
+/// The Calendar panel's describing part: Title, Description, Generate with its state line, and
+/// Save draft with the saved/unsaved line. None once something was sent: its text is locked.
+pub(super) fn panel_fields<'a>(state: &'a App, row: &'a Value) -> Option<Element<'a, Message>> {
+    if has_delivery_success(row) {
+        return None;
     }
-    content.into()
+    let uuid = row.get("uuid")?.as_str()?;
+    let (title, description) = shown_text(state, row, uuid);
+    let generate = button(text("Generate").size(12)).on_press(Message::GenerateOne(uuid.into()));
+    let save = button(text("Save draft").size(12)).on_press(Message::SaveDraft(uuid.into()));
+    let line = |button, status| {
+        row![button]
+            .push(status)
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+    };
+    Some(
+        column![
+            text("Title"),
+            title_input(uuid, title).id(TITLE_INPUT),
+            text("Description"),
+            description_editor(state, uuid, description, Some(DESCRIPTION_EDITOR)),
+            line(generate, generation_line(state, uuid, false)),
+            line(save, Some(saved_status(state, uuid))),
+        ]
+        .spacing(8)
+        .into(),
+    )
+}
+
+/// The title and description a card shows: its draft's when it has one, else the stored ones.
+fn shown_text<'a>(state: &'a App, row: &'a Value, uuid: &str) -> (&'a str, &'a str) {
+    let draft = state.drafts.get(uuid);
+    let field = |key, draft_text: fn(&'a super::Draft) -> &'a str| {
+        draft
+            .map(draft_text)
+            .or_else(|| row.get(key)?.as_str())
+            .unwrap_or("")
+    };
+    (
+        field("title", super::Draft::title),
+        field("description", super::Draft::description),
+    )
+}
+
+/// The title input; Enter saves the draft.
+fn title_input<'a>(uuid: &str, title: &str) -> iced::widget::TextInput<'a, Message> {
+    let (title_uuid, save_uuid) = (uuid.to_owned(), uuid.to_owned());
+    text_input("Title", title)
+        .on_input(move |value| Message::Edited {
+            uuid: title_uuid.clone(),
+            field: super::drafts::Field::Title,
+            text: value,
+        })
+        .on_submit(Message::SaveDraft(save_uuid))
+        .style(style::input)
+}
+
+/// "Title: saved; description: unsaved".
+fn saved_status<'a>(state: &App, uuid: &str) -> Element<'a, Message> {
+    let draft = state.drafts.get(uuid);
+    let saved = |field| {
+        if draft.is_some_and(|d| d.is_field_dirty(field)) {
+            "unsaved"
+        } else {
+            "saved"
+        }
+    };
+    style::warning(format!(
+        "Title: {}; description: {}",
+        saved(super::drafts::Field::Title),
+        saved(super::drafts::Field::Description)
+    ))
 }
 
 /// The listed publications' cards, the current batch's first.
@@ -309,37 +452,9 @@ fn layout_card<'a>(
 
 fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a, Message> {
     let compact = state.describe_layout == DescribeLayout::Rows;
-    let draft = state.drafts.get(&uuid);
-    let title = draft
-        .map(super::Draft::title)
-        .or_else(|| row.get("title")?.as_str())
-        .unwrap_or("");
-    let description = draft
-        .map(super::Draft::description)
-        .or_else(|| row.get("description")?.as_str())
-        .unwrap_or("");
-    let title_uuid = uuid.clone();
-    let save_uuid = uuid.clone();
-    let title_input = text_input("Title", title)
-        .on_input(move |value| Message::Edited {
-            uuid: title_uuid.clone(),
-            field: super::drafts::Field::Title,
-            text: value,
-        })
-        .on_submit(Message::SaveDraft(save_uuid))
-        .style(style::input);
-    let saved = |field| {
-        if draft.is_some_and(|d| d.is_field_dirty(field)) {
-            "unsaved"
-        } else {
-            "saved"
-        }
-    };
-    let status = style::warning(format!(
-        "Title: {}; description: {}",
-        saved(super::drafts::Field::Title),
-        saved(super::drafts::Field::Description)
-    ));
+    let (title, description) = shown_text(state, row, &uuid);
+    let title_input = title_input(&uuid, title);
+    let status = saved_status(state, &uuid);
     let progress = generation_line(state, &uuid, metadata_blank(title, description));
     let date = text(super::schedule::date_label(state, row));
     let revealed = state.revealed_publication() == Some(uuid.as_str());
@@ -375,7 +490,7 @@ fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a
                         .spacing(8)
                         .align_y(iced::Alignment::Center),
                 )
-                .push(description_editor(state, &uuid, description))
+                .push(description_editor(state, &uuid, description, None))
         } else {
             details.push(
                 row![Element::new(DescriptionPreview(description)), edit]
@@ -400,7 +515,7 @@ fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a
             .push(text("Title"))
             .push(title_input)
             .push(text("Description"))
-            .push(description_editor(state, &uuid, description))
+            .push(description_editor(state, &uuid, description, None))
             .push(
                 Column::with_children(
                     actions.map(|(label, action)| style::wide(label).on_press(action).into()),
@@ -412,10 +527,13 @@ fn metadata_card<'a>(state: &'a App, row: &'a Value, uuid: String) -> Element<'a
     layout_card(state, &uuid, details.into())
 }
 
+/// The description editor, with widget `id` when given. Escape leaves it without reaching the
+/// app: iced lets a lone `Unfocus` through, where it would close the Calendar panel.
 fn description_editor<'a>(
     state: &'a App,
     uuid: &str,
     description: &'a str,
+    id: Option<&'static str>,
 ) -> Element<'a, Message> {
     // tiny-skia can paint an editor's last line over the viewer; keep its height without the editor.
     if state.viewer.is_some() {
@@ -425,15 +543,22 @@ fn description_editor<'a>(
         return text(description).into();
     };
     let uuid = uuid.to_owned();
-    text_editor(editor)
+    let mut editor = text_editor(editor)
         .placeholder("Description")
         .height(120)
         .on_action(move |action| Message::DescriptionAction {
             uuid: uuid.clone(),
             action,
         })
-        .style(style::editor)
-        .into()
+        .key_binding(|press| match Binding::from_key_press(press)? {
+            Binding::Unfocus => Some(Binding::Sequence(vec![Binding::Unfocus])),
+            binding => Some(binding),
+        })
+        .style(style::editor);
+    if let Some(id) = id {
+        editor = editor.id(id);
+    }
+    editor.into()
 }
 
 /// A two-line resting preview. Measure with the same font and wrapping that we draw with;

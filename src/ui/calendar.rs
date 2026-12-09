@@ -1,5 +1,5 @@
 use super::{
-    App, Message,
+    App, GenerationState, Message,
     publish::{self, PlatformStatus},
     style,
 };
@@ -7,7 +7,7 @@ use crate::{
     artwork,
     calendar::{self, Event},
     config::Config,
-    model::{deliveries_complete, has_delivery_success, metadata_complete, needs_generation},
+    model::{deliveries_complete, has_delivery_success, metadata_complete},
     prompts::PromptMatch,
     scheduling::{self, MoveTarget},
     workflow::{DateEdit, SELECTION_PLATFORMS, owed},
@@ -101,6 +101,7 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .and_then(|uuid| panel_view(state, uuid));
     let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip));
     let page = row![column![
+        super::describe::toolbar(state),
         column![].push(strip),
         super::tab_scrollable(super::Tab::Calendar, content)
     ]]
@@ -1559,15 +1560,12 @@ pub enum Tone {
     Muted,
 }
 
-/// Description, then each badged platform (DA, SubscribeStar, others in record order), then
-/// the lock.
+/// Description (its generation state while it has one), then each badged platform (DA,
+/// SubscribeStar, others in record order), then the lock.
 pub fn badges(state: &App, publication: &Value) -> Vec<Badge> {
     let badge = |text: String, tone| Badge { text, tone };
-    let mut badges = vec![if metadata_complete(publication) {
-        badge("D+".into(), Tone::Good)
-    } else {
-        badge("D-".into(), Tone::Bad)
-    }];
+    let (text, tone) = description_badge(state, publication);
+    let mut badges = vec![badge(text.into(), tone)];
     for (platform, status) in platforms(state, publication) {
         let (symbol, tone) = mark(status.map(|(_, status)| status));
         badges.push(badge(format!("{}{symbol}", platform_label(platform)), tone));
@@ -1578,6 +1576,19 @@ pub fn badges(state: &App, publication: &Value) -> Vec<Badge> {
         badges.push(badge("lock".into(), Tone::Muted));
     }
     badges
+}
+
+/// The description badge: queued, generating, done or failed while a generation run covered
+/// it since the last Refresh, else complete or missing.
+fn description_badge(state: &App, publication: &Value) -> (&'static str, Tone) {
+    match uuid_of(publication).and_then(|uuid| state.generation_state(uuid)) {
+        Some(GenerationState::Queued) => ("AI.", Tone::Muted),
+        Some(GenerationState::Generating) => ("AI~", Tone::Accent),
+        Some(GenerationState::Generated) => ("AI+", Tone::Good),
+        Some(GenerationState::Failed(_)) => ("AIx", Tone::Bad),
+        None if metadata_complete(publication) => ("D+", Tone::Good),
+        None => ("D-", Tone::Bad),
+    }
 }
 
 /// The badged platforms in order, each with its apparition and status; none for a selection
@@ -1647,8 +1658,24 @@ fn badge_view<'a>(badge: Badge) -> Element<'a, Message> {
         .into()
 }
 
-/// The selected publication. An unsent one's date controls follow its date line, and its
-/// Delete… ends the panel.
+/// A sent publication's title and description: locked, they are plain text.
+fn locked_text(publication: &Value) -> Element<'_, Message> {
+    let text_of = |key| {
+        publication
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    column![
+        text(text_of("title")).font(style::BOLD),
+        text(text_of("description")).size(13),
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// The selected publication. An unsent one's title and description are fields above its date
+/// line, its date controls follow that line, and its Delete… ends the panel.
 fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
     let publication = state.publication(uuid)?;
     let preview = match state.calendar_artwork.get(uuid) {
@@ -1664,14 +1691,6 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
             Some(uuid),
         ),
     };
-    let title = if needs_generation(publication) {
-        "AI metadata pending"
-    } else {
-        publication
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    };
     let mut panel = column![
         row![
             text("Publication").font(style::BOLD).width(Length::Fill),
@@ -1682,14 +1701,8 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
         text(basename(publication).unwrap_or_default())
             .size(12)
             .color(style::MUTED),
-        text(title).font(style::BOLD),
-        text(
-            publication
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-        )
-        .size(13),
+        super::describe::panel_fields(state, publication)
+            .unwrap_or_else(|| locked_text(publication)),
         text(super::schedule::date_label(state, publication)),
     ]
     .spacing(8);
