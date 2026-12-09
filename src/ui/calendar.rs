@@ -349,6 +349,23 @@ pub(super) struct Drag {
 }
 
 impl Drag {
+    /// The pointer entering or leaving a spot, moving or leaving the window, or entering or
+    /// leaving an edge band of the list.
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::CalendarHover(spot, inside) => self.hover(spot, inside),
+            Message::CalendarDragMoved(cursor) => {
+                self.cursor = cursor;
+                self.edge &= cursor.is_some();
+                let edge = self.edge;
+                return cursor.map_or_else(Task::none, |cursor| edge_check(cursor, edge));
+            }
+            Message::CalendarAtEdge(edge) => self.edge = edge,
+            _ => unreachable!("message routed to calendar drag handler"),
+        }
+        Task::none()
+    }
+
     /// The pointer entered (`inside`) or left `spot`. Leaving a spot other than the current
     /// one changes nothing: the next one's entry can come first.
     fn hover(&mut self, spot: Spot, inside: bool) {
@@ -671,28 +688,14 @@ pub(super) fn moves_blocked(state: &App) -> Option<&'static str> {
 pub(super) fn update_drag(state: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::CalendarGrab(uuid) => grab(state, uuid),
-        Message::CalendarHover(spot, inside) => {
-            if let Some(drag) = &mut state.calendar_drag {
-                drag.hover(spot, inside);
-            }
-        }
-        Message::CalendarDragMoved(cursor) => {
-            if let Some(drag) = &mut state.calendar_drag {
-                drag.cursor = cursor;
-                drag.edge &= cursor.is_some();
-                let edge = drag.edge;
-                return cursor.map_or_else(Task::none, |cursor| edge_check(cursor, edge));
-            }
-        }
-        Message::CalendarAtEdge(edge) => {
-            if let Some(drag) = &mut state.calendar_drag {
-                drag.edge = edge;
-            }
-        }
         Message::CalendarAutoscroll => return autoscroll_step(state),
         Message::CalendarDrop => return drop_card(state),
         Message::CalendarMoved(result) => return moved(state, result),
-        _ => unreachable!("message routed to calendar drag handler"),
+        message => {
+            if let Some(drag) = &mut state.calendar_drag {
+                return drag.update(message);
+            }
+        }
     }
     Task::none()
 }
