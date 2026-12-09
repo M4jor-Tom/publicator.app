@@ -54,6 +54,7 @@ Feature: Publication calendar, scheduled by dragging cards
     Given a dated publication
     When Calendar shows its card
     Then a D badge is complete (+, green) when the saved title and description pass the metadata check, else missing (-, red)
+    And while a generation run has covered the image since the last Refresh, that badge shows its state instead: queued (AI., grey), generating (AI~, accent), done (AI+, green) or failed (AIx, red)
     And each platform the Publish tab lists shows its Publish status: sent (+, green), ready (*, accent), incomplete (!, amber), failed (x, red) or unknown (?, red)
     And DeviantArt and SubscribeStar without an entry show off (o, grey) when owed, and nothing when not owed
     And an unsent entry of a platform that is not owed shows nothing, while a sent entry always shows sent
@@ -78,6 +79,7 @@ Feature: Publication calendar, scheduled by dragging cards
   Scenario: Inspect a publication in the panel
     When the user clicks a card, thumbnail included
     Then a panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
+    And with nothing sent the title and description are fields, with Generate and Save draft, above the date
     And a platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
     And the prompt match is shown, never as exact unless it is
     And Open publication opens Describe while the title or description is blank and Publish otherwise, without reserving, saving or publishing anything
@@ -109,14 +111,70 @@ Feature: Publication calendar, scheduled by dragging cards
     Then a confirmation floats over the Calendar however far the board is scrolled
     And Cancel writes nothing, and on an image whose generation is queued or running Delete… says "Wait for this image's generation to finish"
     And confirming removes only the entry, its draft and its unsaved date input: the artwork returns to Pick and the panel closes
+    And no save of the discarded draft follows
 
   Scenario: The panel of a sent publication
     Given a publication with something sent
     When the user opens its panel
-    Then its title, description and date are plain text, with no Profile, date, Save custom, Lock or Delete…
+    Then its title, description and date are plain text, with no Title or Description field, Generate, Save draft, Profile, date, Save custom, Lock or Delete…
+
+  Scenario: Describe in the panel
+    Given the panel of a publication with nothing sent
+    Then under the file name it shows Title, a one-line field, and Description, a field of several lines at most 120 pixels tall, each with the draft's text when there is one, else the stored text
+    And Generate with its state line, then Save draft with the line "Title: saved; description: unsaved"
+    And both fields fill the panel's width without widening it, and the preview still opens the viewer
+    When the user types in either field
+    Then the draft rules of the Describe tab apply unchanged: a pause in typing saves, at most one save is in flight per draft, the newer revision lands last, changing tab, closing the window and generating save drafts first
+    And Enter in Title or Save draft saves at once
+    And a failed save keeps the text and says so on the status line, and Retry save lands it
+    And selecting another card or closing the panel keeps the draft with its image
+
+  Scenario: A landed save updates the board in place
+    Given the panel's title or description was saved
+    When the save lands
+    Then the card's badges and the toolbar's Generate missing (N) follow without a reload
+    And the description field keeps its text and cursor, the thumbnails do not reload and the moved outlines stay
+    And a failed save changes no card
+
+  Scenario: Generate from the panel
+    Given the panel of a publication with nothing sent
+    When the user presses Generate
+    Then unsaved text is saved first, then the image is generated with the toolbar's provider and model
+    And the state line beside Generate reads Queued, Generating…, Generated, or Failed with the error, and is empty when no generation has covered the image since the last Refresh
+    And a generation that finishes reloads the board, which clears the moved outlines
+
+  Scenario: Refuse to describe a busy image
+    Given an image whose generation is queued or running
+    When the user edits its title or description, presses Save draft, Generate or Delete… in its panel
+    Then nothing is written and the status line says "Wait for this image's generation to finish"
+    When the user presses Generate missing (N) while a batch runs
+    Then nothing starts and the status line says "A batch generation is already running"
+
+  Scenario: Choose the AI provider and model in the toolbar
+    When Calendar shows the board
+    Then a toolbar above the Unscheduled strip and the months, left of an open panel, stays in view while the months scroll
+    And it shows the AI provider choices, OpenRouter and Local Ollama, and the model choices, the current ones pressed and shared with Describe
+    And the initial model is the one --openrouter-model selects
+    And with Local Ollama chosen it shows "Checking local model fit…", then the fit and whether the model is installed
+    And it wraps without clipping in a narrow window or beside the open panel, and its lines never reset the months' scroll
+
+  Scenario: Confirm a local install from the toolbar
+    Given Local Ollama and a model that fits but is not installed
+    When the user presses Generate in the panel or Generate missing (N)
+    Then the toolbar shows "Install <model> and generate?" with Confirm install and generate and Cancel, in view however far the board is scrolled
+    And a change of provider or model while it waits is ignored
+    And Cancel neither installs nor generates, and Confirm install and generate installs that model, then generates
+
+  Scenario: Generate missing descriptions from the toolbar
+    Given N publications with nothing sent and a blank title or description
+    Then the toolbar shows Generate missing (N)
+    When the user presses it
+    Then those publications are generated one after another, and with N at 0 nothing starts
+    And the batch summary line under the choices reads "Preparing N…", "Generating K of N · D done · F failed", "Generated S of N" with failures counted, or "Generation failed" with the error, until Refresh
+    And each card's description badge follows its image through queued, generating, done or failed
 
   Scenario: Type in the panel's fields
-    Given the panel's date or time field has the focus
+    Given the panel's Title, Description, date or time field has the focus
     When the user types, including Backspace, the arrows, Space, Escape, Tab and Enter
     Then the panel stays open on the same card and no card's focus outline moves or opens
     And Escape only leaves the field; a second Escape closes the panel
