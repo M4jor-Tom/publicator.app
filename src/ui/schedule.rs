@@ -9,7 +9,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{checkbox, column, pick_list, row, text, text_input},
+    widget::{checkbox, column, container, pick_list, row, stack, text, text_input},
 };
 use serde_json::Value;
 use std::{
@@ -155,6 +155,47 @@ fn local_schedule(row: &Value, zone: chrono_tz::Tz) -> Option<DateTime<chrono_tz
 pub(super) const DATE_INPUT: &str = "calendar-panel-date";
 const TIME_INPUT: &str = "calendar-panel-time";
 
+/// The width of the panel's control labels, so their controls share a left edge.
+const LABEL_WIDTH: f32 = 56.0;
+
+/// The Profile pick list, its label drawn over it. ponytail: iced 0.14's tiny-skia renderer
+/// repaints a pick list's own label, which is vertically centred, only from its centre down,
+/// so switching cards left half of the previous label behind. A `text` label repaints whole.
+/// Drop the overlay once iced fixes `Text::Cached` damage.
+fn profile_picker<'a>(
+    names: Vec<String>,
+    current: Option<String>,
+    uuid: String,
+) -> Element<'a, Message> {
+    let (label, color) = match &current {
+        Some(name) => (name.clone(), iced::Color::BLACK),
+        None => ("Custom / unassigned".to_owned(), style::PLACEHOLDER),
+    };
+    let picker = pick_list(names, current, move |profile| Message::PresetDate {
+        uuid: uuid.clone(),
+        profile,
+    })
+    .placeholder("Custom / unassigned")
+    .style(style::select_unlabelled)
+    .width(Length::Fill);
+    // The pick list's own padding, and room for its arrow.
+    let padding = iced::Padding {
+        left: 10.0,
+        right: 30.0,
+        ..iced::Padding::ZERO
+    };
+    // A long name is cut short of the arrow rather than wrapped.
+    let label = container(text(label).color(color).wrapping(text::Wrapping::None))
+        .width(Length::Fill)
+        .clip(true);
+    let label = container(label)
+        .padding(padding)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+    stack![picker, label].width(Length::Fill).into()
+}
+
 /// The Calendar panel's date controls: Profile, the custom date and time with Save custom, and
 /// Lock. None once something was sent: its date is locked.
 pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a, Message>> {
@@ -179,19 +220,13 @@ pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a,
     Some(
         column![
             row![
-                text("Profile"),
-                pick_list(names, current, move |profile| Message::PresetDate {
-                    uuid: preset_uuid.clone(),
-                    profile,
-                })
-                .placeholder("Custom / unassigned")
-                .style(style::select)
-                .width(Length::Fill),
+                text("Profile").width(LABEL_WIDTH),
+                profile_picker(names, current, preset_uuid),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
             row![
-                text("Date"),
+                text("Date").width(LABEL_WIDTH),
                 text_input("YYYY-MM-DD", &date)
                     .id(DATE_INPUT)
                     .on_input(move |value| Message::CustomDate {

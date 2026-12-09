@@ -480,10 +480,13 @@ pub fn editor(_: &Theme, status: text_editor::Status) -> text_editor::Style {
     }
 }
 
+/// A pick list's placeholder text.
+pub const PLACEHOLDER: Color = color!(0x6d6d6d);
+
 pub fn select(_: &Theme, status: pick_list::Status) -> pick_list::Style {
     pick_list::Style {
         text_color: Color::BLACK,
-        placeholder_color: color!(0x6d6d6d),
+        placeholder_color: PLACEHOLDER,
         handle_color: Color::BLACK,
         background: Background::Color(if status == pick_list::Status::Hovered {
             CONTROL_PRESSED
@@ -491,5 +494,14 @@ pub fn select(_: &Theme, status: pick_list::Status) -> pick_list::Style {
             CONTROL
         }),
         border: Border::default().rounded(4).width(1).color(CONTROL_BORDER),
+    }
+}
+
+/// `select` without its own label, for a pick list whose label is drawn over it.
+pub fn select_unlabelled(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        text_color: Color::TRANSPARENT,
+        placeholder_color: Color::TRANSPARENT,
+        ..select(theme, status)
     }
 }
