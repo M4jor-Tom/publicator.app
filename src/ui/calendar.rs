@@ -344,6 +344,8 @@ pub(super) struct Drag {
     pub over: Option<Spot>,
     /// The pointer in window coordinates, once it moves; none again once it leaves the window.
     pub cursor: Option<Point>,
+    /// The pointer was in an edge band of the list when last measured: ticks scroll the list.
+    pub edge: bool,
 }
 
 impl Drag {
@@ -677,6 +679,14 @@ pub(super) fn update_drag(state: &mut App, message: Message) -> Task<Message> {
         Message::CalendarDragMoved(cursor) => {
             if let Some(drag) = &mut state.calendar_drag {
                 drag.cursor = cursor;
+                drag.edge &= cursor.is_some();
+                let edge = drag.edge;
+                return cursor.map_or_else(Task::none, |cursor| edge_check(cursor, edge));
+            }
+        }
+        Message::CalendarAtEdge(edge) => {
+            if let Some(drag) = &mut state.calendar_drag {
+                drag.edge = edge;
             }
         }
         Message::CalendarAutoscroll => return autoscroll_step(state),
@@ -701,6 +711,7 @@ fn grab(state: &mut App, uuid: String) {
                 uuid,
                 over: None,
                 cursor: None,
+                edge: false,
             });
         }
     }
@@ -777,7 +788,7 @@ fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
 
 /// While a card is dragged: the pointer moving or leaving the window, and the release that
 /// drops it.
-pub(super) fn drag_event(
+fn drag_event(
     event: iced::Event,
     _status: iced::event::Status,
     _window: iced::window::Id,
@@ -798,7 +809,7 @@ pub(super) fn drag_event(
 /// the list scrolls that way, and how far it scrolls every `AUTOSCROLL_EVERY`: 600 px/s.
 const AUTOSCROLL_BAND: f32 = 40.0;
 const AUTOSCROLL_STEP: f32 = 12.0;
-pub(super) const AUTOSCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
+const AUTOSCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The list's next offset while a dragged card is held at `y`: a step up in the band below the
 /// list's `top`, a step down in the band above its `bottom`, within `0..=end`. None outside both
@@ -815,25 +826,53 @@ pub(super) fn autoscroll(y: f32, top: f32, bottom: f32, offset: f32, end: f32) -
     }
 }
 
-/// One step of the list towards the edge the dragged card is held at, if any, measured as the
-/// list is laid out now. The step is relative: ticks queued behind a slow frame all measure the
-/// same offset, and absolute steps would then advance once per frame, not per tick. Where it
-/// leaves the list is stored like a user scroll: programmatic scrolls report no offset.
+/// While a card is dragged: the pointer moving or leaving the window and the button's release,
+/// and, while the pointer is in an edge band of the list, the ticks that scroll it.
+pub(super) fn drag_subscription(state: &App) -> iced::Subscription<Message> {
+    let Some(drag) = &state.calendar_drag else {
+        return iced::Subscription::none();
+    };
+    let ticks = if drag.edge {
+        iced::time::every(AUTOSCROLL_EVERY).map(|_| Message::CalendarAutoscroll)
+    } else {
+        iced::Subscription::none()
+    };
+    iced::Subscription::batch([iced::event::listen_with(drag_event), ticks])
+}
+
+/// The list's next offset with the pointer at `cursor`, given `list_metrics`.
+fn next_offset(cursor: Point, (list, offset, end): (Rectangle, f32, f32)) -> Option<f32> {
+    let (top, bottom) = (list.y, list.y + list.height);
+    list.contains(cursor)
+        .then(|| autoscroll(cursor.y, top, bottom, offset, end))
+        .flatten()
+}
+
+/// Whether the pointer, moved to `cursor`, is in an edge band of the list as laid out now, when
+/// that differs from `edge`.
+fn edge_check(cursor: Point, edge: bool) -> Task<Message> {
+    list_metrics().then(move |list| match next_offset(cursor, list).is_some() {
+        now if now != edge => Task::done(Message::CalendarAtEdge(now)),
+        _ => Task::none(),
+    })
+}
+
+/// One step of the list towards the edge the dragged card is held at, measured as the list is
+/// laid out now; without one, the ticks stop. The step is relative: ticks queued behind a slow
+/// frame all measure the same offset, and absolute steps would then advance once per frame, not
+/// per tick. Where it leaves the list is stored like a user scroll: programmatic scrolls report
+/// no offset.
 fn autoscroll_step(state: &App) -> Task<Message> {
     let Some(cursor) = state.calendar_drag.as_ref().and_then(|drag| drag.cursor) else {
         return Task::none();
     };
-    list_metrics().then(move |(list, offset, end)| {
-        let next = list.contains(cursor).then(|| {
-            let bottom = list.y + list.height;
-            autoscroll(cursor.y, list.y, bottom, offset, end)
-        });
-        let Some(next) = next.flatten() else {
-            return Task::none();
+    list_metrics().then(move |list| {
+        let Some(next) = next_offset(cursor, list) else {
+            return Task::done(Message::CalendarAtEdge(false));
         };
         let step = scrollable::AbsoluteOffset {
             x: 0.0,
-            y: next - offset,
+            y: next - list.1,
         };
         let stored = list_metrics().map(|(_, y, _)| {
             let offset = scrollable::AbsoluteOffset { x: 0.0, y };

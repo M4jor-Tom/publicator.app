@@ -426,6 +426,8 @@ pub enum Message {
     CalendarHover(calendar::Spot, bool),
     /// During a drag, the pointer's window position; none once it leaves the window.
     CalendarDragMoved(Option<iced::Point>),
+    /// During a drag, whether the pointer is in an edge band of the list, where ticks scroll it.
+    CalendarAtEdge(bool),
     /// During a drag, a tick that scrolls the list while the card is held at its edge.
     CalendarAutoscroll,
     /// During a drag, the button's release.
@@ -1022,6 +1024,7 @@ impl App {
             | Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
+            | Message::CalendarAtEdge(..)
             | Message::CalendarAutoscroll
             | Message::CalendarDrop
             | Message::CalendarMoved(..) => self.update_schedule(message),
@@ -1696,6 +1699,7 @@ impl App {
             message @ (Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
+            | Message::CalendarAtEdge(..)
             | Message::CalendarAutoscroll
             | Message::CalendarDrop
             | Message::CalendarMoved(..)) => return calendar::update_drag(self, message),
@@ -3121,15 +3125,7 @@ impl App {
             } else {
                 Subscription::none()
             },
-            if self.calendar_drag.is_some() {
-                Subscription::batch([
-                    iced::event::listen_with(calendar::drag_event),
-                    iced::time::every(calendar::AUTOSCROLL_EVERY)
-                        .map(|_| Message::CalendarAutoscroll),
-                ])
-            } else {
-                Subscription::none()
-            },
+            calendar::drag_subscription(self),
         ])
     }
 
@@ -5044,6 +5040,7 @@ done
             uuid: uuid(n),
             over: Some(spot),
             cursor: None,
+            edge: false,
         });
         app.update(Message::CalendarDrop)
     }
@@ -5269,15 +5266,16 @@ done
         assert_eq!(app.calendar_selected, None);
     }
 
-    /// The Calendar list, laid out at `list` and scrolled to `offset` of `end`, as one drag tick
-    /// measures it. Returns where the tick scrolled the list and the offset it stored, or none
-    /// when it asks for nothing.
-    async fn autoscroll_tick(
+    /// Runs `task`, answering its widget operations as the Calendar list laid out at `list` and
+    /// scrolled to `offset` of `end` would, and sends `app` its messages. Returns where the list
+    /// ends up and the offset stored, if any.
+    async fn on_list(
         app: &mut App,
+        task: Task<Message>,
         list: iced::Rectangle,
         offset: f32,
         end: f32,
-    ) -> Option<(f32, f32)> {
+    ) -> (f32, Option<f32>) {
         use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
         /// The list's offset, and how far it can scroll.
         struct List(f32, f32);
@@ -5288,14 +5286,15 @@ done
                 self.0 = (self.0 + by.y).clamp(0.0, self.1);
             }
         }
-        let task = app.update(Message::CalendarAutoscroll);
-        let mut actions = iced_runtime::task::into_stream(task)?;
+        let (mut state, mut stored) = (List(offset, end), None);
+        let Some(mut actions) = iced_runtime::task::into_stream(task) else {
+            return (offset, None);
+        };
         let id = iced::advanced::widget::Id::new(Tab::Calendar.scroll_id());
         let content = iced::Rectangle {
             height: list.height + end,
             ..list
         };
-        let (mut state, mut stored) = (List(offset, end), None);
         while let Some(action) = actions.next().await {
             match action {
                 Action::Widget(mut operation) => {
@@ -5303,14 +5302,30 @@ done
                     operation.scrollable(Some(&id), list, content, translation, &mut state);
                     let _ = operation.finish();
                 }
-                Action::Output(message @ Message::Scrolled(Tab::Calendar, at)) => {
-                    stored = Some(at.y);
+                Action::Output(message) => {
+                    if let Message::Scrolled(Tab::Calendar, at) = message {
+                        stored = Some(at.y);
+                    }
                     let _ = app.update(message);
                 }
                 _ => {}
             }
         }
-        Some((state.0, stored?))
+        (state.0, stored)
+    }
+
+    /// One drag tick over the Calendar list laid out at `list` and scrolled to `offset` of
+    /// `end`: where it scrolled the list and the offset it stored, or none when it scrolled
+    /// nothing.
+    async fn autoscroll_tick(
+        app: &mut App,
+        list: iced::Rectangle,
+        offset: f32,
+        end: f32,
+    ) -> Option<(f32, f32)> {
+        let task = app.update(Message::CalendarAutoscroll);
+        let (at, stored) = on_list(app, task, list, offset, end).await;
+        Some((at, stored?))
     }
 
     /// A drag tick with the pointer in the list's 40 px top or bottom band scrolls it 12 px that
@@ -5330,72 +5345,73 @@ done
                 uuid: uuid(1),
                 over: None,
                 cursor: Some(iced::Point::new(x, y)),
+                edge: false,
             });
         };
         let scrolled = |offset: f32| Some((offset, offset));
         hold(&mut app, 400.0, 690.0);
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            scrolled(512.0)
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, scrolled(512.0));
         assert_eq!(app.scroll_offsets[&Tab::Calendar].y, 512.0, "stored");
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 1995.0, 2000.0).await,
-            scrolled(2000.0)
-        );
+        let tick = autoscroll_tick(&mut app, list, 1995.0, 2000.0).await;
+        assert_eq!(tick, scrolled(2000.0));
         assert_eq!(autoscroll_tick(&mut app, list, 2000.0, 2000.0).await, None);
         hold(&mut app, 400.0, 110.0);
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            scrolled(488.0)
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, scrolled(488.0));
         assert_eq!(autoscroll_tick(&mut app, list, 0.0, 2000.0).await, None);
         for (x, y) in [(400.0, 400.0), (900.0, 690.0), (400.0, 60.0)] {
             hold(&mut app, x, y);
-            assert_eq!(
-                autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-                None,
-                "{x},{y}"
-            );
+            let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+            assert_eq!(tick, None, "{x},{y}");
         }
 
         hold(&mut app, 400.0, 690.0);
         let _ = app.update(Message::CalendarDragMoved(None));
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            None,
-            "left"
-        );
-        let _ = app.update(Message::CalendarDragMoved(Some(iced::Point::new(
-            400.0, 690.0,
-        ))));
-        assert!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0)
-                .await
-                .is_some()
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, None, "left");
+        let back = Message::CalendarDragMoved(Some(iced::Point::new(400.0, 690.0)));
+        let _ = app.update(back);
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert!(tick.is_some(), "back in the window");
         let _ = app.update(Message::PublishKeyboardExit);
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            None,
-            "Escape"
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, None, "Escape");
         hold(&mut app, 400.0, 690.0);
         let _ = app.update(Message::CalendarDrop);
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            None,
-            "dropped"
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, None, "dropped");
         hold(&mut app, 400.0, 690.0);
         app.busy = true;
         let _ = app.update(Message::CalendarDrop);
         assert!(app.calendar_drag.is_none(), "a refused drop ends the drag");
-        assert_eq!(
-            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
-            None,
-            "refused"
-        );
+        let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
+        assert_eq!(tick, None, "refused");
+    }
+
+    /// Drag ticks run only while the pointer is in an edge band: moving into one starts them,
+    /// and moving out, reaching the end of the list or leaving the window stops them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_drag_ticks_run_only_with_the_pointer_in_an_edge_band() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png")]);
+        app.active_tab = Tab::Calendar;
+        let list = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 600.0));
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        let ticking = |app: &App| app.calendar_drag.as_ref().unwrap().edge;
+        let point = |y| Message::CalendarDragMoved(Some(iced::Point::new(400.0, y)));
+        for (y, edge) in [(590.0, true), (300.0, false), (10.0, true)] {
+            let task = app.update(point(y));
+            on_list(&mut app, task, list, 500.0, 2000.0).await;
+            assert_eq!(ticking(&app), edge, "{y}");
+        }
+        autoscroll_tick(&mut app, list, 0.0, 2000.0).await;
+        assert!(!ticking(&app), "at the first week");
+        let task = app.update(point(590.0));
+        on_list(&mut app, task, list, 500.0, 2000.0).await;
+        assert!(ticking(&app));
+        let _ = app.update(Message::CalendarDragMoved(None));
+        assert!(!ticking(&app), "out of the window");
     }
 
     /// After a scroll step, the hover messages it causes move the target: a release then drops
@@ -5414,6 +5430,7 @@ done
             uuid: uuid(1),
             over: Some(free(tue[2], "tue")),
             cursor: Some(iced::Point::new(400.0, 590.0)),
+            edge: true,
         });
         assert!(autoscroll_tick(&mut app, list, 0.0, 5000.0).await.is_some());
         for (spot, inside) in [(free(tue[2], "tue"), false), (free(tue[5], "tue"), true)] {
