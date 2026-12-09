@@ -86,13 +86,18 @@ fn publish_keyboard_event(
     _window: iced::window::Id,
 ) -> Option<Message> {
     let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-        key: Key::Named(key),
+        key,
         modifiers,
         repeat: false,
         ..
     }) = event
     else {
         return None;
+    };
+    let key = match key {
+        Key::Named(key) => key,
+        Key::Character(c) => return letter_message(&c, status, modifiers),
+        Key::Unidentified => return None,
     };
     if status == iced::event::Status::Captured {
         return Some(Message::KeyCaptured);
@@ -104,6 +109,18 @@ fn publish_keyboard_event(
         return None;
     }
     keyboard_message(key)
+}
+
+/// L, in either case and without Ctrl, Alt or Super, toggles the focused Calendar card's lock;
+/// typed in a field, it stays there.
+fn letter_message(
+    letter: &str,
+    status: iced::event::Status,
+    modifiers: Modifiers,
+) -> Option<Message> {
+    let plain = !(modifiers.control() || modifiers.alt() || modifiers.logo());
+    (letter.eq_ignore_ascii_case("l") && plain && status == iced::event::Status::Ignored)
+        .then_some(Message::CalendarLockKey)
 }
 
 fn keyboard_message(key: Named) -> Option<Message> {
@@ -351,6 +368,8 @@ pub enum Message {
     KeyCaptured,
     /// A Calendar card key (Tab, Enter) to apply once no panel field has the focus.
     CalendarKey(Box<Message>),
+    /// L: toggles the focused Calendar card's lock.
+    CalendarLockKey,
     OptionPriceChanged {
         uuid: String,
         value: String,
@@ -405,8 +424,10 @@ pub enum Message {
     CalendarGrab(String),
     /// During a drag, the pointer entered (`true`) or left a drop spot.
     CalendarHover(calendar::Spot, bool),
-    /// During a drag, the pointer's window position.
-    CalendarDragMoved(iced::Point),
+    /// During a drag, the pointer's window position; none once it leaves the window.
+    CalendarDragMoved(Option<iced::Point>),
+    /// During a drag, a tick that scrolls the list while the card is held at its edge.
+    CalendarAutoscroll,
     /// During a drag, the button's release.
     CalendarDrop,
     /// A dropped move's reply: whether it reset DeviantArt options, or why it was refused.
@@ -909,7 +930,8 @@ impl App {
             | Message::PublishKeyboardEnter
             | Message::PublishKeyboardExit
             | Message::KeyCaptured
-            | Message::CalendarKey(..) => self.update_keyboard(message),
+            | Message::CalendarKey(..)
+            | Message::CalendarLockKey => self.update_keyboard(message),
             Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::SelectDescribeLayout(..)
@@ -1000,6 +1022,7 @@ impl App {
             | Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
+            | Message::CalendarAutoscroll
             | Message::CalendarDrop
             | Message::CalendarMoved(..) => self.update_schedule(message),
             Message::AskDeletePublication(..)
@@ -1026,6 +1049,7 @@ impl App {
             | Message::PublishKeyboardExit
             | Message::KeyCaptured
             | Message::CalendarKey(..)
+            | Message::CalendarLockKey
             | Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::SelectDescribeLayout(..)
@@ -1166,7 +1190,8 @@ impl App {
                 return self.on_publish_keyboard_next(reverse);
             }
             Message::PublishKeyboardToggleCell => return self.on_publish_keyboard_toggle_cell(),
-            Message::PublishKeyboardEnter | Message::CalendarKey(..) => {}
+            Message::PublishKeyboardEnter | Message::CalendarKey(..) | Message::CalendarLockKey => {
+            }
             Message::PublishKeyboardExit | Message::KeyCaptured => {
                 self.publish_keyboard_mode = false;
                 self.publish_keyboard_focus = None;
@@ -1208,13 +1233,18 @@ impl App {
     }
 
     /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
-    /// focused card's panel and Escape closes it; during a drag, Escape only cancels the drag.
+    /// focused card's panel, L toggles its lock and Escape closes the panel; during a drag,
+    /// Escape only cancels the drag.
     fn calendar_card_key(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PublishKeyboardExit if self.calendar_drag.is_some() => {
                 self.calendar_drag = None;
                 Task::none()
             }
+            Message::CalendarLockKey => match self.calendar_focus.clone() {
+                Some(uuid) => calendar::lock_key(self, uuid),
+                None => Task::none(),
+            },
             Message::PublishKeyboardNext { reverse } => {
                 let cards = calendar::card_order(self, calendar::now());
                 self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
@@ -1670,6 +1700,7 @@ impl App {
             message @ (Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
+            | Message::CalendarAutoscroll
             | Message::CalendarDrop
             | Message::CalendarMoved(..)) => return calendar::update_drag(self, message),
             _ => unreachable!("message routed to schedule handler"),
@@ -3095,7 +3126,11 @@ impl App {
                 Subscription::none()
             },
             if self.calendar_drag.is_some() {
-                iced::event::listen_with(calendar::drag_event)
+                Subscription::batch([
+                    iced::event::listen_with(calendar::drag_event),
+                    iced::time::every(calendar::AUTOSCROLL_EVERY)
+                        .map(|_| Message::CalendarAutoscroll),
+                ])
             } else {
                 Subscription::none()
             },
@@ -5072,10 +5107,34 @@ done
     /// What a Calendar card alone publishes for `gestures`, each an event with the pointer at
     /// its point, a card's width from the left.
     async fn card_gestures(app: &App, n: u64, gestures: &[(f32, iced::Event)]) -> Vec<Message> {
+        gestures_on(app, n, false, gestures).await.unwrap()
+    }
+
+    /// What a Calendar card alone publishes for `gestures`, each an event with the pointer at
+    /// its point below the card's top, half a card's width from the left; `on_toggle`, below
+    /// its lock toggle's centre instead, and none without a toggle.
+    async fn gestures_on(
+        app: &App,
+        n: u64,
+        on_toggle: bool,
+        gestures: &[(f32, iced::Event)],
+    ) -> Option<Vec<Message>> {
+        use iced::advanced::widget::{Id, Operation};
         use iced_runtime::{
             core::{Size, clipboard, renderer::Headless},
             user_interface::{Cache, UserInterface},
         };
+        struct Toggle(Option<iced::Rectangle>);
+        impl Operation for Toggle {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, id: Option<&Id>, bounds: iced::Rectangle) {
+                if id == Some(&Id::new("calendar-lock-toggle")) {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
         let mut renderer = <iced::Renderer as Headless>::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),
@@ -5087,9 +5146,16 @@ done
         let card = calendar::card_view(app, &uuid(n), row, None, false, None);
         let size = Size::new(100.0, 300.0);
         let mut ui = UserInterface::build(card, size, Cache::new(), &mut renderer);
+        let mut toggle = Toggle(None);
+        ui.operate(&renderer, &mut toggle);
+        let origin = match (on_toggle, toggle.0) {
+            (false, _) => iced::Point::new(50.0, 0.0),
+            (true, Some(bounds)) => bounds.center(),
+            (true, None) => return None,
+        };
         let mut messages = Vec::new();
         for (y, event) in gestures {
-            let cursor = iced::mouse::Cursor::Available(iced::Point::new(50.0, *y));
+            let cursor = iced::mouse::Cursor::Available(origin + iced::Vector::new(0.0, *y));
             let events = [event.clone()];
             ui.update(
                 &events,
@@ -5102,10 +5168,10 @@ done
         messages.retain(|message| {
             matches!(
                 message,
-                Message::SelectCalendarCard(_) | Message::CalendarGrab(_)
+                Message::SelectCalendarCard(_) | Message::CalendarGrab(_) | Message::SetLock { .. }
             )
         });
-        messages
+        Some(messages)
     }
 
     /// A press and release without movement selects the card, draggable or not, and writes
@@ -5205,6 +5271,165 @@ done
         assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
         let _ = app.update(Message::PublishKeyboardExit);
         assert_eq!(app.calendar_selected, None);
+    }
+
+    /// The Calendar list, laid out at `list` and scrolled to `offset` of `end`, as one drag tick
+    /// measures it. Returns where the tick scrolled the list and the offset it stored, or none
+    /// when it asks for nothing.
+    async fn autoscroll_tick(
+        app: &mut App,
+        list: iced::Rectangle,
+        offset: f32,
+        end: f32,
+    ) -> Option<(f32, f32)> {
+        use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
+        /// The list's offset, and how far it can scroll.
+        struct List(f32, f32);
+        impl iced::advanced::widget::operation::Scrollable for List {
+            fn snap_to(&mut self, _: RelativeOffset<Option<f32>>) {}
+            fn scroll_to(&mut self, _: AbsoluteOffset<Option<f32>>) {}
+            fn scroll_by(&mut self, by: AbsoluteOffset, _: iced::Rectangle, _: iced::Rectangle) {
+                self.0 = (self.0 + by.y).clamp(0.0, self.1);
+            }
+        }
+        let task = app.update(Message::CalendarAutoscroll);
+        let mut actions = iced_runtime::task::into_stream(task)?;
+        let id = iced::advanced::widget::Id::new(Tab::Calendar.scroll_id());
+        let content = iced::Rectangle {
+            height: list.height + end,
+            ..list
+        };
+        let (mut state, mut stored) = (List(offset, end), None);
+        while let Some(action) = actions.next().await {
+            match action {
+                Action::Widget(mut operation) => {
+                    let translation = iced::Vector::new(0.0, state.0);
+                    operation.scrollable(Some(&id), list, content, translation, &mut state);
+                    let _ = operation.finish();
+                }
+                Action::Output(message @ Message::Scrolled(Tab::Calendar, at)) => {
+                    stored = Some(at.y);
+                    let _ = app.update(message);
+                }
+                _ => {}
+            }
+        }
+        Some((state.0, stored?))
+    }
+
+    /// A drag tick with the pointer in the list's 40 px top or bottom band scrolls it 12 px that
+    /// way, as far as the list goes, and stores the offset like a user scroll. Elsewhere in the
+    /// list, beside or above it, at the end it would scroll towards, with the pointer gone from
+    /// the window, after Escape, a drop or a drop refused while a save runs, a tick asks
+    /// nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_drag_tick_scrolls_only_with_the_pointer_in_an_edge_band() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png")]);
+        app.active_tab = Tab::Calendar;
+        let list =
+            iced::Rectangle::new(iced::Point::new(20.0, 100.0), iced::Size::new(800.0, 600.0));
+        let hold = |app: &mut App, x, y| {
+            app.calendar_drag = Some(calendar::Drag {
+                uuid: uuid(1),
+                over: None,
+                cursor: Some(iced::Point::new(x, y)),
+            });
+        };
+        let scrolled = |offset: f32| Some((offset, offset));
+        hold(&mut app, 400.0, 690.0);
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            scrolled(512.0)
+        );
+        assert_eq!(app.scroll_offsets[&Tab::Calendar].y, 512.0, "stored");
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 1995.0, 2000.0).await,
+            scrolled(2000.0)
+        );
+        assert_eq!(autoscroll_tick(&mut app, list, 2000.0, 2000.0).await, None);
+        hold(&mut app, 400.0, 110.0);
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            scrolled(488.0)
+        );
+        assert_eq!(autoscroll_tick(&mut app, list, 0.0, 2000.0).await, None);
+        for (x, y) in [(400.0, 400.0), (900.0, 690.0), (400.0, 60.0)] {
+            hold(&mut app, x, y);
+            assert_eq!(
+                autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+                None,
+                "{x},{y}"
+            );
+        }
+
+        hold(&mut app, 400.0, 690.0);
+        let _ = app.update(Message::CalendarDragMoved(None));
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            None,
+            "left"
+        );
+        let _ = app.update(Message::CalendarDragMoved(Some(iced::Point::new(
+            400.0, 690.0,
+        ))));
+        assert!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0)
+                .await
+                .is_some()
+        );
+        let _ = app.update(Message::PublishKeyboardExit);
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            None,
+            "Escape"
+        );
+        hold(&mut app, 400.0, 690.0);
+        let _ = app.update(Message::CalendarDrop);
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            None,
+            "dropped"
+        );
+        hold(&mut app, 400.0, 690.0);
+        app.busy = true;
+        let _ = app.update(Message::CalendarDrop);
+        assert!(app.calendar_drag.is_none(), "a refused drop ends the drag");
+        assert_eq!(
+            autoscroll_tick(&mut app, list, 500.0, 2000.0).await,
+            None,
+            "refused"
+        );
+    }
+
+    /// After a scroll step, the hover messages it causes move the target: a release then drops
+    /// on the spot now under the pointer, not the one before the step.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drop_after_a_calendar_scroll_step_goes_to_the_newly_hovered_spot() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let list = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 600.0));
+        app.calendar_drag = Some(calendar::Drag {
+            uuid: uuid(1),
+            over: Some(free(tue[2], "tue")),
+            cursor: Some(iced::Point::new(400.0, 590.0)),
+        });
+        assert!(autoscroll_tick(&mut app, list, 0.0, 5000.0).await.is_some());
+        for (spot, inside) in [(free(tue[2], "tue"), false), (free(tue[5], "tue"), true)] {
+            let _ = app.update(Message::CalendarHover(spot, inside));
+        }
+        send(&mut app, Message::CalendarDrop).await;
+        let stored = app.application.store().read().unwrap();
+        let first = stored.iter().find(|row| row["uuid"] == uuid(1)).unwrap();
+        assert_eq!(
+            first["apparitionTimestampIfDifferentThanSubmission"],
+            tue[5]
+        );
     }
 
     /// A move's reply after a newer reload request marks nothing, but still frees the app and
@@ -5418,6 +5643,236 @@ done
         sent["apparitions"][0]["state"] = "published_or_scheduled".into();
         assert!(schedule::panel_controls(&app, &unsent).is_some());
         assert!(schedule::panel_controls(&app, &sent).is_none());
+    }
+
+    /// A row's stored lock and planned date.
+    fn stored_lock(app: &App, n: u64) -> (Option<bool>, Option<i64>) {
+        let rows = app.application.store().read().unwrap();
+        let row = rows.iter().find(|row| row["uuid"] == uuid(n)).unwrap();
+        let at = &row["apparitionTimestampIfDifferentThanSubmission"];
+        (row["scheduleIsManual"].as_bool(), at.as_i64())
+    }
+
+    /// L pressed with `modifiers`, as a key repeat or not.
+    fn l_key(text: &str, modifiers: Modifiers, repeat: bool) -> iced::Event {
+        use iced::keyboard::key::{Code, Physical};
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: Key::Character(text.into()),
+            modified_key: Key::Character(text.into()),
+            physical_key: Physical::Code(Code::KeyL),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: Some(text.into()),
+            repeat,
+        })
+    }
+
+    /// What pressing L does on the board: the listener's message, sent.
+    async fn press_l(app: &mut App) {
+        let window = iced::window::Id::unique();
+        let event = l_key("l", Modifiers::NONE, false);
+        let message = publish_keyboard_event(event, iced::event::Status::Ignored, window);
+        send(app, message.unwrap()).await;
+    }
+
+    /// A click on an unsent card's lock toggle locks it at its date, and on the locked card
+    /// unlocks it back into its queue; neither selects the card, and a press on the toggle never
+    /// drags it, even moved past the threshold. A sent card shows its lock badge, no toggle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_card_lock_toggle_flips_the_lock_without_selecting_or_dragging() {
+        use iced::mouse::{Button, Event::*};
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let mut sent = drag_row(3, "Sent", "tue", Some(tue[0]));
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+            sent,
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let press = iced::Event::Mouse(ButtonPressed(Button::Left));
+        let release = iced::Event::Mouse(ButtonReleased(Button::Left));
+        let click = [(0.0, press.clone()), (0.0, release.clone())];
+        for lock in [true, false] {
+            let messages = gestures_on(&app, 2, true, &click).await.unwrap();
+            assert!(
+                matches!(&messages[..], [Message::SetLock { uuid: id, locked }]
+                    if *id == uuid(2) && *locked == lock),
+                "{messages:?}"
+            );
+            send(&mut app, messages.into_iter().next().unwrap()).await;
+            assert_eq!(stored_lock(&app, 2), (Some(lock), Some(tue[1])));
+            assert_eq!(app.status_message(), Some("Saved schedule date"));
+        }
+        assert_eq!(app.calendar_selected, None, "the toggle opens no panel");
+        assert!(app.calendar_moved.is_empty(), "a lock marks no move");
+
+        // Up onto the card's thumbnail, past the drag threshold.
+        let position = iced::Point::new(50.0, 0.0);
+        let pulled = [
+            (0.0, press),
+            (-20.0, iced::Event::Mouse(CursorMoved { position })),
+            (-20.0, release),
+        ];
+        let messages = gestures_on(&app, 1, true, &pulled).await.unwrap();
+        assert!(messages.is_empty(), "{messages:?}");
+        let sent = gestures_on(&app, 3, true, &click).await;
+        assert!(sent.is_none(), "a sent card has no toggle");
+        let row = app.publication(&uuid(3)).unwrap();
+        let badges = calendar::badges(&app, row);
+        assert!(badges.iter().any(|badge| badge.text == "lock"));
+    }
+
+    /// L on the focused card locks it at its date and L again unlocks it, Shift and Caps Lock
+    /// included; with Ctrl, Alt or Super, as a repeat or captured by a field it never reaches
+    /// the board. Without a focused card or on another tab it changes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn l_toggles_the_focused_calendar_cards_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [drag_row(1, "First", "tue", Some(tue[0]))];
+        let mut app = drag_app(root.path(), &rows).await;
+        app.calendar_focus = Some(uuid(1));
+        press_l(&mut app).await;
+        assert_eq!(stored_lock(&app, 1), (Some(true), Some(tue[0])));
+        press_l(&mut app).await;
+        assert_eq!(stored_lock(&app, 1), (Some(false), Some(tue[0])));
+
+        let window = iced::window::Id::unique();
+        let ignored = iced::event::Status::Ignored;
+        for upper in [
+            l_key("L", Modifiers::SHIFT, false),
+            l_key("L", Modifiers::NONE, false),
+        ] {
+            let message = publish_keyboard_event(upper, ignored, window);
+            assert!(matches!(message, Some(Message::CalendarLockKey)));
+        }
+        for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            assert!(
+                publish_keyboard_event(l_key("l", modifiers, false), ignored, window).is_none()
+            );
+        }
+        assert!(
+            publish_keyboard_event(l_key("l", Modifiers::NONE, true), ignored, window).is_none()
+        );
+        let captured = iced::event::Status::Captured;
+        let typed = l_key("l", Modifiers::NONE, false);
+        assert!(publish_keyboard_event(typed, captured, window).is_none());
+
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        send(&mut app, Message::KeyCaptured).await;
+        app.calendar_focus = None;
+        press_l(&mut app).await;
+        app.calendar_focus = Some(uuid(1));
+        app.active_tab = Tab::Publish;
+        press_l(&mut app).await;
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+        assert_eq!(
+            app.status_message(),
+            Some("Saved schedule date"),
+            "no new status"
+        );
+    }
+
+    /// Begins a publish attempt for row `n` that nothing resolves: the store then refuses to
+    /// edit the row.
+    fn hold(app: &App, n: u64) {
+        use crate::{
+            publish_journal::{PublishJournal, pending_approval},
+            publish_protocol::{PublishJob, ScheduleParts},
+        };
+        use chrono::{Datelike, Timelike};
+        let store = app.application.store();
+        let (approved, artwork) = pending_approval(store, &uuid(n)).unwrap().unwrap();
+        let at = chrono::DateTime::from_timestamp(approved.schedule_epoch, 0).unwrap();
+        let job = PublishJob {
+            protocol: 1,
+            attempt_id: format!("00000000-0000-4000-8000-{:012}", 900 + n),
+            uuid: uuid(n),
+            image_path: artwork.path,
+            title: approved.title.clone(),
+            description: approved.description.clone(),
+            tags: approved.tags.clone(),
+            schedule: ScheduleParts {
+                epoch: approved.schedule_epoch,
+                timezone: "UTC".into(),
+                year: at.year(),
+                month: at.month(),
+                day: at.day(),
+                hour: at.hour(),
+                minute: at.minute(),
+            },
+            price: approved.price,
+            tiers: approved.tiers.clone(),
+            galleries: approved.galleries.clone(),
+        };
+        let journal = PublishJournal::new(&store.paths().data_dir).unwrap();
+        journal.begin(&job, &approved).unwrap();
+    }
+
+    /// The card lock refusals write nothing and say why in the panel's words: L on a sent card,
+    /// a held card, a save or a publish run under way, and Lock on an undated card. Unlocking a
+    /// locked undated card returns it to its queue.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_card_lock_refusals_leave_the_store_byte_identical_and_say_why() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let mut sent = drag_row(1, "Sent", "tue", Some(tue[0]));
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let mut held = art_row(root.path(), 2);
+        held["scheduleProfile"] = "tue".into();
+        held["apparitionTimestampIfDifferentThanSubmission"] = tue[1].into();
+        held["apparitions"] = serde_json::json!([{"platformName": "deviantart",
+            "state": "unpublished", "tiers": ["Basic"], "galleries": []}]);
+        let mut undated = drag_row(3, "Undated", "tue", None);
+        undated["scheduleIsManual"] = false.into();
+        let locked = drag_row(4, "Strip", "tue", None);
+        let rows = [sent, held, undated, locked];
+        // A publish attempt needs the tags it sends.
+        std::fs::write(root.path().join("tags.txt"), "one\n").unwrap();
+        let config = Config {
+            tags: Some("tags.txt".into()),
+            ..drag_config()
+        };
+        let (mut app, init) = offline_app(root.path(), &rows, config);
+        dispatch(&mut app, init).await;
+        app.active_tab = Tab::Calendar;
+        hold(&app, 2);
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        /// L on row `n`'s card: the status line, which starts with `wait`; the store is
+        /// `before`.
+        async fn refused(app: &mut App, n: u64, wait: &str, before: &[u8]) -> String {
+            app.result = None;
+            app.calendar_focus = Some(uuid(n));
+            press_l(app).await;
+            let status = app.status_message().unwrap_or_default().to_owned();
+            assert!(status.starts_with(wait), "{status}");
+            let json = &app.application.store().paths().json;
+            assert_eq!(std::fs::read(json).unwrap(), before, "{status}");
+            status
+        }
+        let sent = "Sent cannot be unlocked: something was sent for it";
+        refused(&mut app, 1, sent, &before).await;
+        let status = refused(&mut app, 2, "Could not save the date: ", &before).await;
+        assert!(status.contains("unresolved publish attempt"), "{status}");
+        let status = refused(&mut app, 3, "Could not save the date: ", &before).await;
+        assert!(status.contains("cannot be locked"), "{status}");
+        let save = "Wait for the current save to finish before moving a card";
+        let publish = "Publishing is active; move cards after it finishes";
+        for (busy, publish_active, wait) in [(true, false, save), (false, true, publish)] {
+            (app.busy, app.publish_active) = (busy, publish_active);
+            refused(&mut app, 4, wait, &before).await;
+        }
+        (app.busy, app.publish_active) = (false, false);
+        app.calendar_focus = Some(uuid(4));
+        press_l(&mut app).await;
+        let (locked, at) = stored_lock(&app, 4);
+        assert!(
+            locked == Some(false) && at.is_some(),
+            "not back in its queue: {at:?}"
+        );
     }
 
     /// Delete… asks first: Cancel writes nothing, a queued generation refuses, and Confirm
