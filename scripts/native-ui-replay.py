@@ -3002,22 +3002,22 @@ def calendar_panel_deletes_its_publication(ctx):
 
 
 def blank_strip(app, keep):
-    """Of the gallery's blank rows, which are pinned, takes the date off the first `keep` (they
-    show in the Unscheduled strip whatever the day) and describes the rest by hand; Refresh then
-    shows them. Returns the rows left blank."""
-    marked = [row for row in app.rows() if needs_generation(row)]
-    kept = {row["uuid"] for row in marked[:keep]}
+    """Keeps only the first `keep` of the gallery's blank rows, which are pinned, and takes
+    their date off: they show in the Unscheduled strip whatever the day. The other rows go, or
+    their dates, decades ahead, would make a board of hundreds of months that every keystroke
+    lays out again, slow enough to split a burst of typing into several saves. Refresh then
+    shows them. Returns the kept rows."""
+    marked = [row for row in app.rows() if needs_generation(row)][:keep]
+    kept = {row["uuid"] for row in marked}
 
     def change(rows):
+        rows[:] = [row for row in rows if row["uuid"] in kept]
         for row in rows:
-            if row["uuid"] in kept:
-                row.pop("apparitionTimestampIfDifferentThanSubmission")
-            elif needs_generation(row):
-                row["title"], row["description"] = "Manual title", "Manual description"
+            row.pop("apparitionTimestampIfDifferentThanSubmission")
 
     app.edit_rows(change)
     press_footer(app, 0)  # Refresh
-    return marked[:keep]
+    return marked
 
 
 def tinted(img, thumb, color, base=0x22):
