@@ -342,11 +342,30 @@ pub(super) struct Drag {
     pub uuid: String,
     /// The spot under the pointer.
     pub over: Option<Spot>,
-    /// The pointer in window coordinates, once it moves.
+    /// The pointer in window coordinates, once it moves; none again once it leaves the window.
     pub cursor: Option<Point>,
+    /// The pointer was in an edge band of the list when last measured: ticks scroll the list.
+    pub edge: bool,
 }
 
 impl Drag {
+    /// The pointer entering or leaving a spot, moving or leaving the window, or entering or
+    /// leaving an edge band of the list.
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::CalendarHover(spot, inside) => self.hover(spot, inside),
+            Message::CalendarDragMoved(cursor) => {
+                self.cursor = cursor;
+                self.edge &= cursor.is_some();
+                let edge = self.edge;
+                return cursor.map_or_else(Task::none, |cursor| edge_check(cursor, edge));
+            }
+            Message::CalendarAtEdge(edge) => self.edge = edge,
+            _ => unreachable!("message routed to calendar drag handler"),
+        }
+        Task::none()
+    }
+
     /// The pointer entered (`inside`) or left `spot`. Leaving a spot other than the current
     /// one changes nothing: the next one's entry can come first.
     fn hover(&mut self, spot: Spot, inside: bool) {
@@ -669,19 +688,14 @@ pub(super) fn moves_blocked(state: &App) -> Option<&'static str> {
 pub(super) fn update_drag(state: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::CalendarGrab(uuid) => grab(state, uuid),
-        Message::CalendarHover(spot, inside) => {
-            if let Some(drag) = &mut state.calendar_drag {
-                drag.hover(spot, inside);
-            }
-        }
-        Message::CalendarDragMoved(cursor) => {
-            if let Some(drag) = &mut state.calendar_drag {
-                drag.cursor = Some(cursor);
-            }
-        }
+        Message::CalendarAutoscroll => return autoscroll_step(state),
         Message::CalendarDrop => return drop_card(state),
         Message::CalendarMoved(result) => return moved(state, result),
-        _ => unreachable!("message routed to calendar drag handler"),
+        message => {
+            if let Some(drag) = &mut state.calendar_drag {
+                return drag.update(message);
+            }
+        }
     }
     Task::none()
 }
@@ -700,6 +714,7 @@ fn grab(state: &mut App, uuid: String) {
                 uuid,
                 over: None,
                 cursor: None,
+                edge: false,
             });
         }
     }
@@ -774,21 +789,129 @@ fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
     reload
 }
 
-/// While a card is dragged: the pointer moving, and the release that drops it.
-pub(super) fn drag_event(
+/// While a card is dragged: the pointer moving or leaving the window, and the release that
+/// drops it.
+fn drag_event(
     event: iced::Event,
     _status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
     match event {
         iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-            Some(Message::CalendarDragMoved(position))
+            Some(Message::CalendarDragMoved(Some(position)))
         }
+        iced::Event::Mouse(mouse::Event::CursorLeft) => Some(Message::CalendarDragMoved(None)),
         iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
             Some(Message::CalendarDrop)
         }
         _ => None,
     }
+}
+
+/// How near, in logical pixels, a dragged card comes to the list's top or bottom edge before
+/// the list scrolls that way, and how far it scrolls every `AUTOSCROLL_EVERY`: 600 px/s.
+const AUTOSCROLL_BAND: f32 = 40.0;
+const AUTOSCROLL_STEP: f32 = 12.0;
+const AUTOSCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The list's next offset while a dragged card is held at `y`: a step up in the band below the
+/// list's `top`, a step down in the band above its `bottom`, within `0..=end`. None outside both
+/// bands or the list, and at the end it would scroll towards.
+pub(super) fn autoscroll(y: f32, top: f32, bottom: f32, offset: f32, end: f32) -> Option<f32> {
+    if !(top..=bottom).contains(&y) {
+        None
+    } else if y < top + AUTOSCROLL_BAND {
+        (offset > 0.0).then(|| (offset - AUTOSCROLL_STEP).max(0.0))
+    } else if y > bottom - AUTOSCROLL_BAND {
+        (offset < end).then(|| (offset + AUTOSCROLL_STEP).min(end))
+    } else {
+        None
+    }
+}
+
+/// While a card is dragged: the pointer moving or leaving the window and the button's release,
+/// and, while the pointer is in an edge band of the list, the ticks that scroll it.
+pub(super) fn drag_subscription(state: &App) -> iced::Subscription<Message> {
+    let Some(drag) = &state.calendar_drag else {
+        return iced::Subscription::none();
+    };
+    let ticks = if drag.edge {
+        iced::time::every(AUTOSCROLL_EVERY).map(|_| Message::CalendarAutoscroll)
+    } else {
+        iced::Subscription::none()
+    };
+    iced::Subscription::batch([iced::event::listen_with(drag_event), ticks])
+}
+
+/// The list's next offset with the pointer at `cursor`, given `list_metrics`.
+fn next_offset(cursor: Point, (list, offset, end): (Rectangle, f32, f32)) -> Option<f32> {
+    let (top, bottom) = (list.y, list.y + list.height);
+    list.contains(cursor)
+        .then(|| autoscroll(cursor.y, top, bottom, offset, end))
+        .flatten()
+}
+
+/// Whether the pointer, moved to `cursor`, is in an edge band of the list as laid out now, when
+/// that differs from `edge`.
+fn edge_check(cursor: Point, edge: bool) -> Task<Message> {
+    list_metrics().then(move |list| match next_offset(cursor, list).is_some() {
+        now if now != edge => Task::done(Message::CalendarAtEdge(now)),
+        _ => Task::none(),
+    })
+}
+
+/// One step of the list towards the edge the dragged card is held at, measured as the list is
+/// laid out now; without one, the ticks stop. The step is relative: ticks queued behind a slow
+/// frame all measure the same offset, and absolute steps would then advance once per frame, not
+/// per tick. Where it leaves the list is stored like a user scroll: programmatic scrolls report
+/// no offset.
+fn autoscroll_step(state: &App) -> Task<Message> {
+    let Some(cursor) = state.calendar_drag.as_ref().and_then(|drag| drag.cursor) else {
+        return Task::none();
+    };
+    list_metrics().then(move |list| {
+        let Some(next) = next_offset(cursor, list) else {
+            return Task::done(Message::CalendarAtEdge(false));
+        };
+        let step = scrollable::AbsoluteOffset {
+            x: 0.0,
+            y: next - list.1,
+        };
+        let stored = list_metrics().map(|(_, y, _)| {
+            let offset = scrollable::AbsoluteOffset { x: 0.0, y };
+            Message::Scrolled(super::Tab::Calendar, offset)
+        });
+        iced::widget::operation::scroll_by(super::Tab::Calendar.scroll_id(), step).chain(stored)
+    })
+}
+
+/// The Calendar list's laid-out bounds, its offset and how far it can scroll.
+fn list_metrics() -> Task<(Rectangle, f32, f32)> {
+    #[derive(Default)]
+    struct Find(Option<(Rectangle, f32, f32)>);
+    impl Operation<(Rectangle, f32, f32)> for Find {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<(Rectangle, f32, f32)>)) {
+            operate(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&Id::new(super::Tab::Calendar.scroll_id())) {
+                let end = (content_bounds.height - bounds.height).max(0.0);
+                self.0 = Some((bounds, translation.y, end));
+            }
+        }
+        fn finish(&self) -> operation::Outcome<(Rectangle, f32, f32)> {
+            self.0
+                .map_or(operation::Outcome::None, operation::Outcome::Some)
+        }
+    }
+    iced::advanced::widget::operate(Find::default())
 }
 
 /// The dragged card's copy: its thumbnail, or its name until that loads, below and right of
@@ -1089,16 +1212,16 @@ pub(super) fn card_view<'a>(
     let focused = state.calendar_focus.as_deref() == Some(uuid);
     let moved = state.calendar_moved.get(uuid);
     let (outline, fill) = frame(look, focused, moved.is_some());
+    // An unsent card's lock badge is its lock toggle.
+    let badges = (badges(state, publication).into_iter())
+        .filter(|badge| sent || badge.text != "lock")
+        .map(badge_view)
+        .chain((!sent).then(|| lock_toggle(uuid, locked(publication))));
     let card = button(
         column![]
             .push(time.map(|time| text(time).size(11)))
             .push(thumbnail)
-            .push(
-                row(badges(state, publication).into_iter().map(badge_view))
-                    .spacing(2)
-                    .wrap()
-                    .vertical_spacing(2),
-            )
+            .push(row(badges).spacing(2).wrap().vertical_spacing(2))
             .push(moved.map(|from| text(from).size(11).color(style::MOVED)))
             .spacing(2),
     )
@@ -1116,6 +1239,58 @@ pub(super) fn card_view<'a>(
         uuid: uuid.to_owned(),
         dragging: state.calendar_drag.is_some(),
     })
+}
+
+/// The id of the container around a card's lock toggle, which `Grab` asks for.
+const LOCK_TOGGLE: &str = "calendar-lock-toggle";
+
+fn locked(publication: &Value) -> bool {
+    publication.get("scheduleIsManual").and_then(Value::as_bool) == Some(true)
+}
+
+/// An unsent card's lock toggle: the lock badge while locked, `unlocked` otherwise. A click on
+/// it flips the lock as the panel's Lock does, without selecting or dragging the card.
+fn lock_toggle<'a>(uuid: &str, locked: bool) -> Element<'a, Message> {
+    let face = if locked {
+        badge_view(Badge {
+            text: "lock".into(),
+            tone: Tone::Muted,
+        })
+    } else {
+        container(text("unlocked").size(10).color(style::UNLOCKED))
+            .padding([0, 2])
+            .style(style::badge(style::UNLOCKED))
+            .into()
+    };
+    button(container(face).id(LOCK_TOGGLE))
+        .padding(0)
+        .style(|_, _| button::Style::default())
+        .on_press(Message::SetLock {
+            uuid: uuid.to_owned(),
+            locked: !locked,
+        })
+        .into()
+}
+
+/// L flips the focused card's lock as its toggle does; a sent card has none, so the status
+/// line says why. Without a focused card it does nothing.
+pub(super) fn lock_key(state: &mut App) -> Task<Message> {
+    let Some(uuid) = state.calendar_focus.clone() else {
+        return Task::none();
+    };
+    let Some(row) = state.publication(&uuid) else {
+        return Task::none();
+    };
+    if has_delivery_success(row) {
+        let line = format!(
+            "{} cannot be unlocked: something was sent for it",
+            name(row)
+        );
+        state.result = Some(line);
+        return Task::none();
+    }
+    let locked = !locked(row);
+    state.update(Message::SetLock { uuid, locked })
 }
 
 /// A card's outline and fill: how a drag sees it, else the keyboard focus, else a move marker.
@@ -1459,8 +1634,16 @@ impl Widget<Message, Theme, Renderer> for Grab<'_> {
     ) {
         let press = tree.state.downcast_mut::<Press>();
         match event {
+            // The lock toggle takes its own presses.
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if cursor.is_over(layout.bounds()) =>
+                if cursor.is_over(layout.bounds())
+                    && !over_toggle(
+                        &mut self.card,
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        cursor,
+                    ) =>
             {
                 *press = Press {
                     origin: cursor.position(),
@@ -1540,6 +1723,31 @@ impl Widget<Message, Theme, Renderer> for Grab<'_> {
             viewport,
         );
     }
+}
+
+/// Whether `cursor` is over `card`'s lock toggle.
+fn over_toggle(
+    card: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    cursor: mouse::Cursor,
+) -> bool {
+    struct Find(Option<Rectangle>);
+    impl Operation for Find {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if id == Some(&Id::new(LOCK_TOGGLE)) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let mut find = Find(None);
+    card.as_widget_mut()
+        .operate(tree, layout, renderer, &mut find);
+    find.0.is_some_and(|bounds| cursor.is_over(bounds))
 }
 
 /// The laid-out offset of today's week inside the Calendar list; nothing when it isn't shown.
@@ -2030,5 +2238,28 @@ mod tests {
             summary("Sea", "Tue 8 Dec", 4, Some("thu")),
             "Sea moved to Tue 8 Dec; 4 others rescheduled. Tiers and price now follow thu"
         );
+    }
+
+    /// A card held in the 40 px band below the list's top scrolls it 12 px up, in the band above
+    /// its bottom 12 px down, never past either end. Between the bands, outside the list, or at
+    /// the end it would scroll towards, it stays.
+    #[test]
+    fn a_dragged_card_at_the_list_edge_scrolls_it_a_step_toward_that_edge() {
+        use super::autoscroll;
+        let (top, bottom, end) = (100.0, 700.0, 2000.0);
+        let at = |y, offset| autoscroll(y, top, bottom, offset, end);
+        for y in [100.0, 139.0] {
+            assert_eq!(at(y, 500.0), Some(488.0), "{y}");
+        }
+        for y in [661.0, 700.0] {
+            assert_eq!(at(y, 500.0), Some(512.0), "{y}");
+        }
+        for y in [99.0, 140.0, 400.0, 660.0, 701.0] {
+            assert_eq!(at(y, 500.0), None, "{y}");
+        }
+        assert_eq!(at(120.0, 5.0), Some(0.0));
+        assert_eq!(at(120.0, 0.0), None, "at the first week");
+        assert_eq!(at(680.0, 1995.0), Some(2000.0));
+        assert_eq!(at(680.0, 2000.0), None, "at the last week");
     }
 }

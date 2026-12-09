@@ -2648,6 +2648,186 @@ def calendar_drag_cancels(ctx):
     check(app.json_path.read_bytes() == before, "closing changed publications.json")
 
 
+def scrolled_by(img, start):
+    """How far, in content pixels, the list has scrolled since its scrollbar thumb was `start`:
+    a thumb pixel scrolls viewport/thumb pixels."""
+    (_, top, _, bottom), thumb = list_view(img)
+    return thumb and (thumb[1] - start[1]) * (bottom - top) / thumb[3]
+
+
+def hold_at_bottom(app, palette, colors, name):
+    """Drag `name`'s card into the list's bottom 40 px band and keep the button down; return the
+    scrollbar thumb before the drag and the point held."""
+    img = app.shot()
+    region, thumb = list_view(img)
+    found = thumbs(img, palette)[name]
+    edge = (center(found)[0], region[3] - 20)
+    drag(app, center(found), edge, colors[name], onto=False, release=False)
+    return thumb, edge
+
+
+@story
+def calendar_drag_scrolls_at_the_edge(ctx):
+    """(g) Queue-1 held still in the list's bottom band scrolls the list until free places of
+    weeks out of view when the drag began come into view; dropped on such a Tuesday place, it
+    is locked on that slot and shows the moved outline, and the list stays scrolled. Queue-4
+    held at the edge and cancelled with Escape writes nothing and leaves the list where it
+    scrolled to."""
+    app, palette, colors = drag_fixture(ctx)
+    q1, q4 = DRAG["queue-1"], DRAG["queue-4"]
+    before = by_name(app)
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    region = list_view(img)[0]
+    tuesday = day_cell(img, thumbs(img, palette)[q4])
+    # Tuesdays after queue-4's in view, partly shown ones included: each is a week later.
+    later = [c for c in img.boxes(DAY, region, 40, 1) if abs(c[0] - tuesday[0]) <= 2 and c[1] > tuesday[1]]
+    start, edge = hold_at_bottom(app, palette, colors, q1)
+
+    def unseen(img):
+        """Whole Tuesday free places, clear of both bands, that were below the list when the
+        drag began."""
+        (_, top, _, bottom), moved_by = list_view(img)[0], scrolled_by(img, start)
+        return moved_by and [p for p in free_places(img, board(img), inside=(DROP_FILL, DROP_OVER))
+                             if abs(p[0] - tuesday[0]) <= 8 and p[1] + moved_by > region[3] + 20
+                             and top + 60 < center(p)[1] < bottom - 60]
+    try:
+        app.look(unseen, "a free place of a week out of view to scroll in", 60)
+        app.last.save(ctx.root / "held.png")
+        # Leaving the band stops the list, so the free place stays where the capture shows it.
+        middle = (edge[0], (region[1] + region[3]) // 2)
+        app.x("mousemove", "--window", app.wid, *middle)
+        img = app.look(lambda img: follows(img, middle, colors[q1]) and img, "the copy off the band")
+        spare = unseen(img)
+        check(spare, "no free place of a week out of view after the list stopped")
+        target = center(spare[0])
+        for step in range(1, 5):
+            app.x("mousemove", "--window", app.wid, middle[0] + (target[0] - middle[0]) * step // 4,
+                  middle[1] + (target[1] - middle[1]) * step // 4)
+            time.sleep(0.05)
+        app.look(lambda img: follows(img, target, colors[q1]) and over(img, target), "the free place under the pointer")
+    finally:
+        app.x("mouseup", 1)
+    row = saved(app, before[q1]["uuid"], "queue-1 locked", lambda row: row["scheduleIsManual"])
+    weeks, rest = divmod(schedule_of(row) - schedule_of(before[q4]), WEEKLY)
+    check(rest == 0 and weeks >= 2 and weeks > len(later),
+          f"queue-1 is {weeks} weeks (+{rest} s) after queue-4; {len(later)} later Tuesdays were in view")
+    img = app.look(lambda img: q1 in moved(img, palette) and img, "queue-1 outlined where it dropped")
+    check(scrolled_by(img, start) > 0, "the list jumped back after the drop")
+    img.save(ctx.root / "dropped.png")
+
+    # Back up from the list's end, so a held card has room to scroll it.
+    into_view(app, palette, [q4], "queue-4's card")
+    saved_bytes = app.json_path.read_bytes()
+    start, edge = hold_at_bottom(app, palette, colors, q4)
+    try:
+        app.look(lambda img: scrolled_by(img, start) > 100, "queue-4 held at the edge to scroll the list")
+        app.key("Escape")
+        app.look(lambda img: not follows(img, edge, colors[q4]), "Escape to cancel the drag")
+    finally:
+        app.x("mouseup", 1)
+    stays(lambda: app.json_path.read_bytes() == saved_bytes, "publications.json after Escape")
+    check(scrolled_by(app.shot(), start) > 100, "the list jumped back after the cancelled drag")
+    app.last.save(ctx.root / "cancelled.png")
+    close_and_wait(app)
+
+
+def lock_toggle(img, thumb):
+    """The lock toggle under `thumb`: the last badge of its card (a badge's inside is the page
+    colour), and whether it reads lock, grey, rather than unlocked, tan."""
+    x, y, w, h = thumb
+    found = [b for b in img.boxes(PAGE, (x, y + h, x + w, y + h + 40), 8, 6) if b[2] < w and b[3] <= 16]
+    if not found:
+        return None
+    box = found[-1]
+    pixels = crop(img, (box[0] - 1, box[1] - 1, box[2] + 2, box[3] + 2))
+    tan = any(pixels[i] >= pixels[i + 1] >= pixels[i + 2] and pixels[i] - pixels[i + 2] >= 0x18
+              for i in range(0, len(pixels), 3))
+    return box, not tan
+
+
+def loading(img):
+    """Whether a Calendar card in view still shows "Loading preview…": its text, unlike a
+    thumbnail, leaves the card's own background 60 px tall or more (as "Artwork unavailable"
+    does, which the `calendar-drag` fixture never shows)."""
+    return any(box[3] >= 60 for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
+
+
+def reads(app, palette, name, lock, what):
+    """Wait until `name`'s lock toggle reads lock (`lock`) or unlocked, every card in view shows
+    its thumbnail, and the toggle stays put for three captures in a row: after a save, the
+    thumbnails reload, which shifts the board. Return its box."""
+    shown = []
+
+    def steady(img):
+        toggle = not loading(img) and lock_toggle(img, thumbs(img, palette).get(name) or (0, 0, 0, 0))
+        shown[:] = [toggle and toggle[1] == lock and toggle[0]] + shown[:2]
+        return shown[0] and shown == shown[:1] * 3 and shown[0]
+    return app.look(steady, what)
+
+
+@story
+def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
+    """Queue-1's lock toggle reads unlocked: a click locks it at its date without opening the
+    panel and it reads lock; another click returns it to its queue. With its panel open, the
+    toggle and the panel's single Lock agree. Tab to queue-1, then L locks it and L again
+    unlocks it; L typed in the panel's Date field changes nothing."""
+    app, palette, _ = drag_fixture(ctx)
+    q1 = DRAG["queue-1"]
+    uuid_, at = by_name(app)[q1]["uuid"], schedule_of(by_name(app)[q1])
+
+    def stored(lock, what):
+        row = saved(app, uuid_, what, lambda row: row["scheduleIsManual"] == lock)
+        check(schedule_of(row) == at, f"queue-1 moved to {schedule_of(row)} from {at}")
+
+    into_view(app, palette, [q1], "queue-1's card")
+    for lock in (True, False):
+        app.click(center(reads(app, palette, q1, not lock, f"queue-1's toggle to read {not lock}")))
+        stored(lock, f"queue-1's lock set to {lock} by its toggle")
+        reads(app, palette, q1, lock, f"queue-1's toggle to read {lock}")
+        check(not panel(app.last), "the toggle opened the panel")
+        app.last.save(ctx.root / f"{'locked' if lock else 'unlocked'}.png")
+
+    _, side, _ = select_card(app, palette, q1)
+    for lock in (True, False):
+        app.click(center(reads(app, palette, q1, not lock, "queue-1's toggle beside the panel")))
+        stored(lock, f"queue-1's lock set to {lock} beside the panel")
+
+        def agree(img, lock=lock):
+            ticks = checkboxes(img, area(side))
+            thumb = thumbs(img, palette).get(q1)
+            shown = preview_in_panel(img, palette, q1) and thumb and lock_toggle(img, thumb)
+            return shown and shown[1] == lock and len(ticks) == 1 and ticks[0][1] == lock and img
+        app.look(agree, f"the toggle and the panel's Lock to read {lock}").save(
+            ctx.root / f"panel-{'locked' if lock else 'unlocked'}.png")
+    app.park()
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+
+    for _ in range(30):
+        app.key("Tab")
+        try:
+            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 2)
+            break
+        except Failure:
+            pass
+    else:
+        raise Failure("Tab never outlined queue-1")
+    for lock in (True, False):
+        app.key("l")
+        stored(lock, f"queue-1's lock set to {lock} by L")
+        reads(app, palette, q1, lock, f"queue-1's toggle to read {lock} after L")
+        app.last.save(ctx.root / f"key-{'locked' if lock else 'unlocked'}.png")
+
+    img, side, _ = select_card(app, palette, q1)
+    digest = app.digest()
+    date = inputs(img, area(side))[0]
+    app.click((date[0] + 8, date[1] + date[3] // 2))
+    app.key("l")
+    stays(lambda: preview_in_panel(app.shot(), palette, q1), "the panel while typing L in the Date field")
+    check(app.digest() == digest, "L typed in the Date field wrote publications.json")
+    close_and_wait(app)
+
+
 @story
 def calendar_panel_lock_and_unlock(ctx):
     """Ticking Lock in an unlocked queue card's panel keeps its date and shows its lock badge;

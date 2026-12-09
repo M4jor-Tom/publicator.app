@@ -23,6 +23,8 @@ pub const TODAY: Color = color!(0x4caf50);
 pub(super) const EVENT_OUTLINE: Color = color!(0x2196f3);
 /// The outline of a Calendar card whose placement the last move changed, and its caption.
 pub const MOVED: Color = color!(0xc06cff);
+/// An unlocked Calendar card's lock toggle: neither the lock badge's grey nor a state's colour.
+pub(super) const UNLOCKED: Color = color!(0xa89878);
 /// While a Calendar card is dragged: a card it can drop on is outlined, a day or free place it
 /// can drop on is filled, and the one under the pointer is filled brighter.
 pub(super) const DROP: Color = color!(0x26c6da);
