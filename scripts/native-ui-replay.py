@@ -2745,14 +2745,21 @@ def lock_toggle(img, thumb):
     return box, not tan
 
 
+def loading(img):
+    """Whether a Calendar card in view still shows "Loading preview…": its text, unlike a
+    thumbnail, leaves the card's own background 60 px tall or more (as "Artwork unavailable"
+    does, which the `calendar-drag` fixture never shows)."""
+    return any(box[3] >= 60 for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
+
+
 def reads(app, palette, name, lock, what):
-    """Wait until `name`'s lock toggle reads lock (`lock`) or unlocked, and stays put for three
-    captures in a row: after a save, the thumbnails above it reload and shift the board. Return
-    its box."""
+    """Wait until `name`'s lock toggle reads lock (`lock`) or unlocked, every card in view shows
+    its thumbnail, and the toggle stays put for three captures in a row: after a save, the
+    thumbnails reload, which shifts the board. Return its box."""
     shown = []
 
     def steady(img):
-        toggle = lock_toggle(img, thumbs(img, palette).get(name) or (0, 0, 0, 0))
+        toggle = not loading(img) and lock_toggle(img, thumbs(img, palette).get(name) or (0, 0, 0, 0))
         shown[:] = [toggle and toggle[1] == lock and toggle[0]] + shown[:2]
         return shown[0] and shown == shown[:1] * 3 and shown[0]
     return app.look(steady, what)
