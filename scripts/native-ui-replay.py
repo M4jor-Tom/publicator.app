@@ -2543,6 +2543,50 @@ def calendar_drag_cascade_keeps_the_locked_card(ctx):
 
 
 @story
+def calendar_drag_cascade_glides_into_place(ctx):
+    """The cascade's moved cards glide into place: once the store is written, the still after
+    the glide shows the moved outline on exactly the cards whose stored date changed, each
+    image once (no copy left over), and cards on one local day in one day cell, others apart."""
+    app, palette, colors = drag_fixture(ctx)
+    q1, q2, q3, q4, locked = (DRAG[n] for n in ("queue-1", "queue-2", "queue-3", "queue-4", "locked"))
+    before = by_name(app)
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    found = thumbs(img, palette)
+    drag(app, center(found[q4]), center(found[q1]), colors[q4])
+    saved(app, before[q4]["uuid"], "queue-4 saved in queue-1's place",
+          lambda row: schedule_of(row) == schedule_of(before[q1]))
+    after = by_name(app)
+    for name, place in ((q2, locked), (q3, q4)):
+        check(schedule_of(after[name]) == schedule_of(before[place]), f"{name} is not where {place} was")
+    for name in (q1, locked):
+        check(after[name] == before[name], f"{name} changed")
+    changed = {name for name in DRAG.values() if schedule_of(after[name]) != schedule_of(before[name])}
+    shown = []
+
+    def still():  # the markers show, and two captures in a row agree
+        img = app.shot()
+        seen = (moved(img, palette), thumbs(img, palette))
+        shown[:] = [seen] + shown[:1]
+        return seen[0] and {q1, q2, q3, q4, locked} <= seen[1].keys() and shown[1:] == [seen] and img
+
+    img = wait_until(still, "the still after the glide")
+    marked, found = moved(img, palette), thumbs(img, palette)
+    check(marked == changed & found.keys() and {q2, q3, q4} <= marked,
+          f"outlined {sorted(marked)}, but the stored dates of {sorted(changed)} changed")
+    for rgb, name in palette.name.items():
+        count = len(img.boxes(rgb, None, 20, 20))
+        check(count <= 1 and (count or name not in found), f"{name} shows {count} times")
+    local = lambda name: datetime.datetime.fromtimestamp(schedule_of(after[name]), KIRITIMATI).date()
+    top = list_view(img)[0][1]
+    dated = [name for name, box in found.items() if box[1] >= top]  # the strip is above the list
+    for a, b in ((a, b) for i, a in enumerate(dated) for b in dated[i + 1:]):
+        check((day_cell(img, found[a]) == day_cell(img, found[b])) == (local(a) == local(b)),
+              f"{a} and {b} share a day cell unlike their days {local(a)} and {local(b)}")
+    img.save(ctx.root / "glided.png")
+    close_and_wait(app)
+
+
+@story
 def calendar_drag_onto_a_day_without_a_slot(ctx):
     """(c) A queue card dropped on an upcoming day without a slot gets a locked custom date on
     that day at its own time of day, and the moved outline."""
