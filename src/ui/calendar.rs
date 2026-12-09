@@ -14,12 +14,15 @@ use crate::{
 };
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use iced::{
-    Color, Element, Length, Padding, Point, Rectangle, Renderer, Size, Task, Theme, Vector,
+    Animation, Color, Element, Length, Padding, Point, Rectangle, Renderer, Size, Task, Theme,
+    Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, renderer,
         widget::{Id, Operation, Tree, operation, tree},
     },
+    animation::Easing,
     mouse,
+    time::Instant,
     widget::{
         Column, button, column, container, image, mouse_area, pin, row, scrollable, space, stack,
         text,
@@ -388,6 +391,10 @@ pub(super) struct Move {
     pub reset: bool,
     /// Each publication's placement as the board showed it at the drop.
     pub before: HashMap<String, Option<i64>>,
+    /// Where the list and every card were drawn at the drop, once measured.
+    pub from: Drawn,
+    /// Each card's thumbnail loaded at the drop: the reload clears them.
+    pub thumbnails: HashMap<String, PathBuf>,
 }
 
 /// How a spot looks while a card is dragged.
@@ -641,9 +648,11 @@ fn moved_from(
         .collect()
 }
 
-/// Ends the last move's markers at a store reload. The reload that followed a move instead
-/// marks every publication it placed differently, and sums the move up on the status line.
+/// Ends the last move's markers, and a glide with its own, at a store reload. The reload that
+/// followed a move instead glides every publication it placed differently, which shows its
+/// marker when the glide ends, and sums the move up on the status line.
 pub(super) fn mark_moved(state: &mut App) {
+    state.calendar_glide = None;
     state.calendar_moved.clear();
     let generation = state.rows_generation;
     let Some(pending) = (state.calendar_move).take_if(|pending| pending.reload == Some(generation))
@@ -668,7 +677,15 @@ pub(super) fn mark_moved(state: &mut App) {
             .flatten();
         state.result = Some(summary(name(row), &to, others, profile));
     }
-    state.calendar_moved = moved;
+    let start = Instant::now();
+    state.calendar_glide = Some(Glide {
+        animation: glide_animation(start),
+        at: start,
+        from: pending.from,
+        to: Drawn::default(),
+        thumbnails: pending.thumbnails,
+        markers: moved,
+    });
 }
 
 const WAIT_FOR_SAVE: &str = "Wait for the current save to finish before moving a card";
@@ -691,6 +708,8 @@ pub(super) fn update_drag(state: &mut App, message: Message) -> Task<Message> {
         Message::CalendarAutoscroll => return autoscroll_step(state),
         Message::CalendarDrop => return drop_card(state),
         Message::CalendarMoved(result) => return moved(state, result),
+        Message::CalendarFrame(at) => return glide_frame(state, at),
+        Message::CalendarDrawn(drawn, at_drop) => measured(state, drawn, at_drop),
         message => {
             if let Some(drag) = &mut state.calendar_drag {
                 return drag.update(message);
@@ -720,9 +739,11 @@ fn grab(state: &mut App, uuid: String) {
     }
 }
 
-/// Ends the drag. A drop on a target while no save or publish run is under way moves the card
-/// off the UI thread; any other drop changes nothing.
+/// Ends the glide and the drag. A drop on a target while no save or publish run is under way
+/// moves the card off the UI thread, and measures where every card is drawn for the glide after
+/// it; any other drop changes nothing.
 fn drop_card(state: &mut App) -> Task<Message> {
+    end_glide(state);
     let Some(drag) = state.calendar_drag.take() else {
         return Task::none();
     };
@@ -736,20 +757,29 @@ fn drop_card(state: &mut App) -> Task<Message> {
     // Like every date save, the move supersedes the card's unsaved panel input.
     state.custom_dates.remove(&drag.uuid);
     let before = placements(state.publications.as_deref().unwrap_or_default());
+    let thumbnails = (state.calendar_previews.iter())
+        .filter_map(|(uuid, preview)| Some((uuid.clone(), preview.clone()?.ok()?)))
+        .collect();
     state.calendar_move = Some(Move {
         uuid: drag.uuid.clone(),
         dropped: state.load_generation,
         reload: None,
         reset: false,
         before,
+        from: Drawn::default(),
+        thumbnails,
     });
     state.calendar_moved.clear();
     state.busy = true;
     let application = state.application.clone();
-    Task::perform(
-        super::schedule::edit_off_thread(application, drag.uuid, DateEdit::Move(target)),
-        Message::CalendarMoved,
-    )
+    // Batched, not chained: the move never waits on a measurement.
+    Task::batch([
+        Task::perform(
+            super::schedule::edit_off_thread(application, drag.uuid, DateEdit::Move(target)),
+            Message::CalendarMoved,
+        ),
+        drawn().map(|drawn| Message::CalendarDrawn(drawn, true)),
+    ])
 }
 
 /// The move a drop of the dragged card asks for on the board as it shows now.
@@ -919,19 +949,227 @@ fn list_metrics() -> Task<(Rectangle, f32, f32)> {
 pub(super) fn drag_copy(state: &App) -> Option<Element<'_, Message>> {
     let drag = state.calendar_drag.as_ref()?;
     let at = drag.cursor?;
-    let copy: Element<'_, Message> = match state.calendar_previews.get(&drag.uuid) {
-        Some(Some(Ok(path))) => image(image::Handle::from_path(path))
-            .width(Length::Fill)
-            .into(),
-        _ => text(state.publication(&drag.uuid).map_or("", name))
-            .size(11)
-            .into(),
+    let thumbnail = match state.calendar_previews.get(&drag.uuid) {
+        Some(Some(Ok(path))) => Some(path.as_path()),
+        _ => None,
     };
-    let copy = container(copy)
-        .padding(CARD_PADDING)
-        .width(STRIP_CARD_WIDTH)
-        .style(style::drag_copy);
+    let name = state.publication(&drag.uuid).map_or("", name);
+    let copy = card_copy(thumbnail, name, Length::Shrink).width(STRIP_CARD_WIDTH);
     Some(pin(copy).position(at + Vector::new(12.0, 12.0)).into())
+}
+
+/// A card's copy above the page: its `thumbnail`, as wide as the copy and `height` tall, or its
+/// `name` without one, in the drag copy's frame.
+fn card_copy<'a>(
+    thumbnail: Option<&Path>,
+    name: &'a str,
+    height: Length,
+) -> container::Container<'a, Message> {
+    let face: Element<'a, Message> = match thumbnail {
+        Some(path) => image(image::Handle::from_path(path))
+            .width(Length::Fill)
+            .height(height)
+            .into(),
+        None => text(name).size(11).into(),
+    };
+    container(face)
+        .padding(CARD_PADDING)
+        .style(style::drag_copy)
+}
+
+/// How long the cards a move placed differently glide from where they were drawn at the drop
+/// to their new place.
+const GLIDE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Where the Calendar list and every card are drawn, in window coordinates: each card's
+/// rectangle and whether it is on the board, in the list, rather than in the strip.
+#[derive(Clone, Debug, Default)]
+pub struct Drawn {
+    list: Option<Rectangle>,
+    cards: HashMap<String, (Rectangle, bool)>,
+}
+
+/// The cards a move placed differently, gliding to their new place after its reload.
+pub(super) struct Glide {
+    animation: Animation<bool>,
+    /// The instant drawn: the glide's start, then each frame's.
+    pub at: Instant,
+    /// Where the cards were drawn at the drop, and are laid out at the last frame.
+    from: Drawn,
+    to: Drawn,
+    /// Each card's thumbnail loaded at the drop.
+    thumbnails: HashMap<String, PathBuf>,
+    /// The move's markers, shown when the glide ends.
+    pub markers: HashMap<String, String>,
+}
+
+impl Glide {
+    /// Where `uuid`'s copy is drawn now, if it glides and is drawn at all.
+    fn drawn(&self, uuid: &str) -> Option<Rectangle> {
+        self.markers.get(uuid)?;
+        let (from, to) = (self.from.cards.get(uuid)?, self.to.cards.get(uuid)?);
+        glide_rect(*from, *to, self.to.list?, &self.animation, self.at)
+    }
+}
+
+/// A glide's animation from `start`.
+pub(super) fn glide_animation(start: Instant) -> Animation<bool> {
+    Animation::new(false)
+        .duration(GLIDE)
+        .easing(Easing::EaseInOut)
+        .go(true, start)
+}
+
+/// Where a gliding card is drawn `at` an instant of `animation`: eased from `from` to `to`, each
+/// a rectangle and whether it is on the board. A board end is clamped vertically into the list's
+/// visible bounds `list`, flush inside its nearer edge; a strip end is not. None when both ends
+/// are on the board out of the list's view.
+pub(super) fn glide_rect(
+    from: (Rectangle, bool),
+    to: (Rectangle, bool),
+    list: Rectangle,
+    animation: &Animation<bool>,
+    at: Instant,
+) -> Option<Rectangle> {
+    let hidden = |(rect, board): (Rectangle, bool)| board && !rect.intersects(&list);
+    if hidden(from) && hidden(to) {
+        return None;
+    }
+    let clamp = |(rect, board): (Rectangle, bool)| Rectangle {
+        y: if board {
+            (rect.y.min(list.y + list.height - rect.height)).max(list.y)
+        } else {
+            rect.y
+        },
+        ..rect
+    };
+    let (from, to) = (clamp(from), clamp(to));
+    let t = animation.interpolate(0.0, 1.0, at);
+    let ease = |from: f32, to: f32| from * (1.0 - t) + to * t;
+    Some(Rectangle {
+        x: ease(from.x, to.x),
+        y: ease(from.y, to.y),
+        width: ease(from.width, to.width),
+        height: ease(from.height, to.height),
+    })
+}
+
+/// While cards glide, a frame at `at`: past the glide's end, it ends; otherwise it measures
+/// where the gliding cards are laid out now, as thumbnails load and weeks change height.
+fn glide_frame(state: &mut App, at: Instant) -> Task<Message> {
+    let Some(glide) = &mut state.calendar_glide else {
+        return Task::none();
+    };
+    glide.at = at;
+    if glide.animation.is_animating(at) {
+        return drawn().map(|drawn| Message::CalendarDrawn(drawn, false));
+    }
+    end_glide(state);
+    Task::none()
+}
+
+/// Where cards are drawn: at a drop, where the move's glide starts; on a frame, where it ends.
+fn measured(state: &mut App, drawn: Drawn, at_drop: bool) {
+    if at_drop {
+        if let Some(pending) = &mut state.calendar_move {
+            pending.from = drawn;
+        }
+    } else if let Some(glide) = &mut state.calendar_glide {
+        glide.to = drawn;
+    }
+}
+
+/// Ends the glide, if any: every card draws at its place, the glide's markers with it.
+pub(super) fn end_glide(state: &mut App) {
+    if let Some(glide) = state.calendar_glide.take() {
+        state.calendar_moved = glide.markers;
+    }
+}
+
+/// While cards glide, a frame on every redraw.
+pub(super) fn glide_subscription(state: &App) -> iced::Subscription<Message> {
+    match state.calendar_glide {
+        Some(_) => iced::window::frames().map(Message::CalendarFrame),
+        None => iced::Subscription::none(),
+    }
+}
+
+/// Each gliding card's copy where it is drawn now: its thumbnail as loaded at the drop, or its
+/// name, filling its rectangle. Like the drag copy, it takes no input.
+pub(super) fn glide_copies(state: &App) -> Option<Element<'_, Message>> {
+    let glide = state.calendar_glide.as_ref()?;
+    let copies = glide.markers.keys().filter_map(|uuid| {
+        let rect = glide.drawn(uuid)?;
+        let thumbnail = glide.thumbnails.get(uuid).map(PathBuf::as_path);
+        let name = state.publication(uuid).map_or("", name);
+        let copy = card_copy(thumbnail, name, Length::Fill)
+            .width(rect.width)
+            .height(rect.height);
+        Some(pin(copy).position(rect.position()).into())
+    });
+    Some(stack(copies).into())
+}
+
+/// The card a `Grab` lays out, as `drawn` finds it.
+struct Placed(String);
+
+/// Where the Calendar list and every card are drawn now: operations see a scrolled list's
+/// content unscrolled, so each card is moved by the scrollables around it.
+fn drawn() -> Task<Drawn> {
+    #[derive(Default)]
+    struct Find {
+        drawn: Drawn,
+        /// The scrollables entered: their total translation, and whether one is the list.
+        scrolled: Vec<(Vector, bool)>,
+        /// The scrollable whose content the next traversal enters.
+        entering: Option<(Vector, bool)>,
+    }
+    impl Find {
+        fn scroll(&self) -> (Vector, bool) {
+            self.scrolled
+                .last()
+                .copied()
+                .unwrap_or((Vector::ZERO, false))
+        }
+    }
+    impl Operation<Drawn> for Find {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Drawn>)) {
+            let (outer, board) = self.scroll();
+            let entered = (self.entering.take())
+                .map(|(translation, list)| (outer + translation, board || list));
+            self.scrolled.extend(entered);
+            operate(self);
+            if entered.is_some() {
+                self.scrolled.pop();
+            }
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            _content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            let list = id == Some(&Id::new(super::Tab::Calendar.scroll_id()));
+            if list {
+                self.drawn.list = Some(bounds - self.scroll().0);
+            }
+            self.entering = Some((translation, list));
+        }
+        fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+            if let Some(Placed(uuid)) = state.downcast_ref() {
+                let (scroll, board) = self.scroll();
+                self.drawn
+                    .cards
+                    .insert(uuid.clone(), (bounds - scroll, board));
+            }
+        }
+        fn finish(&self) -> operation::Outcome<Drawn> {
+            operation::Outcome::Some(self.drawn.clone())
+        }
+    }
+    iced::advanced::widget::operate(Find::default())
 }
 
 /// Whether a day's cards fit two to a row: each thumbnail at least 88 px wide, or 64 px
@@ -1238,6 +1476,7 @@ pub(super) fn card_view<'a>(
         card,
         uuid: uuid.to_owned(),
         dragging: state.calendar_drag.is_some(),
+        gliding: (state.calendar_glide.as_ref()).is_some_and(|glide| glide.drawn(uuid).is_some()),
     })
 }
 
@@ -1572,6 +1811,8 @@ struct Grab<'a> {
     uuid: String,
     /// A drag is under way: the spot under the pointer shows its cursor, not the card.
     dragging: bool,
+    /// Its copy glides here: the card is laid out and takes input, but is not drawn.
+    gliding: bool,
 }
 
 /// Where the card was pressed, and whether it has moved past the threshold since.
@@ -1618,6 +1859,7 @@ impl Widget<Message, Theme, Renderer> for Grab<'_> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        operation.custom(None, layout.bounds(), &mut Placed(self.uuid.clone()));
         (self.card.as_widget_mut()).operate(&mut tree.children[0], layout, renderer, operation);
     }
 
@@ -1713,6 +1955,9 @@ impl Widget<Message, Theme, Renderer> for Grab<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        if self.gliding {
+            return;
+        }
         (self.card.as_widget()).draw(
             &tree.children[0],
             renderer,
@@ -2261,5 +2506,88 @@ mod tests {
         assert_eq!(at(120.0, 0.0), None, "at the first week");
         assert_eq!(at(680.0, 1995.0), Some(2000.0));
         assert_eq!(at(680.0, 2000.0), None, "at the last week");
+    }
+
+    /// A gliding card is drawn at its start, halfway at 150 ms (EaseInOut is symmetric) and at
+    /// its end at 300 ms, when the glide stops animating. A board end out of the list's view is
+    /// drawn flush inside the nearer edge, a strip end where it is; with both ends out of view,
+    /// the card is not drawn.
+    #[test]
+    fn a_gliding_card_is_drawn_from_its_old_place_to_its_new_one_in_300_ms() {
+        use super::{glide_animation, glide_rect};
+        use iced::{Rectangle, time::Instant};
+        use std::time::Duration;
+        let rect = |x, y, height| Rectangle {
+            x,
+            y,
+            width: 100.0,
+            height,
+        };
+        // The list's visible bounds: y from 100 to 700.
+        let list = Rectangle {
+            x: 20.0,
+            y: 100.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let start = Instant::now();
+        let animation = glide_animation(start);
+        let ms = |ms| start + Duration::from_millis(ms);
+        let at = |from, to, ms_| glide_rect(from, to, list, &animation, ms(ms_));
+        let near = |found: Option<Rectangle>, expected: Rectangle| {
+            let found = found.unwrap();
+            let gaps = [
+                found.x - expected.x,
+                found.y - expected.y,
+                found.width - expected.width,
+                found.height - expected.height,
+            ];
+            assert!(
+                gaps.iter().all(|gap| gap.abs() < 0.01),
+                "{found:?} {expected:?}"
+            );
+        };
+        let board = |x, y| (rect(x, y, 150.0), true);
+        let cases = [
+            // Within view.
+            (board(100.0, 200.0), board(300.0, 400.0)),
+            // Leaving below: it ends flush at the bottom edge, 700 - 150.
+            (board(100.0, 500.0), board(100.0, 900.0)),
+            // Entering from above: it starts flush at the top edge.
+            (board(300.0, -200.0), board(300.0, 400.0)),
+            // From the strip above the list: its start is not clamped.
+            ((rect(40.0, 20.0, 130.0), false), board(500.0, 300.0)),
+        ];
+        let drawn = [
+            [
+                (100.0, 200.0, 150.0),
+                (200.0, 300.0, 150.0),
+                (300.0, 400.0, 150.0),
+            ],
+            [
+                (100.0, 500.0, 150.0),
+                (100.0, 525.0, 150.0),
+                (100.0, 550.0, 150.0),
+            ],
+            [
+                (300.0, 100.0, 150.0),
+                (300.0, 250.0, 150.0),
+                (300.0, 400.0, 150.0),
+            ],
+            [
+                (40.0, 20.0, 130.0),
+                (270.0, 160.0, 140.0),
+                (500.0, 300.0, 150.0),
+            ],
+        ];
+        for ((from, to), expected) in cases.into_iter().zip(drawn) {
+            for (ms_, (x, y, height)) in [0, 150, 300].into_iter().zip(expected) {
+                near(at(from, to, ms_), rect(x, y, height));
+            }
+        }
+        let (above, below) = (board(100.0, -300.0), board(100.0, 900.0));
+        assert_eq!(at(above, below, 150), None, "both ends out of view");
+        assert!(animation.is_animating(ms(150)));
+        assert!(!animation.is_animating(ms(300)) && !animation.is_animating(ms(301)));
     }
 }
