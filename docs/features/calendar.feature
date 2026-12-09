@@ -226,7 +226,8 @@ Feature: Publication calendar, scheduled by dragging cards
   Scenario: Rescheduled cards glide to their new place
     Given a move succeeded and the store has reloaded with it written
     When the board shows the new dates
-    Then each card the move placed differently, the dropped one and one from the Unscheduled strip included, glides for 300 ms, easing in and out, from where it was drawn at the drop to where the board now lays it out
+    Then each card whose date changed, or that left or joined the Unscheduled strip, the dropped one included, glides for 300 ms, easing in and out, from where it was drawn at the drop to where the board now lays it out
+    And a card whose date is unchanged, like one pushed to the next place of its own slot, neither glides nor is marked: it redraws at its new place at once
     And its new place is followed as thumbnails load and weeks change height during the glide
     And a card going to or coming from a week above or below the view glides to or from the list's nearer edge, flush inside it, while a strip end stays where it is
     And a card whose old and new places are both out of the view does not glide, and neither does one whose place could not be measured: it shows at its new place
