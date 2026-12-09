@@ -2390,6 +2390,20 @@ def over(img, point):
     return bool(img.boxes(DROP_OVER, (x - 70, y - 90, x + 70, y + 90), 6, 6))
 
 
+def settled_card(app, color):
+    """The centre of the board's card thumbnail of `color`, once two captures half a second apart
+    agree on it."""
+    seen = []
+
+    def settled():
+        time.sleep(0.5)
+        img = app.shot()
+        boxes = img.boxes(color, board(img), 6, 6)
+        seen[:] = [boxes and center(max(boxes, key=lambda box: box[2] * box[3]))] + seen[:1]
+        return seen[0] and seen[1:] == seen[:1] and seen[0]
+    return wait_until(settled, "the dragged card to stay put")
+
+
 def drag(app, start, end, color, onto=True, release=True):
     """Drag on the app window from `start` to `end`: mouse down, stepped moves with short
     pauses, then mouse up. Iced applies a batch of input at once, so each phase first waits for
@@ -2398,6 +2412,12 @@ def drag(app, start, end, color, onto=True, release=True):
     def move(point):
         app.x("mousemove", "--window", app.wid, *point)
 
+    # A board that settles after the capture `start` came from (a late wheel step, a row above
+    # growing as its thumbnails load) moves the card: follow it, and a target on the board too.
+    now = settled_card(app, color)
+    if now != start:
+        shift = (now[0] - start[0], now[1] - start[1])
+        start, end = now, ((end[0] + shift[0], end[1] + shift[1]) if onto else end)
     path = [(start[0] + (end[0] - start[0]) * step // 8, start[1] + (end[1] - start[1]) * step // 8)
             for step in range(1, 9)]
     # The first move starts the drag; the copy shows from a later one, so nudge until it does.
@@ -2451,7 +2471,8 @@ def into_view(app, palette, names, what):
     """Like `reveal`, but a mouse wheel step scrolls as far whatever the scrollbar thumb's size,
     where a rail click lands on the large thumb of a list barely two views long. A drag starts
     from what the capture shows, so the images must also stay put for two captures in a row,
-    each after a pointer nudge: a wheel scroll can stall until the next input event."""
+    each after a pointer nudge: a wheel scroll can stall until the next input event, and every
+    card in view must show its thumbnail."""
     jump(app, 1.0)
     region, thumb = list_view(app.shot())
     nudges = [(region[0] + 30, (region[1] + region[3]) // 2), (region[0] + 31, (region[1] + region[3]) // 2)]
@@ -2462,7 +2483,8 @@ def into_view(app, palette, names, what):
         app.x("mousemove", "--window", app.wid, *nudges[0])
         time.sleep(0.3)
         img = app.shot()
-        boxes = whole(img, palette, names)
+        # A card still loading its thumbnail grows when it loads, shifting the cards below it.
+        boxes = not loading(img, palette) and whole(img, palette, names)
         shown[:] = [boxes] + shown[:1]
         return boxes and shown[1:] == [boxes] and img
 
@@ -2789,11 +2811,14 @@ def lock_toggle(img, thumb):
     return box, not tan
 
 
-def loading(img):
+def loading(img, palette=None):
     """Whether a Calendar card in view still shows "Loading preview…": its text, unlike a
     thumbnail, leaves the card's own background 60 px tall or more (as "Artwork unavailable"
-    does, which the `calendar-drag` fixture never shows)."""
-    return any(box[3] >= 60 for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
+    does, which the `calendar-drag` fixture never shows). Given the `palette`, a background
+    around a thumbnail, as an unframed card's is, does not count."""
+    shown = thumbs(img, palette).values() if palette else ()
+    return any(box[3] >= 60 and not any(within(thumb, area(box)) for thumb in shown)
+               for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
 
 
 def reads(app, palette, name, lock, what):
