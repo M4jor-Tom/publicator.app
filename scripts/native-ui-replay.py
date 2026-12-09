@@ -122,7 +122,7 @@ class Image:
 
     def __init__(self, width, height, data):
         self.w, self.h, self.data = width, height, data
-        self.cards = {}  # region -> card boxes: see cards()
+        self.cards = {}  # region -> card boxes: see cards(); "board" -> board()
 
     def px(self, x, y):
         offset = (y * self.w + x) * 3
@@ -1799,11 +1799,15 @@ def toolbar(img):
 
 def board(img):
     """The Calendar board: the content area below the toolbar and left of the panel, when open.
-    A pressed choice's 2 px accent border lies outside its fill: the board starts below it."""
-    region = content(img)
-    side = panel(img)
-    top = max((y + h + 4 for _, y, _, h in toolbar(img)), default=region[1])
-    return (region[0], top, side[0] if side else region[2], region[3])
+    A pressed choice's 2 px accent border lies outside its fill: the board starts below it.
+    Probes ask for it many times per capture, and finding the panel scans the whole content
+    area, so each capture keeps it: probes slower than the app miss a short-lived state."""
+    if "board" not in img.cards:
+        region = content(img)
+        side = panel(img)
+        top = max((y + h + 4 for _, y, _, h in toolbar(img)), default=region[1])
+        img.cards["board"] = (region[0], top, side[0] if side else region[2], region[3])
+    return img.cards["board"]
 
 
 def panel_fields(img, side):
@@ -2788,8 +2792,10 @@ def calendar_drag_scrolls_at_the_edge(ctx):
     img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
     region = list_view(img)[0]
     tuesday = day_cell(img, thumbs(img, palette)[q4])
-    # Tuesdays after queue-4's in view, partly shown ones included: each is a week later.
-    later = [c for c in img.boxes(DAY, region, 40, 1) if abs(c[0] - tuesday[0]) <= 2 and c[1] > tuesday[1]]
+    # Tuesdays after queue-4's in view, each a week later: those showing 20 px or more. A
+    # Tuesday shown less has its free places more than 20 px below the list, where `unseen`
+    # counts them as out of view.
+    later = [c for c in img.boxes(DAY, region, 40, 20) if abs(c[0] - tuesday[0]) <= 2 and c[1] > tuesday[1]]
     start, edge = hold_at_bottom(app, palette, colors, q1)
 
     def unseen(img):
@@ -2918,7 +2924,9 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
     for _ in range(30):
         app.key("Tab")
         try:
-            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 2)
+            # A probe of this capture size takes over 2 s: leave room for a second one, as the
+            # first can capture the board before the app applied the Tab and miss queue-1.
+            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 6)
             break
         except Failure:
             pass
