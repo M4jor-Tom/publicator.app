@@ -213,14 +213,34 @@ Feature: Publication calendar, scheduled by dragging cards
 
   Scenario: Report a refused move
     When the move operation refuses a drop, like a day whose time of day has already passed
-    Then publications.json is unchanged, no card is marked and the status line reads "Could not move <name>: <reason>"
+    Then publications.json is unchanged, nothing glides, no card is marked and the status line reads "Could not move <name>: <reason>"
 
   Scenario: Show what a move changed
     When a move succeeds and the store reloads
-    Then every card whose date changed, or that left or joined the Unscheduled strip, has a moved outline and a caption naming where it was, like "from Tue 8" or "from Unscheduled"
+    Then every card whose date changed, or that left or joined the Unscheduled strip, glides to its new place
+    And when the glide ends it has a moved outline and a caption naming where it was, like "from Tue 8" or "from Unscheduled"
     And the keyboard focus outline wins over the moved outline while a card is focused
-    And the status line reads "<name> moved to <Ddd D Mon>; <n> others rescheduled", saying "1 other" for one and nothing for none, where the name is the title, or the file name while the title is empty
+    And the status line appears when the store reloads, without waiting for the glide, and reads "<name> moved to <Ddd D Mon>; <n> others rescheduled", saying "1 other" for one and nothing for none, where the name is the title, or the file name while the title is empty
     And when the move reset unsent DeviantArt tiers, galleries and price it adds ". Tiers and price now follow <profile>"
+
+  Scenario: Rescheduled cards glide to their new place
+    Given a move succeeded and the store has reloaded with it written
+    When the board shows the new dates
+    Then each card the move placed differently, the dropped one and one from the Unscheduled strip included, glides for 300 ms, easing in and out, from where it was drawn at the drop to where the board now lays it out
+    And its new place is followed as thumbnails load and weeks change height during the glide
+    And a card going to or coming from a week above or below the view glides to or from the list's nearer edge, flush inside it, while a strip end stays where it is
+    And a card whose old and new places are both out of the view does not glide, and neither does one whose place could not be measured: it shows at its new place
+    And the gliding copy is the card's thumbnail as loaded at the drop, or its name, in the dragged copy's frame, sized like the card, and the card itself is not drawn at its new place until the glide ends
+    And clicks, the wheel, keys and a new drag reach the board during the glide
+    And the glide writes nothing: publications.json is the same at its start and its end
+    And only a drop glides: a panel date save, a lock toggle, L, a delete and a Refresh redraw at once
+
+  Scenario: Cut a glide short
+    Given cards are gliding after a move
+    When the user drops a card, presses Refresh or changes tab
+    Then every card is drawn at its final place at once with its moved marker
+    And a drop that moves a card then clears the markers, Refresh's reload clears them, and a tab change keeps them
+    And any other store reload during the glide ends it without markers
 
   Scenario: Keep the markers until the next reload or drop
     Given cards marked by a move
@@ -231,7 +251,7 @@ Feature: Publication calendar, scheduled by dragging cards
   Scenario: Ignore a move reply after a newer reload
     Given a reload was requested after a drop
     When the move's reply arrives
-    Then it marks nothing and sums nothing up, and the app reloads the store again
+    Then nothing glides, it marks nothing and sums nothing up, and the app reloads the store again
 
   Scenario: Load card thumbnails near the viewport
     When cards, Unscheduled strip cards included, come within one thumbnail of the viewport
