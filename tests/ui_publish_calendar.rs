@@ -1785,7 +1785,7 @@ async fn publication_jump_opens_the_tab_for_what_the_publication_lacks() {
     };
     let original = store.read().unwrap()[0].clone();
     for (change, expected) in [
-        (&undated as &dyn Fn(&mut serde_json::Value), Tab::Schedule),
+        (&undated as &dyn Fn(&mut serde_json::Value), Tab::Publish),
         (&blank_title, Tab::Describe),
         (&complete, Tab::Publish),
         (&delivered, Tab::Publish),

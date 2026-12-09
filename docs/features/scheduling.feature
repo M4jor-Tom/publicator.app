@@ -39,32 +39,27 @@ Feature: Scheduling publications
 
     Scenario: Save a date outside the preset slots
       Given an undelivered publication with no platform selected
-      When the user saves a custom time outside the preset slots
+      When the user saves a custom time outside the preset slots with Save custom in its Calendar panel
       Then the publication is pinned at that exact time with no platform selected
       And later repacking does not move it
 
-    Scenario: Choose a configured preset
-      Given an undelivered publication, pinned or automatic, on any profile
-      When the user chooses a configured preset, even its current one
+    Scenario: Choose a profile in the Calendar panel
+      Given an undelivered publication, pinned, automatic or in the Unscheduled strip, on any profile
+      When the user chooses a configured profile in its Calendar panel, even its current one
       Then the pin is cleared and the publication goes to the end of that profile's queue
       And it gets the first available slot after every other publication in that queue
-
-    Scenario: Return to the default date suggestion
-      Given an undelivered publication with a manually pinned date
-      And the profile has an available slot
-      When the user chooses the default date suggestion
-      Then the pin is cleared and the publication gets the first available slot for that profile
 
     Scenario: The saved preset no longer exists
       Given a publication has a saved date for a removed preset
       When dates are repacked
       Then its saved date and profile name are unchanged
-      And the Schedule tab shows the date as custom rather than selecting a different preset
+      And the Calendar panel's Profile shows "Custom / unassigned" rather than selecting a different profile
 
     Scenario: A delivered publication's date is locked
       Given a publication with a published_or_scheduled apparition
-      When the user saves a preset, custom or suggested date
+      When a profile, custom date, lock or unlock is saved for it
       Then the save is refused as "locked after delivery" and the store is unchanged
+      And its Calendar panel offers none of these controls
 
   Rule: A move reorders a profile's queue and repacks it; a lock pins a publication where it is
 

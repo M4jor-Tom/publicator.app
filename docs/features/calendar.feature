@@ -77,12 +77,49 @@ Feature: Publication calendar, scheduled by dragging cards
 
   Scenario: Inspect a publication in the panel
     When the user clicks a card, thumbnail included
-    Then a read-only panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
+    Then a panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
     And a platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
     And the prompt match is shown, never as exact unless it is
-    And Open publication opens the tab for what it still lacks without reserving, saving or publishing anything
+    And Open publication opens Describe while the title or description is blank and Publish otherwise, without reserving, saving or publishing anything
     And clicking the panel's preview opens the full-window viewer, whose Escape closes only the viewer
     And Escape or Close then closes the panel
+    And the panel scrolls when its content is taller than the window, and nothing in it widens it
+
+  Scenario: Schedule from the panel
+    Given the panel of a publication with nothing sent, on the board or in the Unscheduled strip
+    Then under its date it shows Profile, the date and time with Save custom, and Lock, ticked while the date is kept by hand
+    When the user chooses a profile, even its current one
+    Then the publication goes unlocked to the end of that profile's queue, and the status line says "Tiers and price now follow <profile>" when that reset its DeviantArt options
+    When the user types a date and time and presses Save custom
+    Then the publication is locked at that exact wall time in the schedule timezone, past dates included, and Save custom with nothing typed writes nothing
+    When the user ticks Lock, or clears it
+    Then the publication keeps its date and is locked, or returns to its profile's queue, and the card's lock badge follows
+    And every save reloads the board, which clears the moved outlines and adds none
+
+  Scenario: Refuse a date save from the panel
+    Given the panel of a publication with nothing sent
+    When a save or a publish run is under way and the user chooses a profile, presses Save custom or changes Lock
+    Then nothing is written and the status line says "Wait for the current save to finish before moving a card" or "Publishing is active; move cards after it finishes"
+    When the save itself is refused, like Lock on a publication without a planned date
+    Then the store is unchanged, Profile and Lock show the stored state, and the status line reads "Could not save the date: <reason>"
+
+  Scenario: Delete a publication from the panel
+    Given the panel of a publication with nothing sent
+    When the user presses Delete…, the panel's last control
+    Then a confirmation floats over the Calendar however far the board is scrolled
+    And Cancel writes nothing, and on an image whose generation is queued or running Delete… says "Wait for this image's generation to finish"
+    And confirming removes only the entry, its draft and its unsaved date input: the artwork returns to Pick and the panel closes
+
+  Scenario: The panel of a sent publication
+    Given a publication with something sent
+    When the user opens its panel
+    Then its title, description and date are plain text, with no Profile, date, Save custom, Lock or Delete…
+
+  Scenario: Type in the panel's fields
+    Given the panel's date or time field has the focus
+    When the user types, including Backspace, the arrows, Space, Escape, Tab and Enter
+    Then the panel stays open on the same card and no card's focus outline moves or opens
+    And Escape only leaves the field; a second Escape closes the panel
 
   Scenario: Keep the panel through a refresh
     Given the panel is open
@@ -93,7 +130,7 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user presses Tab or Shift+Tab on the Calendar
     Then an accent outline moves through the Unscheduled strip's cards, then the board's in on-screen order
     And the board's order is days by date, a day's items by time and a slot's cards in place order, never a free placeholder
-    And Enter or Space opens the outlined card's panel
+    And Enter or Space opens the outlined card's panel, unless a panel field has the focus
 
   Scenario: Drag a card to move it
     Given a card on the board or in the Unscheduled strip with nothing sent and no send in flight or unresolved holding it

@@ -721,7 +721,7 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
     // While another process holds the publisher lock, edits are Busy and write nothing.
     let lock = publicator::publish_journal::publisher_lock(f.root.path()).unwrap();
     for edit in [
-        DateEdit::Suggested,
+        DateEdit::Epoch(1_800_000_000),
         DateEdit::Move(day.clone()),
         DateEdit::Lock,
         DateEdit::Unlock,
@@ -745,7 +745,7 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
     );
     delete_publication(&f.store, &id(2), NOW).unwrap();
     assert_eq!(held_date(&f, &picked).0, 1_700_002_800);
-    edit_date(&f.store, &id(3), DateEdit::Suggested, NOW).unwrap();
+    edit_date(&f.store, &id(3), DateEdit::Unlock, NOW).unwrap();
     let (held, moved) = held_date(&f, &id(3));
     assert_eq!(held, 1_700_002_800);
     assert!(moved.as_i64().unwrap() < 1_700_002_800);

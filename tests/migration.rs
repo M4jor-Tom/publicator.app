@@ -256,7 +256,7 @@ fn migrated_partial_delivery_keeps_date_and_calendar_when_another_row_is_resched
             .collect::<Vec<_>>()
     };
     let now = common::epoch("2026-01-01T00:00:00Z");
-    edit_date(&f.store, &common::id(2), DateEdit::Suggested, now).unwrap();
+    edit_date(&f.store, &common::id(2), DateEdit::Unlock, now).unwrap();
     let after = f.store.read().unwrap();
     assert!(
         after[1]["apparitionTimestampIfDifferentThanSubmission"]

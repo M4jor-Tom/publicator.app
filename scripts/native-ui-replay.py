@@ -391,7 +391,7 @@ class App:
         if size:
             self.resize(*size)
         self.park()
-        wait_until(lambda: len(tabs(self.shot())) == 5, "loaded header tabs", 90)
+        wait_until(lambda: len(tabs(self.shot())) == len(TABS), "loaded header tabs", 90)
 
     def x(self, *args, timeout=15):
         return tool("xdotool", *args, env=self.display.env(), timeout=timeout).decode()
@@ -514,7 +514,7 @@ def schedule_of(row):
 
 
 # Views --------------------------------------------------------------------------------------
-TABS = ("Pick", "Schedule", "Describe", "Publish", "Calendar")
+TABS = ("Pick", "Describe", "Publish", "Calendar")
 
 
 def tabs(img):
@@ -528,10 +528,10 @@ def tabs(img):
 
 def navigate(app, name):
     index = TABS.index(name)
-    header = app.look(lambda img: (found := tabs(img)) and len(found) == 5 and found, "header tabs")
+    header = app.look(lambda img: (found := tabs(img)) and len(found) == len(TABS) and found, "header tabs")
     if not header[index][1]:
         app.click(center(header[index][0]))
-    app.look(lambda img: (found := tabs(img)) and len(found) == 5 and found[index][1],
+    app.look(lambda img: (found := tabs(img)) and len(found) == len(TABS) and found[index][1],
              f"{name} tab to become active")
 
 
@@ -852,16 +852,15 @@ def basenames(app, keep=lambda row: True):
     return [row["files"][0]["basename"] for row in app.rows() if keep(row)]
 
 
-# Schedule and Describe list undelivered publications; Publish lists every one.
-TAB_ROWS = {"Schedule": lambda row: not is_delivered(row), "Describe": lambda row: not is_delivered(row),
-            "Publish": lambda row: True}
+# Describe lists undelivered publications; Publish lists every one.
+TAB_ROWS = {"Describe": lambda row: not is_delivered(row), "Publish": lambda row: True}
 
 
 def listed_names(app, tab):
     return basenames(app, TAB_ROWS[tab])
 
 
-SMOKE = {"empty": "Schedule", "history": "Publish", "mixed": "Describe", "publish": "Publish"}
+SMOKE = {"empty": "Describe", "history": "Publish", "mixed": "Describe", "publish": "Publish"}
 
 
 @story
@@ -1014,12 +1013,12 @@ def pick_search_limit_subset_selection_and_delete(ctx):
     app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
              f"deleted {name} to leave the list")
     check(app.digest() == before, "deleting an unpicked file changed publications.json")
-    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Schedule.
+    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Describe.
     jump(app, 0.5)
     previews(app, palette, "Pick")
     app.park()
     thumb = list_view(app.shot())[1]
-    navigate(app, "Schedule")
+    navigate(app, "Describe")
     navigate(app, "Pick")
     app.park()
     app.look(lambda img: list_view(img)[1] == thumb, "Pick to resume its scroll")
@@ -1027,90 +1026,33 @@ def pick_search_limit_subset_selection_and_delete(ctx):
 
 
 @story
-def schedule_custom_preset_refresh_and_persistence(ctx):
-    app = ctx.launch("gallery")
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    before = app.digest()
-    navigate(app, "Schedule")
-    expected = listed_names(app, "Schedule")
-    img, region, blocks = previews(app, palette, "Schedule", order=expected)
-    assert_order(blocks, expected, "Schedule")
-    jump(app, 0.5)
-    previews(app, palette, "Schedule")
-    check(app.digest() == before, "rendering and scrolling Schedule wrote publications.json")
-    jump(app, 0.0)
-    img, region, blocks = previews(app, palette, "Schedule")
-    rows = [row for row in app.rows() if not is_delivered(row)]
-    # Custom wall time in the configured zone (Europe/Paris), on the first listed card.
-    card = card_of(img, region, expected[0], palette)
-    date, time_ = inputs(img, area(card))[:2]
-    type_into(app, date, "2031-02-03")
-    type_into(app, time_, "04:05")
-    app.click(center(wide_buttons(app.shot(), card)[0]))
-    wanted = int(datetime.datetime(2031, 2, 3, 4, 5, tzinfo=PARIS).timestamp())
-    wait_until(lambda: schedule_of(app.row(rows[0]["uuid"])) == wanted, "custom wall time saved")
-    # Preset on the second card: the named profile's next Saturday 09:00 in Paris.
-    img, region, _ = previews(app, palette, "Schedule")
-    card = card_of(img, region, expected[1], palette)
-    preset = [box for box in buttons(img, area(card)) if box[2] < card[2] * 0.8][0]
-    choose(app, preset, 1, 2)
-    wait_until(lambda: app.row(rows[1]["uuid"]).get("scheduleProfile") == "Weekend morning",
-               "preset saved")
-    local = datetime.datetime.fromtimestamp(schedule_of(app.row(rows[1]["uuid"])), PARIS)
-    check((local.weekday(), local.hour, local.minute) == (5, 9, 0), f"preset scheduled {local}")
-    # Refresh shows an external edit and discards unsaved custom input.
-    img, region, _ = previews(app, palette, "Schedule")
-    card = card_of(img, region, expected[2], palette)
-    date = inputs(img, area(card))[0]
-    pristine = crop(img, date)
-    type_into(app, date, "2032-12-31")
-    app.look(lambda img: crop(img, date) != pristine, "typed custom date")
-    shifted = schedule_of(rows[3]) + 7 * 86400
-    app.edit_rows(lambda saved: next(r for r in saved if r["uuid"] == rows[3]["uuid"]).update(
-        apparitionTimestampIfDifferentThanSubmission=shifted))
-    external = app.digest()
-    press_footer(app, 0)
-    app.look(lambda img: crop(img, date) == pristine, "Refresh to discard the unsaved date")
-    app.click(center(wide_buttons(app.shot(), card)[0]))  # Save Custom with nothing typed
-    stays(lambda: app.digest() == external, "publications.json after Save Custom without input")
-    close_and_wait(app)
-    # Restart: saved dates persist and the external edit is not reverted.
-    app = ctx.launch("gallery")
-    check(schedule_of(app.row(rows[0]["uuid"])) == wanted, "custom date lost on restart")
-    check(schedule_of(app.row(rows[3]["uuid"])) == shifted, "external edit lost")
-    close_and_wait(app)
-
-
-@story
-def schedule_and_describe_tiles_delete_their_publication(ctx):
+def describe_tile_deletes_its_publication(ctx):
     app = ctx.launch("gallery", size=(1580, 1550))  # tall: whole cards, Delete… included
     palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    for tab in ("Schedule", "Describe"):
-        navigate(app, tab)
-        if tab == "Describe":
-            describe_grid(app)
-        jump(app, 0.0)
-        img, region, _ = previews(app, palette, tab)
-        name = listed_names(app, tab)[0]
-        row = next(r for r in app.rows() if r["files"][0]["basename"] == name)
-        artwork = next(app.fixture.rglob(name))
-        before = app.digest()
-        for confirm in (False, True):
-            card = card_of(app.shot(), region, name, palette)
-            check(card, f"{tab} shows no card for {name}")
-            app.click(center(wide_buttons(app.shot(), card)[-1]))  # Delete…, the last button
-            banner, found = app.look(lambda img: (n := notice(img)) and len(n[1]) == 2 and n,
-                                     f"{tab} delete confirmation")
-            confirm_button, cancel_button = found
-            app.click(center(confirm_button if confirm else cancel_button))
-            app.look(lambda img: not notice(img), f"the {tab} confirmation to close")
-            if not confirm:
-                stays(lambda: app.digest() == before, f"{tab} cancel left publications.json")
-        wait_until(lambda: all(r["uuid"] != row["uuid"] for r in app.rows()),
-                   f"{tab} deletion of {name} to persist")
-        check(artwork.exists(), f"deleting the {tab} entry removed its artwork {artwork}")
-        app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
-                 f"deleted {name} to leave {tab}")
+    navigate(app, "Describe")
+    describe_grid(app)
+    jump(app, 0.0)
+    img, region, _ = previews(app, palette, "Describe")
+    name = listed_names(app, "Describe")[0]
+    row = next(r for r in app.rows() if r["files"][0]["basename"] == name)
+    artwork = next(app.fixture.rglob(name))
+    before = app.digest()
+    for confirm in (False, True):
+        card = card_of(app.shot(), region, name, palette)
+        check(card, f"Describe shows no card for {name}")
+        app.click(center(wide_buttons(app.shot(), card)[-1]))  # Delete…, the last button
+        banner, found = app.look(lambda img: (n := notice(img)) and len(n[1]) == 2 and n,
+                                 "Describe delete confirmation")
+        confirm_button, cancel_button = found
+        app.click(center(confirm_button if confirm else cancel_button))
+        app.look(lambda img: not notice(img), "the Describe confirmation to close")
+        if not confirm:
+            stays(lambda: app.digest() == before, "Describe cancel left publications.json")
+    wait_until(lambda: all(r["uuid"] != row["uuid"] for r in app.rows()),
+               f"Describe deletion of {name} to persist")
+    check(artwork.exists(), f"deleting the Describe entry removed its artwork {artwork}")
+    app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
+             f"deleted {name} to leave Describe")
     close_and_wait(app)
 
 
@@ -1985,8 +1927,8 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
     app.look(lambda img: not panel(img), "Escape to close the panel")
     reveal(app, palette, [target["basename"]], "the jump target's card")
     img, side, _ = select_card(app, palette, target["basename"])
-    app.click(center(buttons(img, area(side), 40)[-1]))  # Open publication
-    app.look(lambda img: tabs(img)[3][1], "Publish to open from Calendar")
+    app.click(center(buttons(img, area(side), 40)[-2]))  # Open publication, before Delete…
+    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from Calendar")
     color = tuple(target["rgb"])
     app.look(lambda img: any(img.px(x, y) == color for y in range(list_view(img)[0][1], list_view(img)[0][1] + 140, 3)
                              for x in range(20, 200, 3)) and img.stems(WARNING, list_view(img)[0]),
@@ -1999,7 +1941,7 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
 def calendar_cards_and_frames(ctx):
     """One card per publication, a dated plan and a two-platform delivery included: dashed while
     nothing is sent, solid once something is, dimmed without a frame once past and fully sent.
-    The plan's panel offers only Open publication."""
+    The unsent plan's panel offers its date controls, Open publication and Delete…."""
     app = ctx.launch("calendar-plans", size=(1100, 1500))
     before = app.json_path.read_bytes()
     palette = Palette.files(app.fixture.glob("art/plan-fixture-*.png"))
@@ -2021,12 +1963,13 @@ def calendar_cards_and_frames(ctx):
 
     img, side, _ = select_card(app, palette, names[1])
     actions = buttons(img, area(side), 40)
-    check(len(actions) == 2, f"the plan's panel should offer only Close and Open publication, got {len(actions)}")
+    check(len(actions) == 5, f"the plan's panel should offer Close, Profile, Save custom, Open publication "
+          f"and Delete…, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
     img.save(ctx.root / "plan-panel.png")
-    app.click(center(actions[-1]))
+    app.click(center(actions[-2]))
     # Dated with complete metadata, the plan lacks nothing: Publish opens.
-    app.look(lambda img: tabs(img)[3][1], "Publish to open from the plan")
+    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from the plan")
     check(app.json_path.read_bytes() == before, "navigating from the plan changed publications.json")
     close_and_wait(app)
     check(app.json_path.read_bytes() == before, "closing the fixture changed publications.json")
@@ -2096,9 +2039,9 @@ def calendar_board_layout_and_badges(ctx):
 
 @story
 def calendar_panel_url_viewer_keyboard_and_jump(ctx):
-    """The read-only panel: the stored URL opens, the preview opens the viewer, Escape closes the
-    viewer before the panel, Tab outlines the first card and Enter opens it, Open publication
-    jumps; publications.json never changes."""
+    """The panel: the stored URL opens, the preview opens the viewer, Escape closes the viewer
+    before the panel, Tab outlines the first card and Enter opens it, Open publication jumps;
+    publications.json never changes."""
     app = ctx.launch("calendar-board", size=(1440, 900))
     before = app.json_path.read_bytes()
     palette = Palette.files(app.fixture.glob("art/board-*.png"))
@@ -2132,10 +2075,104 @@ def calendar_panel_url_viewer_keyboard_and_jump(ctx):
     app.key("Return")
     img, side, _ = app.look(lambda img: preview_in_panel(img, palette, BOARD[0]),
                             "Enter to open the focused card's panel")
-    app.click(center(buttons(img, area(side), 40)[-1]))  # Open publication
+    app.click(center(buttons(img, area(side), 40)[-2]))  # Open publication, before Delete…
     # Complete, dated and pending, the row lacks nothing: Publish opens.
-    app.look(lambda img: tabs(img)[3][1], "Publish to open from the panel")
+    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from the panel")
     check(app.json_path.read_bytes() == before, "the Calendar changed publications.json")
+    close_and_wait(app)
+
+
+def unschedule_four(rows):
+    """Takes the date off the gallery's first four titled pinned rows: platformless, they show
+    in the Unscheduled strip, and pinned, no repack dates them."""
+    for row in [row for row in rows if row.get("scheduleIsManual") and row["title"]][:4]:
+        row.pop("apparitionTimestampIfDifferentThanSubmission")
+
+
+def in_strip(img, palette):
+    """The images in the Unscheduled strip, above the board's first day cell, by name."""
+    days = img.boxes(DAY, board(img), 40, 40)
+    top = min((y for _, y, _, _ in days), default=img.h)
+    return {name: box for name, box in thumbs(img, palette).items() if box[1] + box[3] < top}
+
+
+def strip_card(app, palette, name, gone=()):
+    """Select `name`'s card once it shows in the strip and the cards in `gone` have left it;
+    return the capture, panel and its preview."""
+    app.look(lambda img: name in (shown := in_strip(img, palette)) and not set(gone) & shown.keys(),
+             f"{name}'s card in the strip")
+    return select_card(app, palette, name)
+
+
+@story
+def calendar_panel_custom_profile_refresh_and_persistence(ctx):
+    """In the panels of Unscheduled strip cards: Save custom pins the exact wall time in
+    Europe/Paris; Backspace, the arrows, Space, Tab and Enter typed in the date field leave the
+    panel and the card focus alone; a profile queues the card on that profile's Saturday 09:00;
+    Refresh discards typed input and shows an external edit; Save custom with nothing typed
+    writes nothing; the dates persist across a restart."""
+    app = ctx.launch("gallery")
+    app.edit_rows(unschedule_four)
+    close_and_wait(app)
+    app = ctx.launch("gallery", size=(1100, 1500))
+    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
+    strip = [row for row in app.rows() if "apparitionTimestampIfDifferentThanSubmission" not in row]
+    check(len(strip) == 4, f"{len(strip)} undated gallery rows")
+    names = [row["files"][0]["basename"] for row in strip]
+    navigate(app, "Calendar")
+    # Custom wall time in the configured zone (Europe/Paris).
+    img, side, _ = strip_card(app, palette, names[0])
+    date, time_ = inputs(img, area(side))[:2]
+    type_into(app, date, "2031-02-03")
+    type_into(app, time_, "04:05")
+    controls = buttons(app.shot(), area(side), 40)  # Close, Profile, Save custom, …
+    check(len(controls) >= 3, f"the panel shows {len(controls)} buttons")
+    app.click(center(controls[2]))
+    wanted = int(datetime.datetime(2031, 2, 3, 4, 5, tzinfo=PARIS).timestamp())
+    row = saved(app, strip[0]["uuid"], "custom wall time saved", lambda row: schedule_of(row) == wanted)
+    check(row["scheduleIsManual"], "the custom date is not locked")
+    app.look(lambda img: preview_in_panel(img, palette, names[0]), "the panel after the save")
+    app.last.save(ctx.root / "custom.png")
+    # Keys typed in the date field stay in it: the panel stays and no card gets the focus.
+    img, side, _ = strip_card(app, palette, names[1], gone=names[:1])
+    date = inputs(img, area(side))[0]
+    focus, digest = focus_edge(img), app.digest()
+    app.click((date[0] + 8, date[1] + date[3] // 2))
+    app.key("BackSpace", "Left", "Right", "space", "Tab", "Return")
+    stays(lambda: preview_in_panel(app.shot(), palette, names[1]) and focus_edge(app.last) == focus,
+          "the panel and card focus while typing in the date field")
+    app.last.save(ctx.root / "typed.png")
+    check(app.digest() == digest, "typing in the date field wrote publications.json")
+    # A profile: the named profile's next Saturday 09:00 in Paris, unlocked.
+    img, side, _ = strip_card(app, palette, names[2])
+    choose(app, buttons(img, area(side), 40)[1], 1, 2)
+    row = saved(app, strip[2]["uuid"], "profile saved",
+                lambda row: row.get("scheduleProfile") == "Weekend morning")
+    local = datetime.datetime.fromtimestamp(schedule_of(row), PARIS)
+    check((local.weekday(), local.hour, local.minute) == (5, 9, 0), f"profile scheduled {local}")
+    check(not row["scheduleIsManual"], "the profile left the card locked")
+    # Refresh shows an external edit and discards unsaved custom input.
+    img, side, _ = strip_card(app, palette, names[3], gone=names[2:3])
+    img.save(ctx.root / "profile.png")
+    date = inputs(img, area(side))[0]
+    text = (date[0] + 3, date[1] + 3, date[2] - 6, date[3] - 6)  # inside its focus border
+    pristine = crop(img, text)
+    type_into(app, date, "2032-12-31")
+    app.look(lambda img: crop(img, text) != pristine, "typed custom date")
+    other = next(row for row in app.rows() if row["apparitions"] and not is_delivered(row))
+    shifted = schedule_of(other) + 7 * 86400
+    app.edit_rows(lambda saved: next(r for r in saved if r["uuid"] == other["uuid"]).update(
+        apparitionTimestampIfDifferentThanSubmission=shifted))
+    external = app.digest()
+    press_footer(app, 0)
+    app.look(lambda img: crop(img, text) == pristine, "Refresh to discard the unsaved date")
+    app.click(center(buttons(app.shot(), area(side), 40)[2]))  # Save custom with nothing typed
+    stays(lambda: app.digest() == external, "publications.json after Save custom without input")
+    close_and_wait(app)
+    # Restart: saved dates persist and the external edit is not reverted.
+    app = ctx.launch("gallery")
+    check(schedule_of(app.row(strip[0]["uuid"])) == wanted, "custom date lost on restart")
+    check(schedule_of(app.row(other["uuid"])) == shifted, "external edit lost")
     close_and_wait(app)
 
 
@@ -2612,6 +2649,67 @@ def calendar_drag_cancels(ctx):
 
 
 @story
+def calendar_panel_lock_and_unlock(ctx):
+    """Ticking Lock in an unlocked queue card's panel keeps its date and shows its lock badge;
+    clearing it on the locked queue card returns that card to its queue, at the same place, and
+    its badge goes. No other card changes."""
+    app, palette, _ = drag_fixture(ctx)
+    q1, locked = DRAG["queue-1"], DRAG["locked"]
+    before = by_name(app)
+    for name, lock in ((q1, True), (locked, False)):
+        into_view(app, palette, [name], f"{name}'s card")
+        img, side, _ = select_card(app, palette, name)
+        boxes = checkboxes(img, area(side))
+        check(len(boxes) == 1 and boxes[0][1] != lock, f"{name}'s Lock reads {boxes}")
+        badges = muted(img, thumbs(img, palette)[name])
+        app.click(center(boxes[0][0]))
+        row = saved(app, before[name]["uuid"], f"{name}'s lock set to {lock}",
+                    lambda row: row["scheduleIsManual"] == lock)
+        check(schedule_of(row) == schedule_of(before[name]), f"{name} moved")
+        after = by_name(app)
+        for other in (DRAG[n] for n in ("queue-2", "queue-3", "queue-4")):
+            check(after[other] == before[other], f"{other} changed")
+
+        def reloaded(img, name=name, lock=lock, side=side, badges=badges):
+            shown = thumbs(img, palette).get(name)
+            ticks = checkboxes(img, area(side))
+            count = shown and muted(img, shown)
+            badge = count and (count >= badges * 3 // 2 if lock else count * 3 // 2 <= badges)
+            return badge and len(ticks) == 1 and ticks[0][1] == lock and img
+        app.look(reloaded, f"{name}'s Lock and lock badge after the reload").save(
+            ctx.root / f"{'lock' if lock else 'unlock'}.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_panel_deletes_its_publication(ctx):
+    """Delete… ends an unsent card's panel and asks first, over the Calendar: Cancel writes
+    nothing; Confirm removes only the entry, keeps its artwork and closes the panel."""
+    app, palette, _ = drag_fixture(ctx)
+    name = DRAG["unscheduled"]
+    row = by_name(app)[name]
+    artwork = next(app.fixture.rglob(name))
+    before = app.digest()
+    app.look(lambda img: name in thumbs(img, palette), "the Unscheduled strip's card")
+    for confirm in (False, True):
+        img, side, _ = select_card(app, palette, name)
+        app.click(center(buttons(img, area(side), 40)[-1]))  # Delete…, the panel's last control
+        banner, found = app.look(lambda img: (n := notice(img)) and len(n[1]) == 2 and n,
+                                 "the panel's delete confirmation")
+        app.last.save(ctx.root / f"confirm-{confirm}.png")
+        confirm_button, cancel_button = found
+        app.click(center(confirm_button if confirm else cancel_button))
+        app.look(lambda img: not notice(img), "the confirmation to close")
+        if not confirm:
+            stays(lambda: app.digest() == before, "publications.json after Cancel")
+    wait_until(lambda: all(r["uuid"] != row["uuid"] for r in app.rows()), f"deletion of {name} to persist")
+    check(artwork.exists(), f"deleting the entry removed its artwork {artwork}")
+    app.look(lambda img: not panel(img) and name not in thumbs(img, palette) and img,
+             "the panel to close and the card to leave the strip").save(ctx.root / "deleted.png")
+    close_and_wait(app)
+
+
+@story
 def prompt_search_exact_and_missing_archive(ctx):
     app = ctx.launch("prompt-search", size=(1100, 1150))  # all three cards on screen
     palette = Palette.files(app.fixture.glob("pick/*.png"))
@@ -2725,7 +2823,7 @@ def read_viewer_with_keyboard(app, palette, box, name, root):
 
 @story
 def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
-    """Pick, Schedule and Describe share the viewer and keep their tab and scroll position."""
+    """Pick and Describe share the viewer and keep their tab and scroll position."""
     app = ctx.launch("gallery")
     palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
     app.edit_rows(seed_describe_rows)
@@ -2737,7 +2835,7 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
         region, thumb = list_view(img)
         return tabs(img), (region, thumb), palette.blocks(img, region)
 
-    for tab, close in (("Pick", "click"), ("Schedule", "Escape"), ("Describe", "click"),
+    for tab, close in (("Pick", "click"), ("Pick", "Escape"), ("Describe", "click"),
                        ("Describe", "Escape")):
         navigate(app, tab)
         jump(app, 0.45)
@@ -2787,7 +2885,8 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
     stays(lambda: app.shot().data == image_first, "blank publication viewer remains image-only", 1)
     app.last.save(ctx.root / "viewer-image-only.png")
     app.key("Escape")
-    app.look(lambda img: len(tabs(img)) == 5 and tabs(img)[2][1], "Describe restored from image-only")
+    app.look(lambda img: len(tabs(img)) == len(TABS) and tabs(img)[TABS.index("Describe")][1],
+             "Describe restored from image-only")
     check(app.digest() == digest, "opening and reading changed saved metadata")
     close_and_wait(app)
 
@@ -2802,7 +2901,7 @@ def every_visible_card_loads_its_own_image(ctx):
     search(app, limit_index=2)
     for size in SIZES:
         app.resize(*size)
-        for tab in ("Pick", "Schedule", "Describe", "Publish"):
+        for tab in ("Pick", "Describe", "Publish"):
             navigate(app, tab)
             for fraction in (1.0, 0.45, 0.0, 0.8):
                 what = f"{tab} at {size} {fraction:.0%}"

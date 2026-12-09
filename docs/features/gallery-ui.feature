@@ -35,10 +35,10 @@ Feature: Review artwork in the native gallery
   Rule: Editing and deletion use the same persistent operations as the CLI
 
     Scenario: Confirm deletion after scrolling
-      When the user opens Delete on a Pick, Schedule or Describe tile
-      Then the confirmation stays visible without moving the list
-      And confirming in Pick deletes the unpicked file; in Schedule or Describe it removes only the entry and its unsaved draft
-      And Schedule and Describe list only undelivered publications, so a delivered one has no tile to delete
+      When the user opens Delete on a Pick or Describe tile, or in the Calendar panel
+      Then the confirmation stays visible without moving the list or the board
+      And confirming in Pick deletes the unpicked file; in Describe or the Calendar panel it removes only the entry, its unsaved draft and its unsaved date input, and the artwork returns to Pick
+      And Describe lists only undelivered publications and a delivered publication's panel has no Delete…, so a delivered one cannot be deleted
 
     Scenario: A draft changes while its save is in flight
       When the earlier save completes
@@ -47,10 +47,10 @@ Feature: Review artwork in the native gallery
       And reload shows persisted text wherever no unsaved or in-flight field takes precedence
 
     Scenario: Refresh while a custom date is unsaved
-      Given a row has unsaved custom date input
+      Given a Calendar panel has unsaved custom date input
       When the user refreshes
       Then workflow and history reload from disk, prompt labels resolve against a refreshed archive, and unsaved custom dates are discarded
-      And saving a date also clears that row's custom input
+      And saving a date, by profile, Save custom, Lock, Unlock or a drag, also clears that image's custom input
 
     Scenario: An old response arrives after a reload or publish run
       When a stale reload, calendar, thumbnail or publish reply arrives
@@ -95,17 +95,17 @@ Feature: Review artwork in the native gallery
 
   Rule: Title, description and date are edited freely until the first delivery
 
-    Scenario: Edit in Schedule and Describe
-      Given Schedule and Describe list every publication without a published_or_scheduled apparition
-      When the user saves a date in Schedule or a title or description in Describe, in any order
+    Scenario: Edit in the Calendar panel and Describe
+      Given a publication without a published_or_scheduled apparition
+      When the user saves a date in its Calendar panel or a title or description in Describe, in any order
       Then each save persists on its own and nothing is sent
-      And every Schedule card shows the preset picker, custom date and time, Save Custom, Use suggestion and Delete…
+      And its Calendar panel shows Profile, the custom date and time with Save custom, Lock and Delete…
       And every Describe card shows editable title and description with Generate one, Save draft and Delete…
 
     Scenario: A delivered publication is read-only
       Given a publication with a published_or_scheduled apparition
       When the user views it
-      Then it is listed only in Publish, where its title and date are plain text
+      Then it is listed only in Publish, where its title and date are plain text, and its Calendar panel has no date controls or Delete…
       And any save of its title, description or date is refused as "locked after delivery"
 
     Scenario Outline: Jump from Calendar to what the publication still lacks
@@ -116,9 +116,9 @@ Feature: Review artwork in the native gallery
       Examples:
         | state                                                     | tab      |
         | has a published_or_scheduled apparition                   | Publish  |
-        | has no saved date override                                | Schedule |
-        | is dated but has a blank title or description             | Describe |
+        | has a blank title or description                          | Describe |
         | is dated with a complete title and description            | Publish  |
+        | is undated with a complete title and description          | Publish  |
 
     Scenario: Jump from Calendar to a publication before every platform's start date
       Given a publication that would open in Publish but is dated before both the DeviantArt and SubscribeStar inclusion_start_date
