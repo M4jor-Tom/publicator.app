@@ -24,8 +24,6 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 - Calendar, left out of #42's first slice: a lock toggle on each card, reachable from the keyboard, calling `DateEdit::Lock`/`Unlock` (#51).
 - Calendar, left out of #43's scheduling slice: describe in the side panel with today's draft rules and Generate, move the AI toolbar (source and model pickers, local-install consent, Generate missing, the batch summary) there, show the generation state on the description badge, remove the Describe tab, and make Open publication open only Publish.
 
-- Iced 0.14's tiny-skia renderer damages a vertically centred text, such as a pick list's label, only from its centre down, so after switching cards the Calendar panel's Profile can keep the top half of the previous card's label until that area is redrawn (hover, resize or reload). Fix it upstream, or redraw the panel when the selection changes.
-
 - Describe/Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.
 
 ## Testing
