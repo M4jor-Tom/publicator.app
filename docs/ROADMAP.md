@@ -20,8 +20,7 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 ## Native UI
 
 - Calendar drag, left out of #42's first slice: after a drop, glide each card whose date changed from its old place to its new one in about 300 ms (to or from the list's edge for a week out of view), with `Animation` and `window::frames`.
-- Calendar drag, left out of #42's first slice: scroll the list while a dragged card nears its top or bottom edge, so other weeks can be reached mid-drag.
-- Calendar, left out of #42's first slice: a lock toggle on each card, reachable from the keyboard, calling `DateEdit::Lock`/`Unlock` (#51).
+- Calendar, left out of #51's first slice: unschedule a card by dropping it on the Unscheduled strip (highlighted as a target during a drag of a dated card), on an empty "Unscheduled" drop zone shown during a drag when no publication is undated, or with the panel's Unschedule, through a new shared operation that removes the date and the lock. Open: how an unscheduled row stays out of repack, and which rows the strip lists.
 - Calendar, left out of #43's scheduling slice: describe in the side panel with today's draft rules and Generate, move the AI toolbar (source and model pickers, local-install consent, Generate missing, the batch summary) there, show the generation state on the description badge, remove the Describe tab, and make Open publication open only Publish.
 
 - Describe/Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.

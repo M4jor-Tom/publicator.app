@@ -131,6 +131,24 @@ Feature: Publication calendar, scheduled by dragging cards
     Then an accent outline moves through the Unscheduled strip's cards, then the board's in on-screen order
     And the board's order is days by date, a day's items by time and a slot's cards in place order, never a free placeholder
     And Enter or Space opens the outlined card's panel, unless a panel field has the focus
+    And L, in either case and without Ctrl, Alt or Super, flips the outlined card's lock like its lock toggle
+    And L typed in a panel field, with no outlined card, with the viewer open or on another tab changes nothing
+
+  Scenario: Lock or unlock a card from its lock toggle
+    Given a card on the board or in the Unscheduled strip with nothing sent
+    Then its badge row ends with a lock toggle that reads "lock", like the lock badge, while the date is kept by hand and "unlocked" otherwise
+    And a card with something sent shows the plain lock badge and no toggle
+    When the user clicks the toggle
+    Then the publication keeps its date and is locked, or returns to its profile's queue, as the panel's Lock does
+    And the click neither selects the card nor changes the panel, and a press on the toggle never starts a drag
+    And the reload shows the same state on the toggle and on the panel's Lock, and marks no card as moved
+    And the toggle adds no Tab stop and never widens its card
+
+  Scenario: Refuse a lock change from a card
+    When the user clicks a card's lock toggle, or presses L on the outlined card, and the change is refused
+    Then nothing is written and the status line says why in the panel's words: a save or publish run under way, or "Could not save the date: <reason>" for a held card or a lock without a planned date
+    And L on a card with something sent says "<name> cannot be unlocked: something was sent for it"
+    And unlocking a locked undated card returns it to its profile's queue
 
   Scenario: Drag a card to move it
     Given a card on the board or in the Unscheduled strip with nothing sent and no send in flight or unresolved holding it
@@ -161,6 +179,15 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user presses Escape, or releases it anywhere that accepts no drop
     Then the drag ends without writing anything or marking any card
     And Escape closes neither the panel nor the viewer
+
+  Scenario: Scroll the list while dragging a card near its edge
+    Given a card from the board or the Unscheduled strip is being dragged
+    When the pointer is held within 40 pixels of the list's top or bottom edge, moving or not
+    Then the list scrolls that way at a steady 600 pixels a second
+    And the card's copy stays at the pointer, the spot under the pointer is the one highlighted, and a release drops there
+    And thumbnails of the weeks that scroll into view load as after a wheel scroll
+    And the scrolling stops when the pointer leaves the band, moves off the list or out of the window, at the list's first or last week, and when the drag ends
+    And it writes nothing: after a cancelled drag the list stays where it scrolled to, also when the tab reopens
 
   Scenario: Drop on a slot's card or free place
     Given an upcoming slot
