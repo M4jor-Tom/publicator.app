@@ -1203,7 +1203,7 @@ impl App {
 
     /// A key a widget captured, such as one typed in a panel field, does nothing. Tab and Enter
     /// reach the board even from a focused field, so while the panel has fields they first ask
-    /// whether one has the focus.
+    /// whether one has the focus. L flips the focused card's lock.
     fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::KeyCaptured => Task::none(),
@@ -1228,23 +1228,19 @@ impl App {
                 })
             }
             Message::CalendarKey(message) => self.calendar_card_key(*message),
+            Message::CalendarLockKey => calendar::lock_key(self),
             message => self.calendar_card_key(message),
         }
     }
 
     /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
-    /// focused card's panel, L toggles its lock and Escape closes the panel; during a drag,
-    /// Escape only cancels the drag.
+    /// focused card's panel and Escape closes it; during a drag, Escape only cancels the drag.
     fn calendar_card_key(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PublishKeyboardExit if self.calendar_drag.is_some() => {
                 self.calendar_drag = None;
                 Task::none()
             }
-            Message::CalendarLockKey => match self.calendar_focus.clone() {
-                Some(uuid) => calendar::lock_key(self, uuid),
-                None => Task::none(),
-            },
             Message::PublishKeyboardNext { reverse } => {
                 let cards = calendar::card_order(self, calendar::now());
                 self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);

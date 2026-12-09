@@ -835,10 +835,11 @@ fn autoscroll_step(state: &App) -> Task<Message> {
             x: 0.0,
             y: next - offset,
         };
-        let id = super::Tab::Calendar.scroll_id();
-        iced::widget::operation::scroll_by(id, step).chain(list_metrics().map(|(_, y, _)| {
-            Message::Scrolled(super::Tab::Calendar, scrollable::AbsoluteOffset { x: 0.0, y })
-        }))
+        let stored = list_metrics().map(|(_, y, _)| {
+            let offset = scrollable::AbsoluteOffset { x: 0.0, y };
+            Message::Scrolled(super::Tab::Calendar, offset)
+        });
+        iced::widget::operation::scroll_by(super::Tab::Calendar.scroll_id(), step).chain(stored)
     })
 }
 
@@ -1229,9 +1230,12 @@ fn lock_toggle<'a>(uuid: &str, locked: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// L on the focused card flips its lock as its toggle does; a sent card has none, so the
-/// status line says why.
-pub(super) fn lock_key(state: &mut App, uuid: String) -> Task<Message> {
+/// L flips the focused card's lock as its toggle does; a sent card has none, so the status
+/// line says why. Without a focused card it does nothing.
+pub(super) fn lock_key(state: &mut App) -> Task<Message> {
+    let Some(uuid) = state.calendar_focus.clone() else {
+        return Task::none();
+    };
     let Some(row) = state.publication(&uuid) else {
         return Task::none();
     };
