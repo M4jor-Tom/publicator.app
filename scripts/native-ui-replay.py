@@ -2585,22 +2585,24 @@ def calendar_drag_cascade_glides_into_place(ctx):
     changed = {name for name in DRAG.values() if schedule_of(after[name]) != schedule_of(before[name])}
     shown = []
 
-    def still():  # the markers show, and two captures in a row agree
+    def still():  # the markers show, every card in view has its thumbnail back, two captures agree
         img = app.shot()
         seen = (moved(img, palette), thumbs(img, palette))
         shown[:] = [seen] + shown[:1]
-        return seen[0] and {q1, q2, q3, q4, locked} <= seen[1].keys() and shown[1:] == [seen] and img
+        return (seen[0] and {q1, q2, q3, q4, locked} <= seen[1].keys() and not loading(img, palette)
+                and shown[1:] == [seen] and img)
 
     img = wait_until(still, "the still after the glide")
     marked, found = moved(img, palette), thumbs(img, palette)
     check(marked == changed & found.keys() and {q2, q3, q4} <= marked,
           f"outlined {sorted(marked)}, but the stored dates of {sorted(changed)} changed")
-    for rgb, name in palette.name.items():
-        count = len(img.boxes(rgb, None, 20, 20))
+    for rgb, name in palette.name.items():  # counted as `thumbs` finds them: a card cut by the
+        count = len(img.boxes(rgb, None, 6, 6))  # list's edge shows a sliver of its image
         check(count <= 1 and (count or name not in found), f"{name} shows {count} times")
     local = lambda name: datetime.datetime.fromtimestamp(schedule_of(after[name]), KIRITIMATI).date()
-    top = list_view(img)[0][1]
-    dated = [name for name, box in found.items() if box[1] >= top]  # the strip is above the list
+    _, top, _, bottom = list_view(img)[0]
+    # Wholly in the list: the strip is above it, and an edge cuts a card's day cell short.
+    dated = [name for name, box in found.items() if top < box[1] and box[1] + box[3] < bottom]
     for a, b in ((a, b) for i, a in enumerate(dated) for b in dated[i + 1:]):
         check((day_cell(img, found[a]) == day_cell(img, found[b])) == (local(a) == local(b)),
               f"{a} and {b} share a day cell unlike their days {local(a)} and {local(b)}")
