@@ -625,10 +625,14 @@ def clear(img, box, color):
 
 
 def gutters(img, region):
-    """The gaps right of cards with a neighbour in their row, inset from anti-aliased edges."""
+    """The gaps right of cards with a neighbour in their row, inset from anti-aliased edges. A
+    gap a card would fit in holds one `cards()` does not list, such as one still loading in a
+    row scrolled partly out, which shows only its bottom edge: it is two gutters and a card,
+    not a gutter."""
     listed = cards(img, region)
     return [(a[0] + a[2] + 2, a[1], b[0] - a[0] - a[2] - 4, a[3])
-            for a, b in zip(listed, listed[1:]) if abs(a[1] - b[1]) <= 2]
+            for a, b in zip(listed, listed[1:])
+            if abs(a[1] - b[1]) <= 2 and b[0] - a[0] - a[2] < min(a[2], b[2])]
 
 
 def notice(img, region=None):
