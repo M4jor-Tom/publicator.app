@@ -2390,6 +2390,20 @@ def over(img, point):
     return bool(img.boxes(DROP_OVER, (x - 70, y - 90, x + 70, y + 90), 6, 6))
 
 
+def settled_card(app, color):
+    """The centre of the board's card thumbnail of `color`, once two captures half a second apart
+    agree on it."""
+    seen = []
+
+    def settled():
+        time.sleep(0.5)
+        img = app.shot()
+        boxes = img.boxes(color, board(img), 6, 6)
+        seen[:] = [boxes and center(max(boxes, key=lambda box: box[2] * box[3]))] + seen[:1]
+        return seen[0] and seen[1:] == seen[:1] and seen[0]
+    return wait_until(settled, "the dragged card to stay put")
+
+
 def drag(app, start, end, color, onto=True, release=True):
     """Drag on the app window from `start` to `end`: mouse down, stepped moves with short
     pauses, then mouse up. Iced applies a batch of input at once, so each phase first waits for
@@ -2398,6 +2412,12 @@ def drag(app, start, end, color, onto=True, release=True):
     def move(point):
         app.x("mousemove", "--window", app.wid, *point)
 
+    # A board that settles after the capture `start` came from (a late wheel step, a row above
+    # growing as its thumbnails load) moves the card: follow it, and a target on the board too.
+    now = settled_card(app, color)
+    if now != start:
+        shift = (now[0] - start[0], now[1] - start[1])
+        start, end = now, ((end[0] + shift[0], end[1] + shift[1]) if onto else end)
     path = [(start[0] + (end[0] - start[0]) * step // 8, start[1] + (end[1] - start[1]) * step // 8)
             for step in range(1, 9)]
     # The first move starts the drag; the copy shows from a later one, so nudge until it does.
@@ -2451,7 +2471,8 @@ def into_view(app, palette, names, what):
     """Like `reveal`, but a mouse wheel step scrolls as far whatever the scrollbar thumb's size,
     where a rail click lands on the large thumb of a list barely two views long. A drag starts
     from what the capture shows, so the images must also stay put for two captures in a row,
-    each after a pointer nudge: a wheel scroll can stall until the next input event."""
+    each after a pointer nudge: a wheel scroll can stall until the next input event, and every
+    card in view must show its thumbnail."""
     jump(app, 1.0)
     region, thumb = list_view(app.shot())
     nudges = [(region[0] + 30, (region[1] + region[3]) // 2), (region[0] + 31, (region[1] + region[3]) // 2)]
@@ -2462,7 +2483,8 @@ def into_view(app, palette, names, what):
         app.x("mousemove", "--window", app.wid, *nudges[0])
         time.sleep(0.3)
         img = app.shot()
-        boxes = whole(img, palette, names)
+        # A card still loading its thumbnail grows when it loads, shifting the cards below it.
+        boxes = not loading(img, palette) and whole(img, palette, names)
         shown[:] = [boxes] + shown[:1]
         return boxes and shown[1:] == [boxes] and img
 
@@ -2539,6 +2561,52 @@ def calendar_drag_cascade_keeps_the_locked_card(ctx):
     img = outlined_moves(app, palette, [q4, q2, q3], [q1, locked], "the moved cards outlined")
     check(header_status(img) != status, "the header shows no move summary")
     img.save(ctx.root / "cascade.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_drag_cascade_glides_into_place(ctx):
+    """The cascade's moved cards glide into place: once the store is written, the still after
+    the glide shows the moved outline on exactly the cards whose stored date changed, each
+    image once (no copy left over), and cards on one local day in one day cell, others apart."""
+    app, palette, colors = drag_fixture(ctx)
+    q1, q2, q3, q4, locked = (DRAG[n] for n in ("queue-1", "queue-2", "queue-3", "queue-4", "locked"))
+    before = by_name(app)
+    img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
+    found = thumbs(img, palette)
+    drag(app, center(found[q4]), center(found[q1]), colors[q4])
+    saved(app, before[q4]["uuid"], "queue-4 saved in queue-1's place",
+          lambda row: schedule_of(row) == schedule_of(before[q1]))
+    after = by_name(app)
+    for name, place in ((q2, locked), (q3, q4)):
+        check(schedule_of(after[name]) == schedule_of(before[place]), f"{name} is not where {place} was")
+    for name in (q1, locked):
+        check(after[name] == before[name], f"{name} changed")
+    changed = {name for name in DRAG.values() if schedule_of(after[name]) != schedule_of(before[name])}
+    shown = []
+
+    def still():  # the markers show, every card in view has its thumbnail back, two captures agree
+        img = app.shot()
+        seen = (moved(img, palette), thumbs(img, palette))
+        shown[:] = [seen] + shown[:1]
+        return (seen[0] and {q1, q2, q3, q4, locked} <= seen[1].keys() and not loading(img, palette)
+                and shown[1:] == [seen] and img)
+
+    img = wait_until(still, "the still after the glide")
+    marked, found = moved(img, palette), thumbs(img, palette)
+    check(marked == changed & found.keys() and {q2, q3, q4} <= marked,
+          f"outlined {sorted(marked)}, but the stored dates of {sorted(changed)} changed")
+    for rgb, name in palette.name.items():  # counted as `thumbs` finds them: a card cut by the
+        count = len(img.boxes(rgb, None, 6, 6))  # list's edge shows a sliver of its image
+        check(count <= 1 and (count or name not in found), f"{name} shows {count} times")
+    local = lambda name: datetime.datetime.fromtimestamp(schedule_of(after[name]), KIRITIMATI).date()
+    _, top, _, bottom = list_view(img)[0]
+    # Wholly in the list: the strip is above it, and an edge cuts a card's day cell short.
+    dated = [name for name, box in found.items() if top < box[1] and box[1] + box[3] < bottom]
+    for a, b in ((a, b) for i, a in enumerate(dated) for b in dated[i + 1:]):
+        check((day_cell(img, found[a]) == day_cell(img, found[b])) == (local(a) == local(b)),
+              f"{a} and {b} share a day cell unlike their days {local(a)} and {local(b)}")
+    img.save(ctx.root / "glided.png")
     close_and_wait(app)
 
 
@@ -2745,11 +2813,14 @@ def lock_toggle(img, thumb):
     return box, not tan
 
 
-def loading(img):
+def loading(img, palette=None):
     """Whether a Calendar card in view still shows "Loading preview…": its text, unlike a
     thumbnail, leaves the card's own background 60 px tall or more (as "Artwork unavailable"
-    does, which the `calendar-drag` fixture never shows)."""
-    return any(box[3] >= 60 for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
+    does, which the `calendar-drag` fixture never shows). Given the `palette`, a background
+    around a thumbnail, as an unframed card's is, does not count."""
+    shown = thumbs(img, palette).values() if palette else ()
+    return any(box[3] >= 60 and not any(within(thumb, area(box)) for thumb in shown)
+               for color in (CARD, CARD_HOVER) for box in img.boxes(color, board(img), 60, 60))
 
 
 def reads(app, palette, name, lock, what):

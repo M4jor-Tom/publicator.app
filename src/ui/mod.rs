@@ -434,6 +434,10 @@ pub enum Message {
     CalendarDrop,
     /// A dropped move's reply: whether it reset DeviantArt options, or why it was refused.
     CalendarMoved(Result<bool, String>),
+    /// While Calendar cards glide, a redraw at this instant.
+    CalendarFrame(iced::time::Instant),
+    /// Where the Calendar list and cards are drawn: at a drop (`true`), or on a glide's frame.
+    CalendarDrawn(calendar::Drawn, bool),
     /// Show or hide a Pick card's prompt text (collapsed by default).
     TogglePickPrompt(PathBuf),
     UrlOpened {
@@ -549,6 +553,8 @@ pub struct App {
     calendar_move: Option<calendar::Move>,
     /// Per uuid the last move placed differently: the caption naming where it was.
     calendar_moved: HashMap<String, String>,
+    /// The cards the last move placed differently, gliding to their new place.
+    calendar_glide: Option<calendar::Glide>,
     /// The data directory's basename index, walked at most once per load (`artwork_index`).
     artwork_index: Arc<OnceLock<Result<BasenameIndex, String>>>,
     url_opener: fn(&str) -> Result<(), String>,
@@ -656,6 +662,7 @@ impl App {
             calendar_drag: None,
             calendar_move: None,
             calendar_moved: HashMap::new(),
+            calendar_glide: None,
             artwork_index: Default::default(),
             url_opener,
         };
@@ -1027,7 +1034,9 @@ impl App {
             | Message::CalendarAtEdge(..)
             | Message::CalendarAutoscroll
             | Message::CalendarDrop
-            | Message::CalendarMoved(..) => self.update_schedule(message),
+            | Message::CalendarMoved(..)
+            | Message::CalendarFrame(..)
+            | Message::CalendarDrawn(..) => self.update_schedule(message),
             Message::AskDeletePublication(..)
             | Message::ConfirmDeletePublication
             | Message::CancelDeletePublication
@@ -1172,7 +1181,10 @@ impl App {
                 return self.close_now();
             }
             Message::KeepEditing => self.pending_close = false,
-            Message::Refresh => return self.refresh(),
+            Message::Refresh => {
+                calendar::end_glide(self);
+                return self.refresh();
+            }
             Message::RetrySave => return self.save_next_dirty(),
             Message::Tick => return self.autosave_due(),
             _ => unreachable!("message routed to navigation handler"),
@@ -1702,7 +1714,9 @@ impl App {
             | Message::CalendarAtEdge(..)
             | Message::CalendarAutoscroll
             | Message::CalendarDrop
-            | Message::CalendarMoved(..)) => return calendar::update_drag(self, message),
+            | Message::CalendarMoved(..)
+            | Message::CalendarFrame(..)
+            | Message::CalendarDrawn(..)) => return calendar::update_drag(self, message),
             _ => unreachable!("message routed to schedule handler"),
         }
         Task::none()
@@ -2489,6 +2503,7 @@ impl App {
     }
 
     fn activate_tab(&mut self, tab: Tab, reveal: Option<String>) -> Task<Message> {
+        calendar::end_glide(self);
         if tab != Tab::Publish {
             self.publish_keyboard_mode = false;
             self.publish_keyboard_focus = None;
@@ -3126,6 +3141,7 @@ impl App {
                 Subscription::none()
             },
             calendar::drag_subscription(self),
+            calendar::glide_subscription(self),
         ])
     }
 
@@ -3203,6 +3219,7 @@ impl App {
             .map(|(path, description)| style::art_viewer(path, description.as_deref()));
         // A dragged Calendar card's copy follows the pointer in window coordinates.
         iced::widget::stack![floating(page, viewer)]
+            .push(calendar::glide_copies(self))
             .push(calendar::drag_copy(self))
             .into()
     }
@@ -5468,6 +5485,7 @@ done
         let refreshed = app.load_generation;
         dispatch(&mut app, task).await;
         assert!(!app.busy && app.calendar_moved.is_empty() && app.calendar_move.is_none());
+        assert!(app.calendar_glide.is_none(), "nothing glides");
         assert_eq!(app.load_generation, refreshed + 1, "the reply reloads");
         let shown = &app.publication(&uuid(2)).unwrap();
         assert_eq!(
@@ -5480,9 +5498,19 @@ done
         );
     }
 
+    /// Sends the frame that ends the glide, 300 ms after its start.
+    async fn end_glide(app: &mut App) {
+        let start = app.calendar_glide.as_ref().expect("a glide").at;
+        send(
+            app,
+            Message::CalendarFrame(start + Duration::from_millis(300)),
+        )
+        .await;
+    }
+
     /// The reload after a move marks every card it placed differently, a strip row's "from
-    /// Unscheduled" included, and sums the move up. Selecting keeps the markers; another
-    /// reload or the next drop clears them.
+    /// Unscheduled" included, once they glide into place, and sums the move up. Selecting keeps
+    /// the markers; another reload or the next drop clears them.
     #[tokio::test(flavor = "current_thread")]
     async fn calendar_move_markers_last_until_the_next_reload_or_drop() {
         let root = tempfile::tempdir().unwrap();
@@ -5495,6 +5523,7 @@ done
         let mut app = drag_app(root.path(), &rows).await;
         let task = drop_on(&mut app, 3, free(tue[2], "tue"));
         dispatch(&mut app, task).await;
+        end_glide(&mut app).await;
         let marked = HashMap::from([(uuid(3), "from Unscheduled".to_owned())]);
         assert_eq!(app.calendar_moved, marked);
         let to = day_of(tue[2], "%a %-d %b");
@@ -5506,6 +5535,7 @@ done
 
         let task = drop_on(&mut app, 1, free(thu[1], "thu"));
         dispatch(&mut app, task).await;
+        end_glide(&mut app).await;
         let from = |at| format!("from {}", day_of(at, "%a %-d"));
         let marked = HashMap::from([(uuid(1), from(tue[0])), (uuid(2), from(tue[1]))]);
         assert_eq!(app.calendar_moved, marked);
@@ -5522,6 +5552,111 @@ done
 
         let _next = drop_on(&mut app, 2, free(tue[3], "tue"));
         assert!(app.calendar_moved.is_empty(), "the next drop clears them");
+    }
+
+    /// The two-card cascade the markers test makes: First dropped on Thursday's second slot,
+    /// which moves Second up into First's place. Returns the markers it gives.
+    async fn cascade(app: &mut App) -> HashMap<String, String> {
+        let [tue, thu] = drag_slots();
+        let task = drop_on(app, 1, free(thu[1], "thu"));
+        dispatch(app, task).await;
+        let from = |at| format!("from {}", day_of(at, "%a %-d"));
+        HashMap::from([(uuid(1), from(tue[0])), (uuid(2), from(tue[1]))])
+    }
+
+    /// When a move's reload lands, exactly the cards it placed differently glide for 300 ms
+    /// with no markers, while the status line already sums the move up. The frame at 300 ms
+    /// ends the glide and shows the markers; the glide writes nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_move_glides_its_moved_cards_then_marks_them() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let mut locked = drag_row(3, "Locked", "tue", Some(tue[5]));
+        locked["scheduleIsManual"] = true.into();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+            locked,
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let marked = cascade(&mut app).await;
+        let json = app.application.store().paths().json.clone();
+        let stored = std::fs::read(&json).unwrap();
+        let glide = app.calendar_glide.as_ref().expect("a glide");
+        assert_eq!(glide.markers, marked, "exactly the moved cards glide");
+        assert!(app.calendar_moved.is_empty(), "no marker while they glide");
+        assert!(app.status_message().unwrap().starts_with("First moved to"));
+        let start = glide.at;
+        send(
+            &mut app,
+            Message::CalendarFrame(start + Duration::from_millis(150)),
+        )
+        .await;
+        assert!(app.calendar_glide.is_some(), "still gliding at 150 ms");
+        assert!(app.calendar_moved.is_empty());
+        send(
+            &mut app,
+            Message::CalendarFrame(start + Duration::from_millis(300)),
+        )
+        .await;
+        assert!(
+            app.calendar_glide.is_none(),
+            "ended at 300 ms: no more frames"
+        );
+        assert_eq!(app.calendar_moved, marked);
+        assert_eq!(
+            std::fs::read(&json).unwrap(),
+            stored,
+            "the glide writes nothing"
+        );
+    }
+
+    /// A drop, a Refresh or a tab change ends a glide at once with its markers. A drop that
+    /// moves a card then clears them, as does the Refresh's reload; a tab change keeps them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_calendar_glide_ends_at_a_drop_a_refresh_or_a_tab_change() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        cascade(&mut app).await;
+        let next = drop_on(&mut app, 2, free(tue[3], "tue"));
+        assert!(app.calendar_glide.is_none(), "a drop ends the glide");
+        assert!(
+            app.calendar_moved.is_empty(),
+            "and the move clears the markers"
+        );
+
+        dispatch(&mut app, next).await;
+        let marked = app
+            .calendar_glide
+            .as_ref()
+            .expect("a glide")
+            .markers
+            .clone();
+        let refresh = app.update(Message::Refresh);
+        assert!(app.calendar_glide.is_none(), "Refresh ends the glide");
+        assert_eq!(app.calendar_moved, marked);
+        dispatch(&mut app, refresh).await;
+        assert!(
+            app.calendar_moved.is_empty(),
+            "its reload clears the markers"
+        );
+
+        let task = drop_on(&mut app, 1, free(tue[4], "tue"));
+        dispatch(&mut app, task).await;
+        let marked = app
+            .calendar_glide
+            .as_ref()
+            .expect("a glide")
+            .markers
+            .clone();
+        send(&mut app, Message::Navigate(Tab::Describe)).await;
+        assert!(app.calendar_glide.is_none(), "a tab change ends the glide");
+        assert_eq!(app.calendar_moved, marked, "and keeps the markers");
     }
 
     /// A move the operation refuses leaves the store as it was, marks nothing and says why.
@@ -5548,6 +5683,7 @@ done
         let after = std::fs::read(&app.application.store().paths().json).unwrap();
         assert_eq!(before, after);
         assert!(app.calendar_moved.is_empty() && !app.busy);
+        assert!(app.calendar_glide.is_none(), "nothing glides");
         let status = app.status_message().unwrap();
         assert!(
             status.starts_with("Could not move Late: ") && status.contains("into the past"),
