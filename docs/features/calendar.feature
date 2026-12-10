@@ -100,8 +100,8 @@ Feature: Publication calendar, scheduled by dragging cards
 
   Scenario: Refuse a date save from the panel
     Given the panel of a publication with nothing sent
-    When a save or a publish run is under way and the user chooses a profile, presses Save custom or changes Lock
-    Then nothing is written and the status line says "Wait for the current save to finish before moving a card" or "Publishing is active; move cards after it finishes"
+    When a save, a generation or a publish run is under way and the user chooses a profile, presses Save custom or changes Lock
+    Then nothing is written and the status line says "Wait for the current save to finish before moving a card", "Wait for generation to finish before moving a card" or "Publishing is active; move cards after it finishes"
     When the save itself is refused, like Lock on a publication without a planned date
     Then the store is unchanged, Profile and Lock show the stored state, and the status line reads "Could not save the date: <reason>"
 
@@ -226,10 +226,10 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user moves it past the drag threshold
     Then no drag starts and the status line says why, like "Sea cannot move: something was sent for it"
 
-  Scenario: Refuse to drag while saving or publishing
-    Given a save or a publish run is under way
+  Scenario: Refuse to drag while saving, generating or publishing
+    Given a save, a generation (one image or a batch) or a publish run is under way
     When the user moves a card past the drag threshold
-    Then no drag starts and the status line says "Wait for the current save to finish before moving a card" or "Publishing is active; move cards after it finishes"
+    Then no drag starts and the status line says "Wait for the current save to finish before moving a card", "Wait for generation to finish before moving a card" or "Publishing is active; move cards after it finishes"
     And when one starts during a drag, the drop is cancelled with the same message
 
   Scenario: Cancel a drag

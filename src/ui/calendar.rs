@@ -690,11 +690,17 @@ pub(super) fn mark_moved(state: &mut App) {
 }
 
 const WAIT_FOR_SAVE: &str = "Wait for the current save to finish before moving a card";
+const WAIT_FOR_GENERATION: &str = "Wait for generation to finish before moving a card";
 const WAIT_FOR_PUBLISH: &str = "Publishing is active; move cards after it finishes";
 
-/// Why no card can move, and no panel control save a date, now.
+/// Why no card can move, and no panel control save a date, now. A running generation, which
+/// also holds `busy`, is named as such: no save is under way then.
 pub(super) fn moves_blocked(state: &App) -> Option<&'static str> {
-    if state.busy {
+    let generating = matches!(state.batch, Some(super::BatchProgress::Running { .. }))
+        || state.generation_states.values().any(GenerationState::busy);
+    if state.busy && generating {
+        Some(WAIT_FOR_GENERATION)
+    } else if state.busy {
         Some(WAIT_FOR_SAVE)
     } else if state.publish_active {
         Some(WAIT_FOR_PUBLISH)

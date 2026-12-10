@@ -6036,6 +6036,53 @@ done
         );
     }
 
+    /// While a generation runs, single or batch, a drag and the panel's date controls are
+    /// refused naming the generation, not a save; a real save keeps its own wording.
+    #[test]
+    fn a_calendar_move_during_a_generation_says_to_wait_for_it() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png"), calendar_row(2, "b.png")]);
+        app.active_tab = Tab::Calendar;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        let generation = "Wait for generation to finish before moving a card";
+        let save = "Wait for the current save to finish before moving a card";
+        let running = BatchProgress::Running {
+            ids: vec![uuid(2)],
+            active: None,
+            done: 0,
+            failed: 0,
+        };
+        // Generate on card 2 only, then a batch still preparing, with no card queued yet.
+        for batched in [false, true] {
+            app.busy = true;
+            app.generation_states.clear();
+            app.batch = batched.then(|| running.clone());
+            if !batched {
+                app.generation_states
+                    .insert(uuid(2), GenerationState::Generating);
+            }
+            for message in [
+                Message::CalendarGrab(uuid(1)),
+                Message::SetLock {
+                    uuid: uuid(1),
+                    locked: true,
+                },
+            ] {
+                app.result = None;
+                let task = app.update(message);
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert!(app.calendar_drag.is_none());
+                assert_eq!(app.status_message(), Some(generation));
+            }
+        }
+        (app.batch, app.busy) = (None, true);
+        app.generation_states.clear();
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert_eq!(app.status_message(), Some(save), "a save keeps its wording");
+        let after = std::fs::read(&app.application.store().paths().json).unwrap();
+        assert_eq!(before, after);
+    }
+
     /// Delete… asks first: Cancel writes nothing, a queued generation refuses, and Confirm
     /// removes the entry and its unsaved input; the panel closes and the artwork stays.
     #[tokio::test(flavor = "current_thread")]
