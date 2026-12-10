@@ -2877,7 +2877,7 @@ def prompt_search_exact_and_missing_archive(ctx):
 
 @story
 def reopen_keeps_saved_edits(ctx):
-    app = ctx.launch("mixed")
+    app = ctx.launch("mixed", size=(1100, 1500))  # the whole panel, date inputs included
     palette = Palette.files(app.fixture.glob("art/*.png"))
     row = next(r for r in app.rows() if not is_delivered(r) and not r["apparitions"])
     uuid_, target = row["uuid"], row["files"][0]["basename"]
