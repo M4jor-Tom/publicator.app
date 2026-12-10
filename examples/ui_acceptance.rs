@@ -338,8 +338,7 @@ fn gallery_fixture(dir: &Path) -> (Vec<Value>, Config) {
         manifest.push(json!({"basename": name, "rgb": color}));
     }
     let mut rows = Vec::new();
-    // Rows awaiting metadata come first, so Describe opens on them; Schedule and Describe list
-    // every undelivered row.
+    // Rows awaiting metadata come first; the Calendar shows every undelivered row.
     for (kind, count) in [
         ("undescribed", GALLERY_CARDS),
         ("suggested", 12),

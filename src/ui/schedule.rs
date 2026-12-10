@@ -99,7 +99,7 @@ pub(super) fn delete_task(app: &mut App) -> Task<Message> {
     )
 }
 
-/// The confirmation for a Delete…, floating over the Calendar and the Describe list.
+/// The confirmation for a Delete…, floating over the Calendar.
 pub(super) fn delete_banner(state: &App) -> Option<Element<'_, Message>> {
     let uuid = state.pending_publication_delete.as_deref()?;
     let title = state

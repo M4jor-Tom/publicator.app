@@ -12,7 +12,7 @@ use crate::{
     application::{Application as CoreApplication, BatchEvent},
     images::{BasenameIndex, Candidate},
     metadata::{GenerationRequest, LocalStatus, ModelOption, Source, VISION_MODELS},
-    model::{has_delivery_success, metadata_complete},
+    model::has_delivery_success,
     prompts::{PromptArchive, PromptMatch, SearchMatches},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{
@@ -38,17 +38,15 @@ use drafts::{Draft, Field, SentDraft};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Tab {
     Pick,
-    Describe,
-    Publish,
     Calendar,
+    Publish,
 }
 
 impl Tab {
-    const ALL: [(Self, &'static str); 4] = [
+    const ALL: [(Self, &'static str); 3] = [
         (Self::Pick, "Pick"),
-        (Self::Describe, "Describe"),
-        (Self::Publish, "Publish"),
         (Self::Calendar, "Calendar"),
+        (Self::Publish, "Publish"),
     ];
 
     /// The tab's list widget id: its unique label.
@@ -194,7 +192,7 @@ impl From<Vec<Value>> for Loaded {
     }
 }
 
-/// A Describe card's place in the latest generation run that covered it.
+/// A publication's place in the latest generation run that covered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationState {
     Queued,
@@ -209,7 +207,7 @@ impl GenerationState {
     }
 }
 
-/// The marked batch behind the summary line under "Generate marked".
+/// The marked batch behind the summary line under "Generate missing (N)".
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BatchProgress {
     Running {
@@ -293,7 +291,6 @@ pub enum Message {
     CloseViewer,
     ViewerWheel,
     ViewerKey(Named, Modifiers, f32),
-    ToggleDescriptionEditor(String),
     Pick(Candidate),
     PickFinished(Result<(), String>),
     AskDelete(Candidate),
@@ -334,7 +331,6 @@ pub enum Message {
     CancelLocalInstall,
     SelectSource(Source),
     SelectModel(ModelOption),
-    SelectDescribeLayout(describe::DescribeLayout),
     GenerationProgress(BatchEvent),
     GenerationFinished {
         uuid: Option<String>,
@@ -498,7 +494,6 @@ pub struct App {
     /// Preview keys (candidate paths, row UUIDs) whose placeholder is on screen.
     shown_previews: HashSet<String>,
     description_editors: HashMap<String, iced::widget::text_editor::Content>,
-    expanded_description: Option<String>,
 
     pending_delete: Option<Candidate>,
     pending_publication_delete: Option<String>,
@@ -506,7 +501,6 @@ pub struct App {
     custom_dates: HashMap<String, (String, String)>,
     source: Source,
     model: ModelOption,
-    describe_layout: describe::DescribeLayout,
     window_width: f32,
     generation_states: HashMap<String, GenerationState>,
     batch: Option<BatchProgress>,
@@ -616,14 +610,12 @@ impl App {
             viewer: None,
             shown_previews: HashSet::new(),
             description_editors: HashMap::new(),
-            expanded_description: None,
             pending_delete: None,
             pending_publication_delete: None,
             scroll_offsets: HashMap::new(),
             custom_dates: HashMap::new(),
             source: Source::OpenRouter,
             model,
-            describe_layout: describe::DescribeLayout::default(),
             window_width: WINDOW_WIDTH,
             generation_states: HashMap::new(),
             batch: None,
@@ -692,16 +684,6 @@ impl App {
     }
     pub fn current_tab(&self) -> Tab {
         self.active_tab
-    }
-    pub fn describe_layout(&self) -> describe::DescribeLayout {
-        self.describe_layout
-    }
-    /// The current batch's cards, listed first in Describe.
-    fn batch_ids(&self) -> &[String] {
-        match &self.batch {
-            Some(BatchProgress::Running { ids, .. } | BatchProgress::Finished { ids, .. }) => ids,
-            _ => &[],
-        }
     }
     pub fn local_fit_status(&self) -> Option<&LocalStatus> {
         self.local_fit.as_ref()
@@ -943,7 +925,6 @@ impl App {
             | Message::CalendarLockKey => self.update_keyboard(message),
             Message::SelectSource(..)
             | Message::SelectModel(..)
-            | Message::SelectDescribeLayout(..)
             | Message::ConfirmLocalInstall
             | Message::CancelLocalInstall
             | Message::LocalFitFinished { .. }
@@ -962,9 +943,7 @@ impl App {
             | Message::CloseCancelPublish
             | Message::CloseWait
             | Message::PublishFinished(..) => self.update_selection(message),
-            Message::Scrolled(..)
-            | Message::WindowResized(..)
-            | Message::ToggleDescriptionEditor(..) => {
+            Message::Scrolled(..) | Message::WindowResized(..) => {
                 self.update_viewport(message);
                 Task::none()
             }
@@ -978,10 +957,6 @@ impl App {
                 self.scroll_offsets.insert(tab, offset);
             }
             Message::WindowResized(width) => self.window_width = width,
-            Message::ToggleDescriptionEditor(uuid) => {
-                self.expanded_description =
-                    (self.expanded_description.as_ref() != Some(&uuid)).then_some(uuid);
-            }
             _ => unreachable!("message routed to viewport handler"),
         }
     }
@@ -1064,7 +1039,6 @@ impl App {
             | Message::CalendarLockKey
             | Message::SelectSource(..)
             | Message::SelectModel(..)
-            | Message::SelectDescribeLayout(..)
             | Message::ConfirmLocalInstall
             | Message::CancelLocalInstall
             | Message::LocalFitFinished { .. }
@@ -1073,7 +1047,6 @@ impl App {
             | Message::SaveDraft(..)
             | Message::GenerateOne(..)
             | Message::GenerateMarked
-            | Message::ToggleDescriptionEditor(..)
             | Message::DescriptionAction { .. }
             | Message::Edited { .. }
             | Message::SaveFinished { .. }
@@ -1305,7 +1278,6 @@ impl App {
         match message {
             Message::SelectSource(source) => return self.select_source(source),
             Message::SelectModel(model) => return self.select_model(model),
-            Message::SelectDescribeLayout(layout) => self.describe_layout = layout,
             Message::ConfirmLocalInstall => return self.on_confirm_local_install(),
             Message::CancelLocalInstall => {
                 self.pending_local_consent = None;
@@ -2556,17 +2528,7 @@ impl App {
             self.result = Some(format!("Publication not found: {uuid}"));
             return Task::none();
         };
-        // Describe while the title or description is blank; delivered rows are read-only there.
-        let target = if has_delivery_success(row) {
-            Tab::Publish
-        } else if !metadata_complete(row) {
-            Tab::Describe
-        } else {
-            Tab::Publish
-        };
-        if target == Tab::Publish
-            && !workflow::listed_in_publish(self.application.store().config(), row)
-        {
+        if !workflow::listed_in_publish(self.application.store().config(), row) {
             self.result = Some(format!(
                 "Not listed in Publish: {uuid} is dated before every platform's start date"
             ));
@@ -2574,15 +2536,15 @@ impl App {
         }
         self.pending_jump = Some(uuid.clone());
         if self.any_dirty() {
-            self.pending_navigation = Some(target);
+            self.pending_navigation = Some(Tab::Publish);
             return self.save_next_dirty();
         }
         if self.publish_options.values().any(|options| options.dirty) {
-            self.pending_navigation = Some(target);
+            self.pending_navigation = Some(Tab::Publish);
             return self.save_next_options();
         }
         self.pending_jump = None;
-        self.activate_tab(target, Some(uuid))
+        self.activate_tab(Tab::Publish, Some(uuid))
     }
 
     fn change_platform_selection(
@@ -3161,7 +3123,6 @@ impl App {
     fn tab_count(&self, rows: &[Value], tab: Tab) -> Option<usize> {
         match tab {
             Tab::Pick => Some(self.candidates.len()),
-            Tab::Describe => Some(describe::ordered_rows(rows, &[], None).len()),
             Tab::Publish => {
                 Some(publish::ordered_rows(rows, self.application.store().config(), None).len())
             }
@@ -3190,7 +3151,6 @@ impl App {
         }
         let mut content = column![match self.active_tab {
             Tab::Pick => pick::view(self),
-            Tab::Describe => describe::view(self),
             Tab::Publish => publish::view(self),
             Tab::Calendar => calendar::view(self),
         }]
@@ -3585,9 +3545,18 @@ mod tests {
     }
 
     #[test]
+    fn tabs_read_pick_calendar_publish_and_scroll_by_their_labels() {
+        let labels = Tab::ALL.map(|(_, label)| label);
+        assert_eq!(labels, ["Pick", "Calendar", "Publish"]);
+        for (tab, label) in Tab::ALL {
+            assert_eq!(tab.scroll_id(), label);
+        }
+    }
+
+    #[test]
     fn viewer_opens_and_closes_on_the_same_tab() {
         let (mut app, _root) = app();
-        app.active_tab = Tab::Describe;
+        app.active_tab = Tab::Publish;
         let _ = app.update(Message::OpenViewer {
             path: PathBuf::from("/art/a.png"),
             publication: None,
@@ -3595,7 +3564,7 @@ mod tests {
         assert_eq!(app.viewer, Some((PathBuf::from("/art/a.png"), None)));
         let _ = app.update(Message::CloseViewer);
         assert!(app.viewer.is_none());
-        assert_eq!(app.active_tab, Tab::Describe);
+        assert_eq!(app.active_tab, Tab::Publish);
     }
 
     #[test]
@@ -3954,7 +3923,7 @@ mod tests {
     fn phase_switch_waits_for_successful_flush() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Describe));
+        let _task = app.update(Message::Navigate(Tab::Publish));
         assert_eq!(app.active_tab, Tab::Pick);
         assert!(app.busy);
         let _task = app.update(Message::SaveFinished {
@@ -3962,7 +3931,7 @@ mod tests {
             sent: sent(),
             result: Ok(()),
         });
-        assert_eq!(app.active_tab, Tab::Describe);
+        assert_eq!(app.active_tab, Tab::Publish);
         assert!(!app.any_dirty());
         assert_eq!(
             app.drafts.get("id").unwrap().last_sent(Field::Title),
@@ -3974,7 +3943,7 @@ mod tests {
     fn failed_save_keeps_current_tab_and_draft_dirty() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Describe));
+        let _task = app.update(Message::Navigate(Tab::Publish));
         let _task = app.update(Message::SaveFinished {
             uuid: "id".into(),
             sent: sent(),
@@ -4246,7 +4215,7 @@ done
         dispatch(app, task).await
     }
 
-    /// What a Describe card shows: the draft when one exists, else the loaded row.
+    /// What the Calendar panel shows: the draft when one exists, else the loaded row.
     fn shown(app: &App, uuid: &str) -> (String, String) {
         app.drafts
             .get(uuid)
@@ -4866,7 +4835,7 @@ done
     }
 
     /// Calendar thumbnails start only for shown Calendar keys, at most 4 at once, and each one
-    /// finishing starts the next shown one; the Describe loader never takes a Calendar key.
+    /// finishing starts the next shown one; the row loader never takes a Calendar key.
     #[test]
     fn calendar_previews_load_only_shown_cards_four_at_a_time() {
         let (mut app, root) = app();
@@ -4894,7 +4863,7 @@ done
         assert_eq!(started(&app), (1..=4).map(uuid).collect::<Vec<_>>());
         assert!(
             app.row_previews.is_empty(),
-            "Describe ignores Calendar keys"
+            "the row loader ignores Calendar keys"
         );
         for n in 1..=2 {
             let _ = app.update(Message::CalendarPreviewFinished {
@@ -5666,7 +5635,7 @@ done
             .expect("a glide")
             .markers
             .clone();
-        send(&mut app, Message::Navigate(Tab::Describe)).await;
+        send(&mut app, Message::Navigate(Tab::Publish)).await;
         assert!(app.calendar_glide.is_none(), "a tab change ends the glide");
         assert_eq!(app.calendar_moved, marked, "and keeps the markers");
     }

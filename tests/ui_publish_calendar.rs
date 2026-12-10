@@ -259,7 +259,7 @@ fn options_app() -> (App, Arc<Store>, tempfile::TempDir) {
     (app, store, f.root)
 }
 
-/// `options_app` whose dated row still lacks a description, so a Calendar jump opens Describe.
+/// `options_app` whose dated row still lacks a description; a Calendar jump still opens Publish.
 fn scheduled_jump_app() -> (App, Arc<Store>, tempfile::TempDir) {
     let (mut app, store, root) = options_app();
     store
@@ -1761,16 +1761,16 @@ async fn publication_jump_flushes_draft_then_reveals_target_phase_and_scroll_act
     );
     let followup = common::ui::run(app.update(completion)).await;
     assert!(followup.widgets > 0, "target scroll operation is returned");
-    assert_eq!(app.current_tab(), Tab::Describe);
+    assert_eq!(app.current_tab(), Tab::Publish);
     assert_eq!(app.revealed_publication(), Some(uuid.as_str()));
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&store.paths().json).unwrap()).unwrap();
     assert_eq!(saved[0]["title"], "Saved before jump");
-    let _: iced::Element<'_, Message> = publicator::ui::describe::view(&app);
+    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
 }
 
 #[tokio::test]
-async fn publication_jump_opens_the_tab_for_what_the_publication_lacks() {
+async fn publication_jump_opens_publish_whatever_the_publication_lacks() {
     let (mut app, store, _root) = options_app();
     let undated = |row: &mut serde_json::Value| {
         row.as_object_mut()
@@ -1784,11 +1784,11 @@ async fn publication_jump_opens_the_tab_for_what_the_publication_lacks() {
         row["apparitions"][0]["state"] = serde_json::json!("published_or_scheduled");
     };
     let original = store.read().unwrap()[0].clone();
-    for (change, expected) in [
-        (&undated as &dyn Fn(&mut serde_json::Value), Tab::Publish),
-        (&blank_title, Tab::Describe),
-        (&complete, Tab::Publish),
-        (&delivered, Tab::Publish),
+    for change in [
+        &undated as &dyn Fn(&mut serde_json::Value),
+        &blank_title,
+        &complete,
+        &delivered,
     ] {
         store
             .mutate(|rows| {
@@ -1799,7 +1799,7 @@ async fn publication_jump_opens_the_tab_for_what_the_publication_lacks() {
             .unwrap();
         let _ = app.update(Message::LoadFinished(0, Ok(store.read().unwrap().into())));
         let task = app.update(Message::JumpToPublication(common::id(9)));
-        assert_eq!(app.current_tab(), expected);
+        assert_eq!(app.current_tab(), Tab::Publish);
         assert!(
             common::ui::run(task).await.widgets > 0,
             "scroll action is returned"
