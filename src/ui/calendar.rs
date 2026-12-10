@@ -1467,7 +1467,13 @@ pub(super) fn card_view<'a>(
             .push(time.map(|time| text(time).size(11)))
             .push(thumbnail)
             .push(row(badges).spacing(2).wrap().vertical_spacing(2))
-            .push(moved.map(|from| text(from).size(11).color(style::MOVED)))
+            // "Unscheduled" is wider than a narrow card: break it rather than clip it.
+            .push(moved.map(|from| {
+                text(from)
+                    .size(11)
+                    .color(style::MOVED)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+            }))
             .spacing(2),
     )
     .padding(CARD_PADDING)

@@ -277,6 +277,7 @@ Feature: Publication calendar, scheduled by dragging cards
     When a move succeeds and the store reloads
     Then every card whose date changed, or that left or joined the Unscheduled strip, glides to its new place
     And when the glide ends it has a moved outline and a caption naming where it was, like "from Tue 8" or "from Unscheduled"
+    And the caption wraps inside its card, breaking a word that is wider than the card rather than clipping it
     And the keyboard focus outline wins over the moved outline while a card is focused
     And the status line appears when the store reloads, without waiting for the glide, and reads "<name> moved to <Ddd D Mon>; <n> others rescheduled", saying "1 other" for one and nothing for none, where the name is the title, or the file name while the title is empty
     And when the move reset unsent DeviantArt tiers, galleries and price it adds ". Tiers and price now follow <profile>"
@@ -305,7 +306,7 @@ Feature: Publication calendar, scheduled by dragging cards
     Given cards marked by a move
     When the user scrolls, selects a card, opens the panel or the viewer, or presses Tab
     Then the markers stay
-    And they clear at the next drop or the next store reload: Refresh, another save, or the end of a publish run
+    And they clear at the next drop or the next store reload: Refresh, another save, a generated record or the end of a generation, or the end of a publish run
 
   Scenario: Ignore a move reply after a newer reload
     Given a reload was requested after a drop
