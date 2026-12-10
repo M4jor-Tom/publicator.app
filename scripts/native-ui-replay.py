@@ -515,7 +515,7 @@ def schedule_of(row):
 
 
 # Views --------------------------------------------------------------------------------------
-TABS = ("Pick", "Describe", "Publish", "Calendar")
+TABS = ("Pick", "Calendar", "Publish")
 
 
 def tabs(img):
@@ -857,15 +857,15 @@ def basenames(app, keep=lambda row: True):
     return [row["files"][0]["basename"] for row in app.rows() if keep(row)]
 
 
-# Describe lists undelivered publications; Publish lists every one.
-TAB_ROWS = {"Describe": lambda row: not is_delivered(row), "Publish": lambda row: True}
+# Publish lists every publication.
+TAB_ROWS = {"Publish": lambda row: True}
 
 
 def listed_names(app, tab):
     return basenames(app, TAB_ROWS[tab])
 
 
-SMOKE = {"empty": "Describe", "history": "Publish", "mixed": "Describe", "publish": "Publish"}
+SMOKE = {"empty": "Publish", "history": "Publish", "mixed": "Publish", "publish": "Publish"}
 
 
 @story
@@ -1018,46 +1018,15 @@ def pick_search_limit_subset_selection_and_delete(ctx):
     app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
              f"deleted {name} to leave the list")
     check(app.digest() == before, "deleting an unpicked file changed publications.json")
-    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Describe.
+    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Publish.
     jump(app, 0.5)
     previews(app, palette, "Pick")
     app.park()
     thumb = list_view(app.shot())[1]
-    navigate(app, "Describe")
+    navigate(app, "Publish")
     navigate(app, "Pick")
     app.park()
     app.look(lambda img: list_view(img)[1] == thumb, "Pick to resume its scroll")
-    close_and_wait(app)
-
-
-@story
-def describe_tile_deletes_its_publication(ctx):
-    app = ctx.launch("gallery", size=(1580, 1550))  # tall: whole cards, Delete… included
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    navigate(app, "Describe")
-    describe_grid(app)
-    jump(app, 0.0)
-    img, region, _ = previews(app, palette, "Describe")
-    name = listed_names(app, "Describe")[0]
-    row = next(r for r in app.rows() if r["files"][0]["basename"] == name)
-    artwork = next(app.fixture.rglob(name))
-    before = app.digest()
-    for confirm in (False, True):
-        card = card_of(app.shot(), region, name, palette)
-        check(card, f"Describe shows no card for {name}")
-        app.click(center(wide_buttons(app.shot(), card)[-1]))  # Delete…, the last button
-        banner, found = app.look(lambda img: (n := notice(img)) and len(n[1]) == 2 and n,
-                                 "Describe delete confirmation")
-        confirm_button, cancel_button = found
-        app.click(center(confirm_button if confirm else cancel_button))
-        app.look(lambda img: not notice(img), "the Describe confirmation to close")
-        if not confirm:
-            stays(lambda: app.digest() == before, "Describe cancel left publications.json")
-    wait_until(lambda: all(r["uuid"] != row["uuid"] for r in app.rows()),
-               f"Describe deletion of {name} to persist")
-    check(artwork.exists(), f"deleting the Describe entry removed its artwork {artwork}")
-    app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
-             f"deleted {name} to leave Describe")
     close_and_wait(app)
 
 
@@ -1094,412 +1063,14 @@ class InodeWatch:
         return len(self.inodes) - 1
 
 
-@story
-def describe_unicode_debounce_save_failure_retry_and_restart(ctx):
-    app = ctx.launch("gallery", size=(1100, 1000))  # the first card's Save draft on screen
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    navigate(app, "Describe")
-    describe_grid(app)
-    expected = listed_names(app, "Describe")
-    target = next(row for row in app.rows() if row["files"][0]["basename"] == expected[0])
-    img, region, blocks = previews(app, palette, "Describe", order=expected)
-    assert_order(blocks, expected, "Describe")
-
-    def fields():
-        """The first card and its title and description inputs, located afresh: a header
-        status line appearing after a save shifts the whole list down."""
-        img, region, _ = previews(app, palette, "Describe")
-        card = card_of(img, region, expected[0], palette)
-        return (card, *inputs(img, area(card))[:2])
-
-    card, title, editor = fields()
-    # Debounced title: one burst of keystrokes is one save, with Unicode and literal markup.
-    typed = "Édité ✓ 雪 <i>raw</i> & more"
-    watch = InodeWatch(app.json_path)
-    type_into(app, title, typed)
-    wait_until(lambda: app.row(target["uuid"])["title"] == typed, "debounced title save")
-    saves = watch.stop()
-    check(1 <= saves <= 2, f"{len(typed)} keystrokes caused {saves} saves")
-    # Multiline description: newlines and literal markup persist verbatim.
-    lines = ["Line A <b>not bold</b> 雪", "", "Line C — ünïcödé [x](y)"]
-    card, title, editor = fields()
-    type_into(app, editor, None, lines)
-    wait_until(lambda: app.row(target["uuid"])["description"] == "\n".join(lines), "description save")
-    # Explicit save: Save draft persists before the debounce would.
-    card, title, editor = fields()
-    type_into(app, title, "Explicit save")
-    app.click(center(wide_buttons(app.shot(), card)[1]))  # Save draft
-    wait_until(lambda: app.row(target["uuid"])["title"] == "Explicit save", "explicit save", 5)
-    # Failure keeps the dirty field; Retry save lands it once the store is writable again.
-    stored = app.digest()
-    status = header_status(app.shot())
-    app.fixture.chmod(0o555)
-    try:
-        type_into(app, title, "Kept through failure ✓")
-        app.look(lambda img: header_status(img) != status, "a save failure message", 20)
-        stays(lambda: app.digest() == stored, "publications.json after a failed save", 2)
-    finally:
-        app.fixture.chmod(0o755)
-    press_footer(app, 1)  # Retry save
-    wait_until(lambda: app.row(target["uuid"])["title"] == "Kept through failure ✓", "retried save")
-    # The file is written before the app shows it: locate the inputs only once the earlier
-    # one-line success status replaces the (wrapped, per-attempt) failures, or the header's
-    # shrink moves them away from the click.
-    app.look(lambda img: header_status(img) == status, "the retried save's status")
-    # Closing with an unsaved edit saves it before exiting.
-    card, title, editor = fields()
-    type_into(app, title, "Saved by close")
-    close_and_wait(app)
-    check(app.row(target["uuid"])["title"] == "Saved by close", "close lost the dirty title")
-    app = ctx.launch("gallery")
-    check(app.row(target["uuid"])["description"] == "\n".join(lines), "restart lost the description")
-    navigate(app, "Describe")
-    previews(app, palette, "Describe")
-    close_and_wait(app)
-
-
 def header_status(img):
     """Pixels of the header's status message, right of the tabs."""
     right = max(x + w for (x, _, w, _), _ in tabs(img))
     return crop(img, (right + 4, 0, img.w - right - 4, content(img)[1]))
 
 
-def describe_controls(img, region):
-    """Provider, model and layout choices and Generate marked, top to bottom, in the first grid
-    cell."""
-    first_card = min(cards(img, region), key=lambda c: (c[1], c[0]))
-    found = [box for box in buttons(img, region, 100) if box[0] + box[2] < first_card[0]]
-    return sorted(found, key=lambda b: b[1])
-
-
 def pressed(img, box):
     return img.px(box[0] + 4, box[1] + box[3] // 2) == CONTROL_PRESSED
-
-
-@story
-def describe_model_install_consent(ctx):
-    app = ctx.launch("gallery", settings={"installed_models": ["gemma4:31b"]})
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    navigate(app, "Describe")
-    marked = next(row for row in app.rows() if needs_generation(row))
-    describe_grid(app)
-    img, region, _ = previews(app, palette, "Describe")
-    openrouter, local, small, large = describe_controls(img, region)[:4]
-    for choice in (local, small):
-        app.click(center(choice))
-        app.look(lambda img: pressed(img, choice), "provider/model choice")
-
-    def generate():
-        img, region, _ = previews(app, palette, "Describe")
-        card = card_of(img, region, marked["files"][0]["basename"], palette)
-        app.click(center(wide_buttons(img, card)[0]))  # Generate one
-        return app.look(notice, "install consent")
-
-    def pulls():
-        return [call for call in app.lines("http-calls.jsonl") if call["path"] in ("/api/pull", "/api/chat")]
-
-    _, (confirm, cancel) = generate()
-    app.click(center(cancel))
-    app.look(lambda img: not notice(img), "consent to close")
-    stays(lambda: not pulls(), "no pull after refusal")
-    # Stale consent: the app refuses a newer model choice while consent is pending, so the
-    # consent can only act on the selection it names.
-    _, (confirm, cancel) = generate()
-    app.click(center(large))
-    app.park()
-    stays(lambda: pressed(app.shot(), small) and not pressed(app.shot(), large),
-          "the model choice while consent is pending", 2)
-    stays(lambda: not pulls(), "no pull or generation while consent is pending", 1)
-    app.click(center(cancel))
-    app.look(lambda img: not notice(img), "consent to close")
-    # Fresh consent for the current choice installs that model, then generates.
-    app.click(center(small))
-    app.look(lambda img: pressed(img, small), "model choice")
-    _, (confirm, cancel) = generate()
-    app.click(center(confirm))
-    wait_until(lambda: [c["path"] for c in pulls()] == ["/api/pull", "/api/chat"], "pull then chat")
-    check(all(c["model"] == "gemma4:26b-a4b" for c in pulls()), f"wrong model {pulls()}")
-    wait_until(lambda: app.row(marked["uuid"])["title"].startswith("Fixture generated"), "generated title")
-    close_and_wait(app)
-
-
-def generating(img, region):
-    """Cards carrying the accent-filled `Generating…` label (an active choice's accent border
-    is hollow: its inside is the button grey)."""
-    labels = [box for box in img.boxes(ACCENT, region, 60, 14) if img.px(box[0] + 3, box[1] + box[3] // 2) == ACCENT]
-    return [card for card in cards(img, region) if any(within(box, area(card)) for box in labels)]
-
-
-@story
-def describe_batch_progress_per_card_and_summary(ctx):
-    # The first chat reply fails and the third waits for the release below, so the running
-    # state is checked while it cannot move; the long deadline keeps the held record alive.
-    settings = {"installed_models": ["gemma4:31b"], "local_failures": 1, "local_hold": 3,
-                "ai_timeout_ms": 60000}
-    app = ctx.launch("gallery", settings=settings, size=(1500, 1400))  # two card rows
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    marked = [row for row in app.rows() if needs_generation(row)]
-
-    def keep_three(rows):
-        for row in rows:
-            if row["uuid"] in {r["uuid"] for r in marked[3:]}:
-                row["title"], row["description"] = "Manual title", "Manual description"
-
-    app.edit_rows(keep_three)
-    navigate(app, "Describe")
-    press_footer(app, 0)  # Refresh shows the three-record batch
-    describe_grid(app)
-    names = [row["files"][0]["basename"] for row in marked[:3]]
-    img, region, _ = previews(app, palette, "Describe")
-    check(all(card_of(img, region, name, palette) for name in names), "a batch card is off screen")
-    openrouter, local, small, large, _, _, generate = describe_controls(img, region)[:7]  # not row 2
-    for choice in (local, large):  # the installed model
-        app.click(center(choice))
-        app.look(lambda img: pressed(img, choice), "provider/model choice")
-    summary = (generate[0], generate[1] + generate[3] + 2, generate[2], 24)
-    idle = crop(app.shot(), summary)
-    app.click(center(generate))
-    app.park()
-    wait_until(lambda: (app.fixture / "local-chat-held").exists(), "the third chat reply held")
-    # The batch runs in its Admitted order, which its chat requests follow: the record held
-    # is the marked one not yet requested.
-    uuid_of = {row["files"][0]["basename"]: row["uuid"] for row in marked[:3]}
-    asked = [uuid_of[palette.name[tuple(call["image_rgb"])]]
-             for call in app.lines("http-calls.jsonl") if call["path"] == "/api/chat"]
-    check(len(asked) == 2, f"chat requests before the hold: {asked}")
-    batch = asked + [uuid for uuid in uuid_of.values() if uuid not in asked]
-    held = app.row(batch[2])["files"][0]["basename"]
-
-    def one_active(img):
-        region, _ = list_view(img)
-        active = generating(img, region)
-        return len(active) == 1 and card_of(img, region, held, palette) == active[0] and img
-
-    running = app.look(one_active, "exactly the held card generating")
-    running.save(ctx.root / "running.png")
-    check(crop(running, summary) != idle, "no batch summary while running")
-
-    second, third = (app.row(uuid) for uuid in batch[1:])
-    check(not needs_generation(second) and needs_generation(third),
-          "an earlier record not persisted while the batch runs")
-    (app.fixture / "local-chat-release").write_text("release")
-    wait_until(lambda: not needs_generation(app.row(batch[2])), "the last record")
-
-    def settled(img):
-        """No card generating, and both generated records still listed, labelled Generated,
-        on editable cards (with inputs) once the last reload lands."""
-        region, _ = list_view(img)
-        done = [card_of(img, region, name, palette) for name in names[1:]]
-        return (not generating(img, region) and all(done)
-                and all(img.stems(TODAY, area(card)) and inputs(img, area(card)) for card in done)
-                and img)
-
-    finished = app.look(settled, "no card generating and Generated cards kept until Refresh")
-    finished.save(ctx.root / "finished.png")
-    check(crop(finished, summary) != crop(running, summary), "the summary did not change")
-    failed = app.row(batch[0])
-    check(needs_generation(failed), f"failed record {failed}")
-    close_and_wait(app)
-
-
-def stacked(img):
-    """The Rows layout's cards, top to bottom, when at least two are listed and each spans the
-    list's width; else None."""
-    region, _ = list_view(img)
-    listed = sorted(cards(img, region), key=lambda c: c[1])
-    full = all(abs(c[0] - listed[0][0]) <= 2 and c[2] > (region[2] - region[0]) * 0.9 for c in listed)
-    return listed if len(listed) >= 2 and full else None
-
-
-def rows_controls(img):
-    """The Describe controls above the first stacked card, top to bottom."""
-    region, _ = list_view(img)
-    top = min(c[1] for c in cards(img, region))
-    return buttons(img, (region[0], region[1], region[2], top), 30)
-
-
-def grid_chosen(img):
-    """Describe shows Grid: its controls sit left of the cards, with Grid pressed."""
-    found = describe_controls(img, list_view(img)[0]) if cards(img, list_view(img)[0]) else []
-    return len(found) > 4 and pressed(img, found[4])
-
-
-def describe_grid(app):
-    """Switch Describe, which opens in Rows, to the Grid layout a story probes."""
-    app.click(center(app.look(lambda img: rows_controls(img)[4], "the Grid choice")))
-    app.park()
-    app.look(grid_chosen, "the Grid layout")
-
-
-DESCRIPTION_END = "The copper lantern is still burning."
-
-
-def seed_describe_rows(rows):
-    """A long description, a short one, explicit line breaks, and a fourth visual identity."""
-    listed = [row for row in rows if not is_delivered(row)]  # Describe's first cards
-    descriptions = [
-        "Copper light reflects across the quiet harbour. The sky is filled with low grey clouds. "
-        "A narrow path follows the water towards a boat tied in the distance.\n" +
-        "\n".join(f"{i:02}. Far across the water, the lights of the city are beginning to glow."
-                  for i in range(1, 41)) + "\n" + DESCRIPTION_END,
-        "A blue boat at low tide.",
-        "An empty jetty.\nA line of pale rocks leads to the sea.",
-        "Light on the hills just before dawn.",
-    ]
-    for row, title, description in zip(listed, (
-        "Copper Harbour", "Blue Boat", "Empty Jetty", "Morning Hills",
-    ), descriptions):
-        row["title"], row["description"] = title, description
-    listed[4]["description"] = ""  # a publication thumbnail with no text
-
-
-def complete_editable_rows(img, palette):
-    """Count cards with an entire background, loaded image, title input and all row actions."""
-    region, _ = list_view(img)
-    blocks = palette.blocks(img, region)
-    return [card for card in stacked(img) or []
-            if card[1] > region[1] and card[1] + card[3] < region[3]
-            and any(within(box, area(card)) for _, box in blocks)
-            and len(inputs(img, area(card))) == 1 and len(buttons(img, area(card))) == 4]
-
-
-def check_compact_rows(app, palette, root):
-    app.park()
-    complete = app.look(lambda img: (found := complete_editable_rows(img, palette))
-                        and len(found) >= 4 and found, "four complete editable Rows cards")
-    img = app.last
-    controls = rows_controls(img)
-    check(len(controls) == 7 and all(pressed(img, controls[i]) for i in (0, 2, 5)),
-          "the default provider, model and Rows choices are not all visible and selected")
-    check(all(img.stems(WARNING, area(card)) for card in complete), "draft status is not visible")
-    long_row, short_row = complete[:2]
-    check(img.boxes(ACCENT, area(long_row)) and not img.boxes(ACCENT, area(short_row)),
-          "the overflow cue should appear only on the long description")
-    img.save(root / "rows-1536x864.png")
-
-    # Open, save, collapse and reopen the exact same multiline value without shortening it.
-    target = next(row for row in app.rows() if not is_delivered(row))
-    name = target["files"][0]["basename"]
-    uuid = target["uuid"]
-
-    def first_card(img):
-        return card_of(img, list_view(img)[0], name, palette)
-
-    def expanded(img):
-        card = first_card(img)
-        fields = inputs(img, area(card)) if card else []
-        return (card, fields[1]) if len(fields) == 2 else None
-
-    app.click(center(buttons(img, area(complete[0]))[0]))  # Edit description
-    card, editor = app.look(expanded, "the inline Rows editor")
-    app.click((editor[0] + 8, editor[1] + 8))
-    app.key("ctrl+Home")
-    prefix = "A spring evening. "
-    app.type(prefix)
-    card, _ = app.look(expanded, "the edited row")
-    app.click(center(buttons(app.last, area(card))[2]))  # Save draft
-    wait_until(lambda: app.row(uuid)["description"] == prefix + target["description"],
-               "complete long Rows draft saved")
-    card, _ = app.look(expanded, "the saved row")
-    app.click(center(buttons(app.last, area(card))[0]))  # Done editing
-    card = app.look(lambda img: (card := first_card(img)) and not expanded(img) and card,
-                    "the saved description collapsed")
-    app.click(center(buttons(app.last, area(card))[0]))
-    _, editor = app.look(expanded, "the saved description reopened")
-    # Move to the bottom without editing; the end marker is checked in the screenshot.
-    app.click(center(editor))
-    # Compare the first line, not the focus border or the caret on another line.
-    first_line = (editor[0] + 10, editor[1] + 7, 400, 18)
-    before = crop(app.shot(), first_line)
-    app.key("ctrl+End")
-    app.look(lambda img: crop(img, first_line) != before, "the reopened editor scrolled to the end")
-    app.last.save(root / "rows-reopened-editor.png")
-    close_and_wait(app)
-
-
-@story
-def describe_rows_layout_and_batch_order(ctx):
-    """Describe opens in Rows: one full-width card per publication, a running batch's cards
-    first in its order. A Grid choice holds across tabs but is not saved: a relaunch opens
-    Rows again."""
-    settings = {"installed_models": ["gemma4:31b"], "local_hold": 3, "ai_timeout_ms": 60000}
-    app = ctx.launch("gallery", settings=settings, size=(1500, 1550))
-    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    app.edit_rows(seed_describe_rows)
-    close_and_wait(app)
-    app = ctx.launch("gallery", size=(1536, 864))
-    navigate(app, "Describe")
-    check_compact_rows(app, palette, ctx.root)
-    app = ctx.launch("gallery", settings=settings, size=(1500, 1550))
-    marked = [row for row in app.rows() if needs_generation(row)]
-    kept = {row["uuid"] for row in marked[3:6]}  # behind unmarked cards in store order
-
-    def keep_three(rows):
-        for row in rows:
-            if row["uuid"] in {r["uuid"] for r in marked} - kept:
-                row["title"], row["description"] = "Manual title", "Manual description"
-
-    app.edit_rows(keep_three)
-    navigate(app, "Describe")
-    press_footer(app, 0)
-    previews(app, palette, "Describe")
-    app.look(stacked, "one full-width card per row")
-    img = app.last
-    grid, rows = rows_controls(img)[4:6]
-    check(pressed(img, rows) and not pressed(img, grid), "Rows is not the default layout")
-    for index in (1, 3):  # Local Ollama, then the installed model
-        choice = app.look(lambda img: rows_controls(img)[index], "Rows controls")
-        app.click(center(choice))
-        app.look(lambda img: pressed(img, rows_controls(img)[index]), "provider/model choice")
-    app.click(center(app.look(lambda img: rows_controls(img)[6], "Generate marked")))
-    app.park()
-    wait_until(lambda: (app.fixture / "local-chat-held").exists(), "the third chat reply held")
-    uuid_of = {row["files"][0]["basename"]: row["uuid"] for row in marked if row["uuid"] in kept}
-    asked = [uuid_of[palette.name[tuple(call["image_rgb"])]]
-             for call in app.lines("http-calls.jsonl") if call["path"] == "/api/chat"]
-    check(len(asked) == 2, f"chat requests before the hold: {asked}")
-    batch = asked + [uuid for uuid in uuid_of.values() if uuid not in asked]
-    names = [app.row(uuid)["files"][0]["basename"] for uuid in batch]
-
-    def batch_first(img):
-        listed = stacked(img)
-        if not listed or len(listed) < 3:
-            return None
-        region, _ = list_view(img)
-        shown = [card_of(img, region, name, palette) for name in names]
-        active = generating(img, region)
-        return shown == listed[:3] and active == [shown[2]] and img
-
-    app.look(batch_first, "the batch's cards first, in batch order, the held one generating").save(
-        ctx.root / "rows-running.png")
-    (app.fixture / "local-chat-release").write_text("release")
-    wait_until(lambda: not needs_generation(app.row(batch[2])), "the last record")
-    describe_grid(app)
-    navigate(app, "Publish")
-    navigate(app, "Describe")
-    app.look(grid_chosen, "Grid kept across tabs")
-    close_and_wait(app)
-    check(not (app.fixture / ".publicator/ui.json").exists(), "the layout choice was saved")
-    app = ctx.launch("gallery", settings=settings, size=(1500, 1550))
-    navigate(app, "Describe")
-    previews(app, palette, "Describe")
-    app.look(stacked, "Rows after a relaunch")
-    app.resize(560, 900)
-
-    def narrow_rows(img):
-        shown = complete_editable_rows(img, palette)
-        return (len(rows_controls(img)) == 7 and shown
-                and inputs(img, area(shown[0]))[0][2] > shown[0][2] * 0.8)
-
-    app.look(narrow_rows, "all choices and actions in narrow Rows with stacked thumbnails")
-    app.last.save(ctx.root / "rows-narrow.png")
-    app.click(center(rows_controls(app.last)[4]))
-    app.look(grid_chosen, "narrow Grid selected")
-    app.last.save(ctx.root / "grid-narrow.png")
-    app.click(center(describe_controls(app.last, list_view(app.last)[0])[5]))
-    app.look(lambda img: narrow_rows(img) and pressed(img, rows_controls(img)[5]),
-             "narrow Rows selected again")
-    close_and_wait(app)
 
 
 def publish_row(img, palette, name):
@@ -3264,6 +2835,11 @@ def calendar_generate_missing_badges_and_summary(ctx):
     check(crop(finished, summary) != crop(running, summary), "the summary did not change")
     failed = app.row(batch[0])
     check(needs_generation(failed), f"failed record {failed}")
+    # A generated image stays editable, its panel's state line reading Generated (green).
+    done = app.row(batch[1])["files"][0]["basename"]
+    strip_card(app, palette, done)
+    app.look(lambda img: (found := preview_in_panel(img, palette, done)) and panel_fields(img, found[1])
+             and img.stems(TODAY, area(found[1])), "the generated image's editable panel reading Generated")
     close_and_wait(app)
 
 
@@ -3303,12 +2879,17 @@ def prompt_search_exact_and_missing_archive(ctx):
 def reopen_keeps_saved_edits(ctx):
     app = ctx.launch("mixed")
     palette = Palette.files(app.fixture.glob("art/*.png"))
-    navigate(app, "Describe")
-    target = listed_names(app, "Describe")[0]
-    uuid_ = next(r["uuid"] for r in app.rows() if r["files"][0]["basename"] == target)
-    img, region, _ = previews(app, palette, "Describe")
-    title = inputs(img, area(card_of(img, region, target, palette)))[0]
-    type_into(app, title, "Reopened ✓")
+    row = next(r for r in app.rows() if not is_delivered(r) and not r["apparitions"])
+    uuid_, target = row["uuid"], row["files"][0]["basename"]
+
+    def undate(rows):  # platformless and undated, it shows in the Unscheduled strip
+        next(r for r in rows if r["uuid"] == uuid_).pop("apparitionTimestampIfDifferentThanSubmission")
+
+    app.edit_rows(undate)
+    press_footer(app, 0)  # Refresh
+    navigate(app, "Calendar")
+    img, side, _ = strip_card(app, palette, target)
+    type_into(app, panel_fields(img, side)[0], "Reopened ✓")  # Title
     wait_until(lambda: app.row(uuid_)["title"] == "Reopened ✓", "saved edit")
     close_and_wait(app)
     app = ctx.launch("reopen")
@@ -3379,12 +2960,23 @@ def read_viewer_with_keyboard(app, palette, box, name, root):
     app.key("Escape")
 
 
+def seed_viewer_rows(rows):
+    """The first two rows, gallery rows waiting for metadata: the first gets a description
+    taller than the viewer, the second has none."""
+    rows[0]["description"] = "\n".join(
+        f"{i:02}. Far across the water, the lights of the city are beginning to glow."
+        for i in range(1, 41)) + "\nThe copper lantern is still burning."
+    rows[1]["description"] = ""
+
+
 @story
 def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
-    """Pick and Describe share the viewer and keep their tab and scroll position."""
+    """Pick and Publish share the viewer and keep their tab and scroll position; the Calendar
+    panel's preview shows the publication's description below its image, and closing the
+    viewer keeps the panel open."""
     app = ctx.launch("gallery")
     palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
-    app.edit_rows(seed_describe_rows)
+    app.edit_rows(seed_viewer_rows)
     close_and_wait(app)
     app = ctx.launch("gallery")
     search(app)
@@ -3393,8 +2985,8 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
         region, thumb = list_view(img)
         return tabs(img), (region, thumb), palette.blocks(img, region)
 
-    for tab, close in (("Pick", "click"), ("Pick", "Escape"), ("Describe", "click"),
-                       ("Describe", "Escape")):
+    for tab, close in (("Pick", "click"), ("Pick", "Escape"), ("Publish", "click"),
+                       ("Publish", "Escape")):
         navigate(app, tab)
         jump(app, 0.45)
         _, _, blocks = previews(app, palette, tab)
@@ -3420,22 +3012,31 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
         app.park()
         app.look(lambda img: view(img) == before, f"{tab} to keep its tab and scroll after {close}")
 
+    # Only the two seeded rows stay, undated: they show in the Unscheduled strip whatever the
+    # day, and the board is a few weeks long.
+    seeded = app.rows()[:2]
+    name, blank = (row["files"][0]["basename"] for row in seeded)
+
+    def strip_seeded(rows):
+        rows[:] = rows[:2]
+        for row in rows:
+            row.pop("apparitionTimestampIfDifferentThanSubmission")
+
+    app.edit_rows(strip_seeded)
+    press_footer(app, 0)  # Refresh
     # Keep the description taller than one viewport so the end needs another keypress.
     app.resize(1100, 930)
-    jump(app, 0)
-    listed = [row for row in app.rows() if not is_delivered(row)]
-    name, blank = (listed[i]["files"][0]["basename"] for i in (0, 4))
-    _, _, blocks = previews(app, palette, "Describe top")
+    navigate(app, "Calendar")
+    app.look(lambda img: {name, blank} <= in_strip(img, palette).keys(), "the seeded cards in the strip")
     digest = app.digest()
-    read_viewer_description(app, palette, dict(blocks)[name], name, ctx.root)
+    _, _, preview = strip_card(app, palette, name)
+    read_viewer_description(app, palette, preview, name, ctx.root)
     app.key("Escape")
-    thumbnail = app.look(lambda img: dict(view(img)[2]).get(name), "Describe restored")
-    before = view(app.last)
-    read_viewer_with_keyboard(app, palette, thumbnail, name, ctx.root)
-    app.look(lambda img: view(img) == before, "keyboard scrolling kept Describe's tab and position")
-    app.resize(1100, 1050)
-    box = app.look(lambda img: dict(view(img)[2]).get(blank), "the blank description thumbnail")
-    app.click(center(box))
+    _, _, preview = app.look(lambda img: preview_in_panel(img, palette, name), "the panel restored")
+    read_viewer_with_keyboard(app, palette, preview, name, ctx.root)
+    app.look(lambda img: preview_in_panel(img, palette, name), "the panel kept after keyboard reading")
+    _, _, preview = strip_card(app, palette, blank)
+    app.click(center(preview))
     app.look(lambda img: viewer_image(img, palette, blank), "publication without a description")
     image_first = app.last.data
     wheel_down(app, 3)
@@ -3443,8 +3044,8 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
     stays(lambda: app.shot().data == image_first, "blank publication viewer remains image-only", 1)
     app.last.save(ctx.root / "viewer-image-only.png")
     app.key("Escape")
-    app.look(lambda img: len(tabs(img)) == len(TABS) and tabs(img)[TABS.index("Describe")][1],
-             "Describe restored from image-only")
+    app.look(lambda img: tabs(img)[TABS.index("Calendar")][1] and preview_in_panel(img, palette, blank),
+             "the Calendar and its panel restored from image-only")
     check(app.digest() == digest, "opening and reading changed saved metadata")
     close_and_wait(app)
 
@@ -3459,7 +3060,7 @@ def every_visible_card_loads_its_own_image(ctx):
     search(app, limit_index=2)
     for size in SIZES:
         app.resize(*size)
-        for tab in ("Pick", "Describe", "Publish"):
+        for tab in ("Pick", "Publish"):
             navigate(app, tab)
             for fraction in (1.0, 0.45, 0.0, 0.8):
                 what = f"{tab} at {size} {fraction:.0%}"
