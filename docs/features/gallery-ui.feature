@@ -35,10 +35,10 @@ Feature: Review artwork in the native gallery
   Rule: Editing and deletion use the same persistent operations as the CLI
 
     Scenario: Confirm deletion after scrolling
-      When the user opens Delete on a Pick or Describe tile, or in the Calendar panel
+      When the user opens Delete on a Pick tile or in the Calendar panel
       Then the confirmation stays visible without moving the list or the board
-      And confirming in Pick deletes the unpicked file; in Describe or the Calendar panel it removes only the entry, its unsaved draft and its unsaved date input, and the artwork returns to Pick
-      And Describe lists only undelivered publications and a delivered publication's panel has no Delete…, so a delivered one cannot be deleted
+      And confirming in Pick deletes the unpicked file; in the Calendar panel it removes only the entry, its unsaved draft and its unsaved date input, and the artwork returns to Pick
+      And a delivered publication's panel has no Delete…, so a delivered one cannot be deleted
 
     Scenario: A draft changes while its save is in flight
       When the earlier save completes
@@ -56,51 +56,13 @@ Feature: Review artwork in the native gallery
       When a stale reload, calendar, thumbnail or publish reply arrives
       Then it cannot change the current rows or an already finished or different publish run
 
-  Rule: Describe shows per-card progress and preserves finished results until refresh
-
-    Scenario: Generate marked metadata
-      When the batch starts
-      Then cards move from Queued to Generating… and then Generated or Failed with the error
-      And only the active card has an accent-filled label; each finish reloads its persisted text
-      And the summary moves from Preparing N… to Generating K of N · D done · F failed to Generated S of N, with failures counted
-      And admission, preflight or batch failure shows Generation failed with the error
-
-    Scenario: OpenRouter asks Generate marked to wait
-      Given Generate marked runs one publication at a time
-      When an OpenRouter request waits and retries after a rate limit
-      Then only the current card stays Generating… and the remaining cards stay Queued
-      And clicking Generate marked again starts no work
-      And the finished card and summary count one outcome for that publication, not one per attempt
-
-    Scenario: Act on a busy or finished card
-      When the user edits, saves or deletes a queued or generating card
-      Then nothing changes and the UI says "Wait for this image's generation to finish"
-      And Generate marked during a batch says "A batch generation is already running"
-      And a finished card stays editable in Describe and shows its Generated or Failed line until Refresh
-
-    Scenario: Generate one publication
-      When the user chooses Generate one
-      Then only that card's state is updated for the new generation
-      And other finished states and the previous batch summary remain until replaced or successfully refreshed
-
-    Scenario: Switch the Describe layout during a batch
-      When the user chooses Grid or Rows in the Describe controls
-      Then Grid shows the card grid and Rows shows one compact full-width card per publication with the existing generation states and the labeled actions Generate one, Save draft and Delete…
-      And at 1536×864 logical pixels, four complete editable Rows cards fit below the compact provider, model, layout and batch controls
-      And at 560 logical pixels wide the controls and actions wrap without clipping
-      And the resting description uses a fixed-height preview with an overflow cue only when text is hidden and no inner scrollbar
-      And Edit description opens the full draft for editing and saving without rewriting the previewed text
-      And Describe opens in Rows; the choice is kept in memory through tab switches and Refresh, never saved, so a restart opens Rows again
-      And in both layouts the batch cards are listed first, in batch order, until the Refresh that clears its summary
-
   Rule: Title, description and date are edited freely until the first delivery
 
-    Scenario: Edit in the Calendar panel and Describe
+    Scenario: Edit in the Calendar panel
       Given a publication without a published_or_scheduled apparition
-      When the user saves a date in its Calendar panel or a title or description in Describe, in any order
+      When the user saves its date, title or description in its Calendar panel, in any order
       Then each save persists on its own and nothing is sent
-      And its Calendar panel shows Profile, the custom date and time with Save custom, Lock and Delete…
-      And every Describe card shows editable title and description with Generate one, Save draft and Delete…
+      And its Calendar panel shows editable Title and Description with Generate and Save draft, then Profile, the custom date and time with Save custom, Lock and Delete…
 
     Scenario: A delivered publication is read-only
       Given a publication with a published_or_scheduled apparition
@@ -108,17 +70,10 @@ Feature: Review artwork in the native gallery
       Then it is listed only in Publish, where its title and date are plain text, and its Calendar panel has no date controls or Delete…
       And any save of its title, description or date is refused as "locked after delivery"
 
-    Scenario Outline: Jump from Calendar to what the publication still lacks
-      Given a publication that <state>
+    Scenario: Jump from Calendar to a publication
+      Given a publication, delivered or not, dated or not, with or without a title and description
       When the user jumps to it from Calendar
-      Then <tab> opens with it revealed at the top
-
-      Examples:
-        | state                                                     | tab      |
-        | has a published_or_scheduled apparition                   | Publish  |
-        | has a blank title or description                          | Describe |
-        | is dated with a complete title and description            | Publish  |
-        | is undated with a complete title and description          | Publish  |
+      Then Publish opens with it revealed at the top
 
     Scenario: Jump from Calendar to a publication before every platform's start date
       Given a publication that would open in Publish but is dated before both the DeviantArt and SubscribeStar inclusion_start_date

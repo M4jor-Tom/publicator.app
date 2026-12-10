@@ -82,7 +82,7 @@ Feature: Publication calendar, scheduled by dragging cards
     And with nothing sent the title and description are fields, with Generate and Save draft, above the date
     And a platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
     And the prompt match is shown, never as exact unless it is
-    And Open publication opens Describe while the title or description is blank and Publish otherwise, without reserving, saving or publishing anything
+    And Open publication opens Publish, without reserving, saving or publishing anything
     And clicking the panel's preview opens the full-window viewer, whose Escape closes only the viewer
     And Escape or Close then closes the panel
     And the panel scrolls when its content is taller than the window, and nothing in it widens it
@@ -118,13 +118,13 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user opens its panel
     Then its title, description and date are plain text, with no Title or Description field, Generate, Save draft, Profile, date, Save custom, Lock or Delete…
 
-  Scenario: Describe in the panel
+  Scenario: Edit the title and description in the panel
     Given the panel of a publication with nothing sent
     Then under the file name it shows Title, a one-line field, and Description, a field of several lines at most 120 pixels tall, each with the draft's text when there is one, else the stored text
     And Generate with its state line, then Save draft with the line "Title: saved; description: unsaved"
     And both fields fill the panel's width without widening it, and the preview still opens the viewer
     When the user types in either field
-    Then the draft rules of the Describe tab apply unchanged: a pause in typing saves, at most one save is in flight per draft, the newer revision lands last, changing tab, closing the window and generating save drafts first
+    Then the draft rules apply: a pause in typing saves, at most one save is in flight per draft, the newer revision lands last, changing tab, closing the window and generating save drafts first
     And Enter in Title or Save draft saves at once
     And a failed save keeps the text and says so on the status line, and Retry save lands it
     And selecting another card or closing the panel keeps the draft with its image
@@ -142,6 +142,7 @@ Feature: Publication calendar, scheduled by dragging cards
     Then unsaved text is saved first, then the image is generated with the toolbar's provider and model
     And the state line beside Generate reads Queued, Generating…, Generated, or Failed with the error, and is empty when no generation has covered the image since the last Refresh
     And a generation that finishes reloads the board, which clears the moved outlines
+    And other images' states and the last batch summary stay until replaced or Refresh
 
   Scenario: Refuse to describe a busy image
     Given an image whose generation is queued or running
@@ -153,7 +154,7 @@ Feature: Publication calendar, scheduled by dragging cards
   Scenario: Choose the AI provider and model in the toolbar
     When Calendar shows the board
     Then a toolbar above the Unscheduled strip and the months, left of an open panel, stays in view while the months scroll
-    And it shows the AI provider choices, OpenRouter and Local Ollama, and the model choices, the current ones pressed and shared with Describe
+    And it shows the AI provider choices, OpenRouter and Local Ollama, and the model choices, the current ones pressed
     And the initial model is the one --openrouter-model selects
     And with Local Ollama chosen it shows "Checking local model fit…", then the fit and whether the model is installed
     And it wraps without clipping in a narrow window or beside the open panel, and its lines never reset the months' scroll
@@ -172,6 +173,13 @@ Feature: Publication calendar, scheduled by dragging cards
     Then those publications are generated one after another, and with N at 0 nothing starts
     And the batch summary line under the choices reads "Preparing N…", "Generating K of N · D done · F failed", "Generated S of N" with failures counted, or "Generation failed" with the error, until Refresh
     And each card's description badge follows its image through queued, generating, done or failed
+
+  Scenario: OpenRouter asks Generate missing (N) to wait
+    Given Generate missing (N) runs one publication at a time with OpenRouter
+    When an OpenRouter request waits and retries after a rate limit
+    Then only the current image's badge shows generating and the others stay queued
+    And pressing Generate missing (N) again starts nothing
+    And the summary counts one outcome per publication, not one per attempt
 
   Scenario: Type in the panel's fields
     Given the panel's Title, Description, date or time field has the focus
@@ -344,4 +352,4 @@ Feature: Publication calendar, scheduled by dragging cards
     Given a card with a nearest prompt match but no valid stored URL
     When the user inspects it and jumps to its publication
     Then the candidate prompt is not presented as exact and no URL is guessed
-    And the tab for what it still lacks opens without reserving, saving or publishing anything
+    And Publish opens without reserving, saving or publishing anything
