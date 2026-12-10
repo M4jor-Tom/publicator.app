@@ -46,6 +46,7 @@ WHITE = (0xFF, 0xFF, 0xFF)  # text inputs and editors
 INK = (0xEE, 0xEE, 0xEE)  # page and viewer text
 NOTICE = (0xFF, 0xF3, 0xCD)  # amber confirmation banners and nearest prompts
 WARNING = (0xE0, 0xA8, 0x00)
+ERROR = (0xFF, 0x90, 0x90)  # failures; a Calendar card's missing (D-) or failed (AIx) badge
 ACCENT = (0x88, 0xAA, 0xCC)
 MUTED = (0x88, 0x88, 0x88)
 DAY = (0x22, 0x22, 0x22)
@@ -121,7 +122,7 @@ class Image:
 
     def __init__(self, width, height, data):
         self.w, self.h, self.data = width, height, data
-        self.cards = {}  # region -> card boxes: see cards()
+        self.cards = {}  # region -> card boxes: see cards(); "board" -> board()
 
     def px(self, x, y):
         offset = (y * self.w + x) * 3
@@ -624,10 +625,14 @@ def clear(img, box, color):
 
 
 def gutters(img, region):
-    """The gaps right of cards with a neighbour in their row, inset from anti-aliased edges."""
+    """The gaps right of cards with a neighbour in their row, inset from anti-aliased edges. A
+    gap a card would fit in holds one `cards()` does not list, such as one still loading in a
+    row scrolled partly out, which shows only its bottom edge: it is two gutters and a card,
+    not a gutter."""
     listed = cards(img, region)
     return [(a[0] + a[2] + 2, a[1], b[0] - a[0] - a[2] - 4, a[3])
-            for a, b in zip(listed, listed[1:]) if abs(a[1] - b[1]) <= 2]
+            for a, b in zip(listed, listed[1:])
+            if abs(a[1] - b[1]) <= 2 and b[0] - a[0] - a[2] < min(a[2], b[2])]
 
 
 def notice(img, region=None):
@@ -1071,17 +1076,21 @@ class InodeWatch:
         # A save before the first poll would leave only its new inode: zero replacements.
         wait_until(lambda: self.inodes, f"a first look at {path.name}", 5)
 
+    def look(self):
+        try:
+            self.inodes.add(os.stat(self.path).st_ino)
+        except FileNotFoundError:
+            pass
+
     def run(self):
         while self.running:
-            try:
-                self.inodes.add(os.stat(self.path).st_ino)
-            except FileNotFoundError:
-                pass
+            self.look()
             time.sleep(0.01)
 
     def stop(self):
         self.running = False
         self.thread.join(timeout=5)
+        self.look()  # a save after the thread's last poll still counts
         return len(self.inodes) - 1
 
 
@@ -1784,11 +1793,48 @@ def panel(img):
     return found[0] if found else None
 
 
+def toolbar(img):
+    """The Calendar toolbar's buttons atop the board column, in reading order: the provider and
+    model choices, Generate missing (N), and an install confirmation's while it shows. No other
+    button shows left of the panel, so its top 200 px hold all of them."""
+    region, side = content(img), panel(img)
+    return buttons(img, (region[0], region[1], side[0] if side else region[2], region[1] + 200))
+
+
 def board(img):
-    """The Calendar board: the content area left of the panel, when open."""
-    region = content(img)
-    side = panel(img)
-    return (region[0], region[1], side[0] if side else region[2], region[3])
+    """The Calendar board: the content area below the toolbar and left of the panel, when open.
+    A pressed choice's 2 px accent border lies outside its fill: the board starts below it.
+    Probes ask for it many times per capture, and finding the panel scans the whole content
+    area, so each capture keeps it: probes slower than the app miss a short-lived state."""
+    if "board" not in img.cards:
+        region = content(img)
+        side = panel(img)
+        top = max((y + h + 4 for _, y, _, h in toolbar(img)), default=region[1])
+        img.cards["board"] = (region[0], top, side[0] if side else region[2], region[3])
+    return img.cards["board"]
+
+
+def panel_fields(img, side):
+    """An unsent panel's Title input and Description editor, the panel's first white boxes, and
+    its Generate and Save draft, the first two buttons below the editor; None for a sent one."""
+    found = inputs(img, area(side))
+    if len(found) < 4:  # a sent panel has neither these nor the date and time inputs
+        return None
+    title, editor = found[:2]
+    below = [box for box in buttons(img, area(side), 40) if box[1] > editor[1] + editor[3]]
+    return title, editor, below[0], below[1]
+
+
+def panel_buttons(img, side):
+    """The panel's buttons in reading order, without an unsent panel's Generate and Save draft:
+    Close, then its scheduling controls and actions."""
+    fields = panel_fields(img, side)
+    return [box for box in buttons(img, area(side), 40) if not fields or box not in fields[2:]]
+
+
+def date_inputs(img, side):
+    """An unsent panel's date and time inputs, its last white boxes, below Title and Description."""
+    return inputs(img, area(side))[-2:]
 
 
 def thumbs(img, palette):
@@ -1863,7 +1909,8 @@ def focus_edge(img):
     """The top edge of the keyboard focus's accent outline (badge outlines are narrower). At a
     fractional y only one of its rows is the exact accent."""
     edges = img.boxes(ACCENT, board(img), 50, 1)
-    return edges[0] if edges else None
+    # Where the outline's rows join it into one box, that box starts a row below the exact edge.
+    return min(edges, key=lambda edge: edge[1]) if edges else None
 
 
 def viewer_open(img):
@@ -1927,7 +1974,7 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
     app.look(lambda img: not panel(img), "Escape to close the panel")
     reveal(app, palette, [target["basename"]], "the jump target's card")
     img, side, _ = select_card(app, palette, target["basename"])
-    app.click(center(buttons(img, area(side), 40)[-2]))  # Open publication, before Delete…
+    app.click(center(panel_buttons(img, side)[-2]))  # Open publication, before Delete…
     app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from Calendar")
     color = tuple(target["rgb"])
     app.look(lambda img: any(img.px(x, y) == color for y in range(list_view(img)[0][1], list_view(img)[0][1] + 140, 3)
@@ -1948,8 +1995,9 @@ def calendar_cards_and_frames(ctx):
     colors = {name: rgb for rgb, name in palette.name.items()}
     names = [f"plan-fixture-{index}.png" for index in range(3)]  # past sent, future plan, future mixed
     navigate(app, "Calendar")
-    # Upcoming slots can push the past week out of view: bring all three in.
-    img = reveal(app, palette, names, "the past and two future cards' thumbnails")
+    # Upcoming slots can push the past week out of view: bring all three in. Below the toolbar
+    # the list is barely two views long, where a rail click lands on its large thumb.
+    img = into_view(app, palette, names, "the past and two future cards' thumbnails")
     for name in names:
         shown = len(img.boxes(colors[name], board(img), 20, 20))
         check(shown == 1, f"{name} shows on {shown} cards")
@@ -1962,7 +2010,7 @@ def calendar_cards_and_frames(ctx):
     img.save(ctx.root / "frames.png")
 
     img, side, _ = select_card(app, palette, names[1])
-    actions = buttons(img, area(side), 40)
+    actions = panel_buttons(img, side)
     check(len(actions) == 5, f"the plan's panel should offer Close, Profile, Save custom, Open publication "
           f"and Delete…, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
@@ -1996,8 +2044,8 @@ def stacked_pair(img, palette, pair):
 
 
 def strip_height(img):
-    """How far below the content's top the Calendar's list starts: the Unscheduled strip's band."""
-    return list_view(img)[0][1] - content(img)[1]
+    """How far below the toolbar the Calendar's list starts: the Unscheduled strip's band."""
+    return list_view(img)[0][1] - board(img)[1]
 
 
 def board_loaded(app, palette):
@@ -2075,7 +2123,8 @@ def calendar_panel_url_viewer_keyboard_and_jump(ctx):
     app.key("Return")
     img, side, _ = app.look(lambda img: preview_in_panel(img, palette, BOARD[0]),
                             "Enter to open the focused card's panel")
-    app.click(center(buttons(img, area(side), 40)[-2]))  # Open publication, before Delete…
+    jump(app, 1.0)  # the panel's end: while it is open, its scrollbar is at the window's edge
+    app.click(center(panel_buttons(app.last, side)[-2]))  # Open publication, before Delete…
     # Complete, dated and pending, the row lacks nothing: Publish opens.
     app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from the panel")
     check(app.json_path.read_bytes() == before, "the Calendar changed publications.json")
@@ -2122,10 +2171,10 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     navigate(app, "Calendar")
     # Custom wall time in the configured zone (Europe/Paris).
     img, side, _ = strip_card(app, palette, names[0])
-    date, time_ = inputs(img, area(side))[:2]
+    date, time_ = date_inputs(img, side)
     type_into(app, date, "2031-02-03")
     type_into(app, time_, "04:05")
-    controls = buttons(app.shot(), area(side), 40)  # Close, Profile, Save custom, …
+    controls = panel_buttons(app.shot(), side)  # Close, Profile, Save custom, …
     check(len(controls) >= 3, f"the panel shows {len(controls)} buttons")
     app.click(center(controls[2]))
     wanted = int(datetime.datetime(2031, 2, 3, 4, 5, tzinfo=PARIS).timestamp())
@@ -2135,7 +2184,7 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     app.last.save(ctx.root / "custom.png")
     # Keys typed in the date field stay in it: the panel stays and no card gets the focus.
     img, side, _ = strip_card(app, palette, names[1], gone=names[:1])
-    date = inputs(img, area(side))[0]
+    date = date_inputs(img, side)[0]
     focus, digest = focus_edge(img), app.digest()
     app.click((date[0] + 8, date[1] + date[3] // 2))
     app.key("BackSpace", "Left", "Right", "space", "Tab", "Return")
@@ -2145,7 +2194,7 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     check(app.digest() == digest, "typing in the date field wrote publications.json")
     # A profile: the named profile's next Saturday 09:00 in Paris, unlocked.
     img, side, _ = strip_card(app, palette, names[2])
-    choose(app, buttons(img, area(side), 40)[1], 1, 2)
+    choose(app, panel_buttons(img, side)[1], 1, 2)
     row = saved(app, strip[2]["uuid"], "profile saved",
                 lambda row: row.get("scheduleProfile") == "Weekend morning")
     local = datetime.datetime.fromtimestamp(schedule_of(row), PARIS)
@@ -2154,7 +2203,7 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     # Refresh shows an external edit and discards unsaved custom input.
     img, side, _ = strip_card(app, palette, names[3], gone=names[2:3])
     img.save(ctx.root / "profile.png")
-    date = inputs(img, area(side))[0]
+    date = date_inputs(img, side)[0]
     text = (date[0] + 3, date[1] + 3, date[2] - 6, date[3] - 6)  # inside its focus border
     pristine = crop(img, text)
     type_into(app, date, "2032-12-31")
@@ -2166,7 +2215,7 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     external = app.digest()
     press_footer(app, 0)
     app.look(lambda img: crop(img, text) == pristine, "Refresh to discard the unsaved date")
-    app.click(center(buttons(app.shot(), area(side), 40)[2]))  # Save custom with nothing typed
+    app.click(center(panel_buttons(app.shot(), side)[2]))  # Save custom with nothing typed
     stays(lambda: app.digest() == external, "publications.json after Save custom without input")
     close_and_wait(app)
     # Restart: saved dates persist and the external edit is not reverted.
@@ -2747,8 +2796,10 @@ def calendar_drag_scrolls_at_the_edge(ctx):
     img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
     region = list_view(img)[0]
     tuesday = day_cell(img, thumbs(img, palette)[q4])
-    # Tuesdays after queue-4's in view, partly shown ones included: each is a week later.
-    later = [c for c in img.boxes(DAY, region, 40, 1) if abs(c[0] - tuesday[0]) <= 2 and c[1] > tuesday[1]]
+    # Tuesdays after queue-4's in view, each a week later: those showing 20 px or more. A
+    # Tuesday shown less has its free places more than 20 px below the list, where `unseen`
+    # counts them as out of view.
+    later = [c for c in img.boxes(DAY, region, 40, 20) if abs(c[0] - tuesday[0]) <= 2 and c[1] > tuesday[1]]
     start, edge = hold_at_bottom(app, palette, colors, q1)
 
     def unseen(img):
@@ -2877,7 +2928,9 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
     for _ in range(30):
         app.key("Tab")
         try:
-            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 2)
+            # A probe of this capture size takes over 2 s: leave room for a second one, as the
+            # first can capture the board before the app applied the Tab and miss queue-1.
+            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 6)
             break
         except Failure:
             pass
@@ -2891,7 +2944,7 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
 
     img, side, _ = select_card(app, palette, q1)
     digest = app.digest()
-    date = inputs(img, area(side))[0]
+    date = date_inputs(img, side)[0]
     app.click((date[0] + 8, date[1] + date[3] // 2))
     app.key("l")
     stays(lambda: preview_in_panel(app.shot(), palette, q1), "the panel while typing L in the Date field")
@@ -2957,6 +3010,260 @@ def calendar_panel_deletes_its_publication(ctx):
     check(artwork.exists(), f"deleting the entry removed its artwork {artwork}")
     app.look(lambda img: not panel(img) and name not in thumbs(img, palette) and img,
              "the panel to close and the card to leave the strip").save(ctx.root / "deleted.png")
+    close_and_wait(app)
+
+
+def blank_strip(app, keep):
+    """Keeps only the first `keep` of the gallery's blank rows, which are pinned, and takes
+    their date off: they show in the Unscheduled strip whatever the day. The other rows go, or
+    their dates, decades ahead, would make a board of hundreds of months that every keystroke
+    lays out again, slow enough to split a burst of typing into several saves. Refresh then
+    shows them. Returns the kept rows."""
+    marked = [row for row in app.rows() if needs_generation(row)][:keep]
+    kept = {row["uuid"] for row in marked}
+
+    def change(rows):
+        rows[:] = [row for row in rows if row["uuid"] in kept]
+        for row in rows:
+            row.pop("apparitionTimestampIfDifferentThanSubmission")
+
+    app.edit_rows(change)
+    press_footer(app, 0)  # Refresh
+    return marked
+
+
+def tinted(img, thumb, color, base=0x22):
+    """Pixels of the badges under the card thumbnail `thumb` that blend `color` into the dark
+    card or badge background: on every channel the same share of it, at least 40 %. Badges sit
+    at fractional positions, so their outlines and strokes rarely hit the exact colour."""
+    x, y, w, h = thumb
+    data, target = crop(img, (x - 4, y + h, w + 8, 40)), [c - base for c in color]
+    count = 0
+    for i in range(0, len(data), 3):
+        share = [(data[i + k] - base) / target[k] for k in range(3) if abs(target[k]) >= 30]
+        count += bool(share) and min(share) >= 0.4 and max(share) - min(share) <= 0.25
+    return count
+
+
+@story
+def calendar_panel_describe_save_failure_retry_and_restart(ctx):
+    """An unsent card's panel edits its draft: a burst of typing in Title, with Unicode and
+    literal markup, saves once or twice; a multi-line Description persists verbatim and Escape
+    leaves it with the panel open; Save draft persists; a failed save keeps the text and Retry
+    save lands it; closing saves a dirty title; the text survives a restart. The panel stays on
+    its card throughout, and L and l typed in the fields never toggle the focused card's lock."""
+    app = ctx.launch("gallery", size=(1100, 1500))
+    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
+    target = blank_strip(app, 1)[0]
+    name, stored = target["files"][0]["basename"], lambda: app.row(target["uuid"])
+    navigate(app, "Calendar")
+    strip_card(app, palette, name)
+    # With the card focused, an L reaching the board would toggle its lock: typed in a field,
+    # none may. Its lock is on and it has no date, so a toggle would change scheduleIsManual.
+    app.park()
+    app.key("Tab")
+    app.look(lambda img: outlined(img, palette, name), f"Tab to outline {name}")
+    check(stored()["scheduleIsManual"], f"{name} is not locked")
+
+    def fields():
+        """Title, Description, Generate and Save draft, located afresh while the panel shows
+        the card: a header status line appearing after a save can move them."""
+        img, side, _ = app.look(lambda img: preview_in_panel(img, palette, name), f"{name}'s panel")
+        found = panel_fields(img, side)
+        check(found, "the unsent panel shows no Title and Description")
+        return found
+
+    title, editor, _, save = fields()
+    # Debounced title: one burst of keystrokes is one save, with Unicode and literal markup.
+    typed = "Édité ✓ 雪 <i>raw</i> & more"
+    watch = InodeWatch(app.json_path)
+    type_into(app, title, typed)
+    wait_until(lambda: stored()["title"] == typed, "debounced title save")
+    saves = watch.stop()
+    check(1 <= saves <= 2, f"{len(typed)} keystrokes caused {saves} saves")
+    # Multiline description: newlines and literal markup persist verbatim.
+    lines = ["Line A <b>not bold</b> 雪", "", "Line C — ünïcödé [x](y)"]
+    title, editor, _, save = fields()
+    type_into(app, editor, None, lines)
+    wait_until(lambda: stored()["description"] == "\n".join(lines), "description save")
+    app.key("Escape")
+    stays(lambda: preview_in_panel(app.shot(), palette, name), "the panel after Escape in Description", 1)
+    check(stored()["scheduleIsManual"] and outlined(app.last, palette, name),
+          "L typed in Description toggled the lock or moved the card focus")
+    app.last.save(ctx.root / "described.png")
+    # Explicit save: Save draft persists before the debounce would.
+    title, editor, _, save = fields()
+    type_into(app, title, "Explicit save")
+    app.click(center(save))
+    wait_until(lambda: stored()["title"] == "Explicit save", "explicit save", 5)
+    # Failure keeps the dirty field; Retry save lands it once the store is writable again.
+    digest = app.digest()
+    status = header_status(app.shot())
+    app.fixture.chmod(0o555)
+    try:
+        type_into(app, title, "Kept through failure ✓")
+        app.look(lambda img: header_status(img) != status, "a save failure message", 20)
+        stays(lambda: app.digest() == digest, "publications.json after a failed save", 2)
+    finally:
+        app.fixture.chmod(0o755)
+    fields()
+    app.last.save(ctx.root / "failed.png")
+    press_footer(app, 1)  # Retry save
+    wait_until(lambda: stored()["title"] == "Kept through failure ✓", "retried save")
+    app.look(lambda img: header_status(img) == status, "the retried save's status")
+    # Closing with an unsaved edit saves it before exiting.
+    title, editor, _, save = fields()
+    type_into(app, title, "Saved by close")
+    close_and_wait(app)
+    check(stored()["title"] == "Saved by close", "close lost the dirty title")
+    check(stored()["scheduleIsManual"], "L or l typed in a field toggled the card's lock")
+    app = ctx.launch("gallery", size=(1100, 1500))
+    check(stored()["description"] == "\n".join(lines), "restart lost the description")
+    navigate(app, "Calendar")
+    img, side, _ = strip_card(app, palette, name)
+    check(panel_fields(img, side), "the restarted panel shows no Title and Description")
+    img.save(ctx.root / "restarted.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_panel_generate_install_consent(ctx):
+    """Local Ollama and a model not installed, chosen in the toolbar; Generate in the panel asks
+    to install, in the toolbar: Cancel neither pulls nor chats, a model change while it asks is
+    ignored, and Confirm pulls then generates with that model. The panel's state line and the
+    card's badge then show the result."""
+    app = ctx.launch("gallery", settings={"installed_models": ["gemma4:31b"]}, size=(1440, 900))
+    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
+    marked = blank_strip(app, 1)[0]
+    name = marked["files"][0]["basename"]
+    navigate(app, "Calendar")
+    openrouter, local, small, large = app.look(lambda img: len(found := toolbar(img)) == 5 and found,
+                                               "the toolbar's choices and Generate missing")[:4]
+    for choice in (local, small):
+        app.click(center(choice))
+        app.look(lambda img: pressed(img, choice), "provider/model choice")
+    strip_card(app, palette, name)
+    # The panel narrows the board, so the toolbar's choices may move: locate them afresh.
+    openrouter, local, small, large = toolbar(app.last)[:4]
+
+    def generate():
+        img, side, _ = app.look(lambda img: preview_in_panel(img, palette, name), f"{name}'s panel")
+        app.click(center(panel_fields(img, side)[2]))  # Generate
+        return app.look(notice, "install consent")
+
+    def pulls():
+        return [call for call in app.lines("http-calls.jsonl") if call["path"] in ("/api/pull", "/api/chat")]
+
+    _, (confirm, cancel) = generate()
+    app.last.save(ctx.root / "consent.png")
+    app.click(center(cancel))
+    app.look(lambda img: not notice(img), "consent to close")
+    stays(lambda: not pulls(), "no pull after refusal")
+    # Stale consent: the app refuses a newer model choice while consent is pending, so the
+    # consent can only act on the selection it names.
+    _, (confirm, cancel) = generate()
+    app.click(center(large))
+    app.park()
+    stays(lambda: pressed(app.shot(), small) and not pressed(app.shot(), large),
+          "the model choice while consent is pending", 2)
+    stays(lambda: not pulls(), "no pull or generation while consent is pending", 1)
+    app.click(center(cancel))
+    app.look(lambda img: not notice(img), "consent to close")
+    # Fresh consent for the current choice installs that model, then generates.
+    _, (confirm, cancel) = generate()
+    app.click(center(confirm))
+    wait_until(lambda: [c["path"] for c in pulls()] == ["/api/pull", "/api/chat"], "pull then chat")
+    check(all(c["model"] == "gemma4:26b-a4b" for c in pulls()), f"wrong model {pulls()}")
+    wait_until(lambda: app.row(marked["uuid"])["title"].startswith("Fixture generated"), "generated title")
+
+    def shown(img):
+        """Generated (green) in the panel; a done badge (green, the missing one's red gone)."""
+        found = preview_in_panel(img, palette, name)
+        thumb = in_strip(img, palette).get(name)
+        return (found and thumb and img.stems(TODAY, area(found[1]))
+                and tinted(img, thumb, TODAY) >= 8 and tinted(img, thumb, ERROR) < 8 and img)
+
+    app.park()
+    app.look(shown, "the panel's Generated line and the card's done badge").save(ctx.root / "generated.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_generate_missing_badges_and_summary(ctx):
+    """Generate missing (N) in the toolbar runs the batch: while one record is held, exactly its
+    card shows the generating badge and the summary line shows; a second press writes nothing.
+    Once released, the store holds the generated records with the failed one still blank, the
+    badges show done and failed, and the summary changed again."""
+    # The first chat reply fails and the third waits for the release below, so the running
+    # state is checked while it cannot move; the long deadline keeps the held record alive.
+    settings = {"installed_models": ["gemma4:31b"], "local_failures": 1, "local_hold": 3,
+                "ai_timeout_ms": 60000}
+    app = ctx.launch("gallery", settings=settings, size=(1440, 900))
+    palette = Palette.manifest(app.fixture / "gallery-fixture-manifest.json")
+    marked = blank_strip(app, 3)
+    names = [row["files"][0]["basename"] for row in marked]
+    navigate(app, "Calendar")
+    app.look(lambda img: set(names) <= in_strip(img, palette).keys(), "the three blank cards in the strip")
+    openrouter, local, small, large = app.look(lambda img: len(found := toolbar(img)) == 5 and found,
+                                               "the toolbar's choices and Generate missing")[:4]
+    for choice in (local, large):  # the installed model
+        app.click(center(choice))
+        app.look(lambda img: pressed(img, choice), "provider/model choice")
+    app.park()
+    generate = toolbar(app.shot())[4]
+    y = generate[1] + generate[3] + 2
+    summary = (0, y, board(app.last)[2], 24)  # the line under the choices
+    # The idle line is the local fit's, once its result replaces the short "Checking…".
+    idle = app.look(lambda img: img.stems(INK, (400, y, board(img)[2], y + 24)) and crop(img, summary),
+                    "the local fit line")
+    app.click(center(generate))
+    app.park()
+    wait_until(lambda: (app.fixture / "local-chat-held").exists(), "the third chat reply held")
+    # The batch runs in its Admitted order, which its chat requests follow: the record held
+    # is the marked one not yet requested.
+    uuid_of = {row["files"][0]["basename"]: row["uuid"] for row in marked}
+    asked = [uuid_of[palette.name[tuple(call["image_rgb"])]]
+             for call in app.lines("http-calls.jsonl") if call["path"] == "/api/chat"]
+    check(len(asked) == 2, f"chat requests before the hold: {asked}")
+    batch = asked + [uuid for uuid in uuid_of.values() if uuid not in asked]
+    held = app.row(batch[2])["files"][0]["basename"]
+
+    def one_active(img):
+        strip = in_strip(img, palette)
+        active = [name for name in names if name in strip and tinted(img, strip[name], ACCENT) >= 8]
+        return active == [held] and img
+
+    running = app.look(one_active, "exactly the held card's generating badge")
+    running.save(ctx.root / "running.png")
+    check(crop(running, summary) != idle, "no batch summary while running")
+    second, third = (app.row(uuid) for uuid in batch[1:])
+    check(not needs_generation(second) and needs_generation(third),
+          "an earlier record not persisted while the batch runs")
+    # A second press while the batch runs is refused on the status line and writes nothing.
+    digest, status = app.digest(), header_status(running)
+    app.click(center(toolbar(running)[4]))
+    app.park()
+    app.look(lambda img: header_status(img) != status, "the second press's refusal")
+    stays(lambda: app.digest() == digest, "publications.json after a second press", 2)
+    (app.fixture / "local-chat-release").write_text("release")
+    wait_until(lambda: not needs_generation(app.row(batch[2])), "the last record")
+
+    def settled(img):
+        """No generating badge; done badges on the generated cards and a failed one on the
+        failed card, once the last reload lands."""
+        strip = in_strip(img, palette)
+        if not set(names) <= strip.keys():
+            return None
+        by_uuid = {uuid_of[name]: strip[name] for name in names}
+        return (not any(tinted(img, box, ACCENT) >= 8 for box in by_uuid.values())
+                and all(tinted(img, by_uuid[uuid], TODAY) >= 8 for uuid in batch[1:])
+                and tinted(img, by_uuid[batch[0]], ERROR) >= 8 and img)
+
+    finished = app.look(settled, "done and failed badges and no card generating")
+    finished.save(ctx.root / "finished.png")
+    check(crop(finished, summary) != crop(running, summary), "the summary did not change")
+    failed = app.row(batch[0])
+    check(needs_generation(failed), f"failed record {failed}")
     close_and_wait(app)
 
 

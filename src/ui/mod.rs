@@ -2122,6 +2122,18 @@ impl App {
         sent: SentDraft,
         result: Result<(), String>,
     ) -> Task<Message> {
+        // The store now holds exactly the sent text: patch the row rather than reload, which
+        // would move a clean editor's cursor, reload thumbnails and end the move markers.
+        if result.is_ok()
+            && let Some(row) = (self.publications.iter_mut().flatten())
+                .find(|row| row.get("uuid").and_then(Value::as_str) == Some(&uuid))
+        {
+            for (key, field) in [("title", &sent.title), ("description", &sent.description)] {
+                if let Some(field) = field {
+                    row[key] = field.text.clone().into();
+                }
+            }
+        }
         if let Some(draft) = self.drafts.get_mut(&uuid) {
             match result {
                 Ok(()) => {
@@ -6024,6 +6036,53 @@ done
         );
     }
 
+    /// While a generation runs, single or batch, a drag and the panel's date controls are
+    /// refused naming the generation, not a save; a real save keeps its own wording.
+    #[test]
+    fn a_calendar_move_during_a_generation_says_to_wait_for_it() {
+        let (mut app, _root) = app();
+        app.publications = Some(vec![calendar_row(1, "a.png"), calendar_row(2, "b.png")]);
+        app.active_tab = Tab::Calendar;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        let generation = "Wait for generation to finish before moving a card";
+        let save = "Wait for the current save to finish before moving a card";
+        let running = BatchProgress::Running {
+            ids: vec![uuid(2)],
+            active: None,
+            done: 0,
+            failed: 0,
+        };
+        // Generate on card 2 only, then a batch still preparing, with no card queued yet.
+        for batched in [false, true] {
+            app.busy = true;
+            app.generation_states.clear();
+            app.batch = batched.then(|| running.clone());
+            if !batched {
+                app.generation_states
+                    .insert(uuid(2), GenerationState::Generating);
+            }
+            for message in [
+                Message::CalendarGrab(uuid(1)),
+                Message::SetLock {
+                    uuid: uuid(1),
+                    locked: true,
+                },
+            ] {
+                app.result = None;
+                let task = app.update(message);
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert!(app.calendar_drag.is_none());
+                assert_eq!(app.status_message(), Some(generation));
+            }
+        }
+        (app.batch, app.busy) = (None, true);
+        app.generation_states.clear();
+        let _ = app.update(Message::CalendarGrab(uuid(1)));
+        assert_eq!(app.status_message(), Some(save), "a save keeps its wording");
+        let after = std::fs::read(&app.application.store().paths().json).unwrap();
+        assert_eq!(before, after);
+    }
+
     /// Delete… asks first: Cancel writes nothing, a queued generation refuses, and Confirm
     /// removes the entry and its unsaved input; the panel closes and the artwork stays.
     #[tokio::test(flavor = "current_thread")]
@@ -6065,9 +6124,206 @@ done
         assert!(root.path().join("1.png").exists(), "the artwork stays");
     }
 
-    /// A panel field query: runs `task`, answering its focus query as a focused panel field
-    /// would (`focused`) or as a board without one; returns what it produced.
-    async fn with_panel_field(task: Task<Message>, focused: bool) -> Vec<Message> {
+    #[test]
+    fn calendar_panel_describes_only_an_unsent_publication() {
+        let (app, _root) = app();
+        let unsent = calendar_row(1, "a.png");
+        let mut sent = calendar_row(2, "b.png");
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        assert!(describe::panel_fields(&app, &unsent).is_some());
+        assert!(describe::panel_fields(&app, &sent).is_none());
+    }
+
+    /// Undelivered `art_row`s, blank for those in `blank`.
+    fn describe_rows(root: &Path, count: u64, blank: &[u64]) -> Vec<Value> {
+        (1..=count)
+            .map(|n| {
+                let mut row = art_row(root, n);
+                if blank.contains(&n) {
+                    (row["title"], row["description"]) = ("".into(), "".into());
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn first_badge(app: &App, n: u64) -> calendar::Badge {
+        calendar::badges(app, app.publication(&uuid(n)).unwrap()).remove(0)
+    }
+
+    /// A panel edit lands through the draft; the row is patched in place, so the badge and the
+    /// missing count follow without a reload, and the cursor, thumbnails and markers stay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_save_updates_badges_and_count_without_a_reload() {
+        use iced::widget::text_editor::{Action, Edit};
+        let root = tempfile::tempdir().unwrap();
+        let mut app =
+            loaded_offline_app(root.path(), &describe_rows(root.path(), 2, &[1, 2])).await;
+        app.active_tab = Tab::Calendar;
+        let id = uuid(1);
+        let _ = app.update(Message::SelectCalendarCard(Some(id.clone())));
+        app.calendar_moved.insert(uuid(2), "from Tue 8".into());
+        let thumb = Some(Ok(root.path().join("thumb.png")));
+        app.calendar_previews.insert(id.clone(), thumb.clone());
+        let missing = app.marked_generation_ids().len();
+        assert_eq!(first_badge(&app, 1).text, "D-");
+        edit(&mut app, &id, Field::Title, "Sea queen");
+        let paste = Edit::Paste(Arc::new("Described".into()));
+        let _ = app.update(Message::DescriptionAction {
+            uuid: id.clone(),
+            action: Action::Edit(paste),
+        });
+        let cursor = app.description_editors[&id].cursor();
+        let messages = send(&mut app, Message::SaveDraft(id.clone())).await;
+        assert!(
+            !(messages.iter()).any(|message| matches!(message, Message::LoadFinished(..))),
+            "{messages:?}"
+        );
+        assert_eq!(stored(&app, &id), ("Sea queen".into(), "Described".into()));
+        assert_eq!(first_badge(&app, 1).text, "D+");
+        assert_eq!(app.marked_generation_ids().len(), missing - 1);
+        assert_eq!(app.description_editors[&id].text(), "Described");
+        assert_eq!(app.description_editors[&id].cursor(), cursor);
+        assert_eq!(
+            app.calendar_moved.get(&uuid(2)).map(String::as_str),
+            Some("from Tue 8")
+        );
+        assert_eq!(app.calendar_previews.get(&id), Some(&thumb));
+        assert_eq!(app.calendar_selected, Some(id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_description_badge_shows_the_generation_state_until_refresh() {
+        use calendar::Tone::{Accent, Bad, Good, Muted};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = loaded_offline_app(root.path(), &describe_rows(root.path(), 4, &[4])).await;
+        let states = [
+            GenerationState::Queued,
+            GenerationState::Generating,
+            GenerationState::Generated,
+            GenerationState::Failed("offline".into()),
+        ];
+        for (n, state) in (1..).zip(states) {
+            app.generation_states.insert(uuid(n), state);
+        }
+        let badge = |app: &App, n| {
+            let badge = first_badge(app, n);
+            (badge.text, badge.tone)
+        };
+        let shown = |app: &App| (1..=4).map(|n| badge(app, n)).collect::<Vec<_>>();
+        let expected = [("AI.", Muted), ("AI~", Accent), ("AI+", Good), ("AIx", Bad)];
+        assert_eq!(
+            shown(&app),
+            expected.map(|(text, tone)| (text.to_owned(), tone))
+        );
+        send(&mut app, Message::Refresh).await;
+        let expected = [("AI.", Muted), ("AI~", Accent), ("D+", Good), ("D-", Bad)];
+        assert_eq!(
+            shown(&app),
+            expected.map(|(text, tone)| (text.to_owned(), tone))
+        );
+    }
+
+    /// From the panel, a queued or generating card refuses every edit, save, generation and
+    /// delete with the wait message, and a second batch says one is running; nothing is written.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_busy_refusals_leave_the_store_unchanged() {
+        use iced::widget::text_editor::{Action, Edit};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = loaded_offline_app(root.path(), &describe_rows(root.path(), 2, &[])).await;
+        app.active_tab = Tab::Calendar;
+        let id = uuid(1);
+        let _ = app.update(Message::SelectCalendarCard(Some(id.clone())));
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        for state in [GenerationState::Queued, GenerationState::Generating] {
+            app.generation_states.insert(id.clone(), state);
+            for message in [
+                Message::Edited {
+                    uuid: id.clone(),
+                    field: Field::Title,
+                    text: "Refused".into(),
+                },
+                Message::DescriptionAction {
+                    uuid: id.clone(),
+                    action: Action::Edit(Edit::Insert('x')),
+                },
+                Message::SaveDraft(id.clone()),
+                Message::GenerateOne(id.clone()),
+                Message::AskDeletePublication(id.clone()),
+            ] {
+                app.result = None;
+                let task = app.update(message);
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert_eq!(app.status_message(), Some(WAIT_FOR_GENERATION));
+            }
+        }
+        assert!(app.drafts.is_empty());
+        assert_eq!(app.description_editors[&id].text(), "Description");
+        assert_eq!(app.pending_publication_delete, None);
+        app.batch = Some(BatchProgress::Running {
+            ids: vec![id],
+            active: Some(0),
+            done: 0,
+            failed: 0,
+        });
+        let task = app.update(Message::GenerateMarked);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert_eq!(
+            app.status_message(),
+            Some("A batch generation is already running")
+        );
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_panel_delete_discards_the_unsaved_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = loaded_offline_app(root.path(), &describe_rows(root.path(), 2, &[])).await;
+        app.active_tab = Tab::Calendar;
+        let id = uuid(1);
+        let _ = app.update(Message::SelectCalendarCard(Some(id.clone())));
+        edit(&mut app, &id, Field::Title, "Unsaved");
+        let _ = app.update(Message::AskDeletePublication(id.clone()));
+        send(&mut app, Message::ConfirmDeletePublication).await;
+        let json = app.application.store().paths().json.clone();
+        let rows = app.application.store().read().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uuid"], uuid(2));
+        assert!(!app.drafts.contains_key(&id));
+        assert!(!app.description_editors.contains_key(&id));
+        let deleted = std::fs::read(&json).unwrap();
+        tokio::time::sleep(Duration::from_millis(drafts::DEBOUNCE_MS + 50)).await;
+        assert!(send(&mut app, Message::Tick).await.is_empty());
+        assert_eq!(std::fs::read(&json).unwrap(), deleted);
+    }
+
+    #[test]
+    fn calendar_generate_missing_counts_and_starts_nothing_at_zero() {
+        let (mut app, _root) = app();
+        let mut blank_title = calendar_row(1, "a.png");
+        blank_title["title"] = "".into();
+        let mut blank_description = calendar_row(2, "b.png");
+        blank_description["description"] = " ".into();
+        let mut sent_blank = calendar_row(3, "c.png");
+        sent_blank["title"] = "".into();
+        sent_blank["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let complete = calendar_row(4, "d.png");
+        app.publications = Some(vec![blank_title, blank_description, sent_blank.clone()]);
+        assert_eq!(app.marked_generation_ids(), [uuid(1), uuid(2)]);
+        app.publications = Some(vec![sent_blank, complete]);
+        assert!(app.marked_generation_ids().is_empty());
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        let task = app.update(Message::GenerateMarked);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.batch.is_none() && !app.busy);
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+    }
+
+    /// A panel field query: runs `task`, answering its focus query as the panel field with id
+    /// `focused` would, or as a board without one; returns what it produced.
+    async fn with_panel_field(task: Task<Message>, focused: Option<&'static str>) -> Vec<Message> {
         struct Field;
         impl iced::advanced::widget::operation::Focusable for Field {
             fn is_focused(&self) -> bool {
@@ -6081,8 +6337,8 @@ done
         while let Some(action) = actions.next().await {
             match action {
                 Action::Widget(mut operation) => {
-                    if focused {
-                        let id = iced::advanced::widget::Id::new(schedule::DATE_INPUT);
+                    if let Some(focused) = focused {
+                        let id = iced::advanced::widget::Id::new(focused);
                         operation.focusable(Some(&id), iced::Rectangle::default(), &mut Field);
                     }
                     let _ = operation.finish();
@@ -6121,16 +6377,23 @@ done
             let _ = app.update(captured.unwrap());
             unchanged(&app);
         }
-        for key in [
-            Message::PublishKeyboardNext { reverse: false },
-            Message::PublishKeyboardEnter,
+        // The date field, and the title and description fields above it.
+        for field in [
+            schedule::DATE_INPUT,
+            describe::TITLE_INPUT,
+            describe::DESCRIPTION_EDITOR,
         ] {
-            let task = app.update(key);
-            assert!(with_panel_field(task, true).await.is_empty());
-            unchanged(&app);
+            for key in [
+                Message::PublishKeyboardNext { reverse: false },
+                Message::PublishKeyboardEnter,
+            ] {
+                let task = app.update(key);
+                assert!(with_panel_field(task, Some(field)).await.is_empty());
+                unchanged(&app);
+            }
         }
         let task = app.update(Message::PublishKeyboardNext { reverse: false });
-        for message in with_panel_field(task, false).await {
+        for message in with_panel_field(task, None).await {
             let _ = app.update(message);
         }
         assert_eq!(

@@ -527,6 +527,33 @@ async fn cancel_missing_model_consent_keeps_saved_bytes_and_never_pulls_or_chats
     assert!(calls.iter().all(|call| call["path"] == "/api/tags"));
 }
 
+/// Generate from the Calendar panel asks to install in the toolbar, in view over the board;
+/// Cancel closes it without a pull or a chat.
+#[tokio::test]
+async fn calendar_toolbar_shows_the_install_consent() {
+    let f = Fixture::new();
+    f.write(json!([blank_row(1)]));
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    let (mut app, server) = good_local_status_app(&f, false);
+    let _ = app.update(Message::Navigate(Tab::Calendar));
+    assert_eq!(app.current_tab(), Tab::Calendar);
+    select_local(&mut app).await;
+    let _ = app.update(Message::SelectCalendarCard(Some(id(1))));
+    assert!(describe::consent_row(&app).is_none());
+    let checked = common::ui::first_output(app.update(Message::GenerateOne(id(1)))).await;
+    let _ = app.update(checked);
+    assert!(app.local_install_consent_pending());
+    assert!(describe::consent_row(&app).is_some());
+    let _ = app.update(Message::CancelLocalInstall);
+    assert!(describe::consent_row(&app).is_none());
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), before);
+    let calls = server.requests();
+    assert!(
+        calls.iter().all(|call| call["path"] == "/api/tags"),
+        "{calls:?}"
+    );
+}
+
 #[tokio::test]
 async fn older_target_fit_result_cannot_authorize_newer_target_consent() {
     let f = Fixture::new();
