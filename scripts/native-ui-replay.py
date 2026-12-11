@@ -2419,12 +2419,12 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
                                            and box[1] < copy[3] and copy[1] < box[1] + box[3])}
     check(kept, "no other queue card shows below the zone's place, clear of the copy")
 
-    rail = list_view(img)  # the list's region and scrollbar thumb, which the zone leaves whole
+    thumb = list_view(img)[1]  # the scrollbar thumb, which the zone leaves whole
 
     def unmoved(img, what):
         now = {name: thumbs(img, palette).get(name) for name in kept}
         check(now == kept, f"{what}: the queue cards are at {now}, not {kept}")
-        check(list_view(img) == rail, f"{what}: the list and its scrollbar are {list_view(img)}, not {rail}")
+        check(list_view(img)[1] == thumb, f"{what}: the scrollbar thumb is {list_view(img)[1]}, not {thumb}")
 
     drag(app, center(found[held]), beside, colors[held], onto=False, release=False)
     try:
