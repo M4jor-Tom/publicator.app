@@ -2394,6 +2394,34 @@ mod tests {
         assert!(on_board.count() == 6 && events.iter().all(|e| !strip.contains(&&json!(e.uuid))));
     }
 
+    /// Every publication shows exactly once, on a day or in the strip, whatever its platform
+    /// entries, date or profile.
+    #[test]
+    fn every_row_lands_once_on_the_board_or_in_the_strip() {
+        let mut config = Config::default();
+        config.schedule.insert("timezone".into(), "UTC".into());
+        let now = utc(2026, 1, 5, 12, 0);
+        let unsent = json!([{"platformName": "deviantart", "state": "unpublished"}]);
+        let mut rows = [
+            row(1, Some(utc(2026, 1, 6, 20, 0)), false),
+            row(2, None, false),
+            row(3, Some(utc(2026, 1, 8, 9, 0)), false),
+            row(4, None, false),
+            row(5, Some(utc(2026, 1, 6, 20, 0)), false),
+        ];
+        rows[2]["apparitions"] = unsent.clone();
+        rows[3]["apparitions"] = unsent;
+        rows[4]["scheduleProfile"] = "unconfigured".into();
+        let events = timeline(&rows).unwrap();
+        let board = board(&rows, &events, &config, &Default::default(), now).unwrap();
+        let on_days = board.days.values().flatten().flat_map(Item::cards);
+        let mut shown = (on_days.map(|(_, row)| row["uuid"].as_str().unwrap()))
+            .chain(board.strip.iter().map(|row| row["uuid"].as_str().unwrap()))
+            .collect::<Vec<_>>();
+        shown.sort();
+        assert_eq!(shown, ["row-1", "row-2", "row-3", "row-4", "row-5"]);
+    }
+
     /// A drop on a slot card or free place gives that place as the board counts it, in the
     /// slot's own profile; a day from today on without an upcoming slot gives the day. A past
     /// day, a card that cannot be displaced, the strip, a slot day's empty part and wherever

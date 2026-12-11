@@ -20,10 +20,9 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 ## Native UI
 
 - Calendar, left out of #51's first slice: unschedule a card by dropping it on the Unscheduled strip (highlighted as a target during a drag of a dated card), on an empty "Unscheduled" drop zone shown during a drag when no publication is undated, or with the panel's Unschedule, through a new shared operation that removes the date and the lock. Open: how an unscheduled row stays out of repack, and which rows the strip lists.
-- Calendar, left out of #53's describing slice: remove the Describe tab (its list, the Grid/Rows layouts, its stories, tests and scenarios), now that the Calendar's panel and toolbar describe, and make Open publication open only Publish (#57).
 - Calendar: `calendar::view` lays out the whole board, every month through the last publication's, on every message, so each keystroke in the panel's fields re-lays out hundreds of months when a date lies decades ahead and typing lags. Build only the months near the viewport, or cache the board between messages that do not change rows.
 
-- Describe/Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.
+- Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.
 
 ## Testing
 

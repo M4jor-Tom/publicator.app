@@ -69,14 +69,6 @@ pub fn cards<'a>(children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         .into()
 }
 
-/// Cards stacked one per full-width row.
-pub fn rows<'a>(children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-    iced::widget::Column::with_children(children)
-        .spacing(8)
-        .width(Length::Fill)
-        .into()
-}
-
 pub fn card<'a>(content: impl Into<Element<'a, Message>>) -> Container<'a, Message> {
     container(content)
         .padding(12)
@@ -319,7 +311,7 @@ pub fn cell(_: &Theme) -> container::Style {
     }
 }
 
-/// The active generation's label: the only accent-filled box on a Describe card.
+/// The active generation's label: the only accent-filled box in the Calendar panel.
 pub fn active(_: &Theme) -> container::Style {
     container::Style {
         text_color: Some(color!(0x111111)),

@@ -6,7 +6,6 @@ use common::{
     http::{Reply, completion},
     id, row, thumbs, with_blank_metadata,
 };
-use iced::Element;
 use publicator::{
     application::Application,
     application::BatchEvent,
@@ -828,7 +827,7 @@ async fn row_previews_load_the_shown_rows_of_the_active_tab() {
     }
     f.write(json!(rows));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Describe));
+    let task = app.update(Message::Navigate(Tab::Publish));
     common::ui::settle(&mut app, task).await;
     assert!(thumbs(&f).is_empty(), "nothing is on screen yet");
     let task = app.update(shown(id(10), true));
@@ -851,7 +850,7 @@ async fn row_preview_loads_for_a_hash_recorded_as_file_sha512sum() {
     publication["files"][0] = json!({"basename": "1.png", "fileSha512sum": digest});
     f.write(json!([publication]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Describe));
+    let task = app.update(Message::Navigate(Tab::Publish));
     common::ui::settle(&mut app, task).await;
     let task = app.update(shown(id(1), true));
     common::ui::settle(&mut app, task).await;
@@ -869,7 +868,7 @@ async fn row_without_recorded_hash_reports_an_error_not_an_unverified_preview() 
     publication["files"][0] = json!({"basename": "1.png"});
     f.write(json!([publication]));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Describe));
+    let task = app.update(Message::Navigate(Tab::Publish));
     common::ui::settle(&mut app, task).await;
     let effects = common::ui::send(&mut app, shown(id(1), true)).await;
     assert!(
@@ -883,13 +882,13 @@ async fn row_without_recorded_hash_reports_an_error_not_an_unverified_preview() 
 }
 
 #[tokio::test]
-async fn describe_rows_sharing_a_basename_each_preview_their_recorded_file() {
+async fn rows_sharing_a_basename_each_preview_their_recorded_file() {
     let f = Fixture::new();
     let (rows, _, mut expected) = f.namesake_rows();
     expected.sort();
     f.write(json!(rows));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Describe));
+    let task = app.update(Message::Navigate(Tab::Publish));
     common::ui::settle(&mut app, task).await;
     for n in [1, 2] {
         let effects = common::ui::send(&mut app, shown(id(n), true)).await;
@@ -1041,7 +1040,7 @@ async fn dirty_draft_is_saved_before_single_generation_starts() {
 }
 
 #[tokio::test]
-async fn failed_single_generation_can_be_retried_from_describe() {
+async fn failed_single_generation_can_be_retried() {
     use common::http::{Reply, Server};
 
     let f = Fixture::new();
@@ -1148,36 +1147,6 @@ async fn startup_model_option_selects_the_model_sent_to_the_provider() {
     let requests = server.requests();
     server.finish();
     assert_eq!(requests[0]["body"]["model"], "google/gemma-4-31b-it:free");
-}
-
-#[test]
-fn describe_view_constructs_from_loaded_state() {
-    let f = Fixture::new();
-    let (app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let _: Element<'_, Message> = describe::view(&app);
-    assert_eq!(VISION_MODELS.len(), 2);
-}
-
-#[tokio::test]
-async fn describe_layout_starts_in_rows_and_keeps_the_choice_in_memory_only() {
-    let f = Fixture::new();
-    f.write(json!([row(1)]));
-    let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    assert_eq!(app.describe_layout(), describe::DescribeLayout::Rows);
-    let _ = app.update(Message::SelectDescribeLayout(
-        describe::DescribeLayout::Grid,
-    ));
-    let _: Element<'_, Message> = describe::view(&app);
-    common::ui::send(&mut app, Message::Navigate(Tab::Publish)).await;
-    common::ui::send(&mut app, Message::Navigate(Tab::Describe)).await;
-    common::ui::send(&mut app, Message::Refresh).await;
-    assert_eq!(app.describe_layout(), describe::DescribeLayout::Grid);
-    assert!(
-        !f.path(".publicator/ui.json").exists(),
-        "the choice is not saved"
-    );
-    let (restarted, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    assert_eq!(restarted.describe_layout(), describe::DescribeLayout::Rows);
 }
 
 #[tokio::test]
@@ -1412,7 +1381,7 @@ async fn batch_level_failure_clears_its_queued_cards_and_reports_the_error() {
 }
 
 #[tokio::test]
-async fn describe_keeps_one_active_card_and_counts_publications_across_openrouter_retry() {
+async fn batch_keeps_one_active_card_and_counts_publications_across_openrouter_retry() {
     use common::http::{Server, manual_clock, received};
     let f = Fixture::new();
     f.write(json!([f.marked_row(1), f.marked_row(2)]));
