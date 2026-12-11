@@ -1744,8 +1744,10 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     date = date_inputs(img, side)[0]
     text = (date[0] + 3, date[1] + 3, date[2] - 6, date[3] - 6)  # inside its focus border
     pristine = crop(img, text)
-    title = panel_fields(img, side)[0]
-    old_title = crop(img, title)
+    x, y, w, h = panel_fields(img, side)[0]
+    # The long saved title paints ink here; an empty input's short placeholder does not.
+    title_tail = (x + 65, y + 5, w - 75, h - 10)
+    check(not clear(img, title_tail, WHITE), "the saved title does not reach the probe")
     type_into(app, date, "2032-12-31")
     app.look(lambda img: crop(img, text) != pristine, "typed custom date")
     other = next(row for row in app.rows() if row["apparitions"] and not is_delivered(row))
@@ -1754,7 +1756,7 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     def edit_external(rows):
         by_uuid = {row["uuid"]: row for row in rows}
         by_uuid[other["uuid"]]["apparitionTimestampIfDifferentThanSubmission"] = shifted
-        by_uuid[strip[3]["uuid"]]["title"] = "Externally refreshed"
+        by_uuid[strip[3]["uuid"]]["title"] = ""
 
     app.edit_rows(edit_external)
     external = app.digest()
@@ -1764,10 +1766,15 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
         # Clearing custom input precedes the reload. Wait for the external title and
         # loaded preview in the actual capture used to locate Save custom.
         found = preview_in_panel(img, palette, names[3])
-        if found and crop(img, title) != old_title and crop(img, text) == pristine:
+        if found and clear(img, title_tail, WHITE) and crop(img, text) == pristine:
             return panel_buttons(img, found[1])[2]
 
-    app.click(center(app.look(refreshed, "Refresh to show the external edit and discard the date")))
+    save = app.look(refreshed, "Refresh to show the cleared title and discard the date")
+    x, y, _, h = save
+    app.x("mousemove", "--window", app.wid, *center(save))
+    app.look(lambda img: refreshed(img) == save and img.px(x + 4, y + h // 2) == HOVER,
+             "the refreshed Save custom button under the pointer")
+    app.x("click", 1)
     stays(lambda: app.digest() == external, "publications.json after Save custom without input")
     close_and_wait(app)
     # Restart: saved dates persist and the external edit is not reverted.
