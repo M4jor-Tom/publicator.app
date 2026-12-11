@@ -1188,6 +1188,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.look(lambda img: not panel(img), "close options panel")
 
     # The toolbar's saved count is not dispatch authority: disk drift must fail before worker start.
+    app.look(lambda img: "20.png" in thumbs(img, palette) and publish_label(img) == two_ready,
+             "the options reload and the original ready count")
     app.edit_rows(lambda saved: deselect(saved, second))
     press_publish(app)
     app.look(lambda img: (label := publish_label(img)) and label != two_ready,
@@ -1251,7 +1253,10 @@ def publishing(app):
 
 def press_publish(app):
     action = app.look(publish_button, "enabled Publish ready (N)")
-    app.click(center(action))
+    app.x("mousemove", "--window", app.wid, *center(action))
+    app.look(lambda img: img.boxes(PUBLISH_HOVER, area(action), 95, 20),
+             "the enabled Publish button under the pointer")
+    app.x("click", 1)
     return action
 
 

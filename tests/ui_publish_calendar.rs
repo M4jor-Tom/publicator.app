@@ -132,7 +132,12 @@ async fn publish_dispatch_rejects_a_stale_saved_cell_set_before_worker_start() {
         other => panic!("expected stale selection rejection, got {other:?}"),
     }
     let refresh = app.update(completion);
-    assert!(iced_runtime::task::into_stream(refresh).is_some());
+    common::ui::settle(&mut app, refresh).await;
+    assert_eq!(
+        app.publish_ready_count(),
+        0,
+        "stale rejection reloads the saved selection"
+    );
     assert!(!root.path().join("no-worker").exists());
 }
 

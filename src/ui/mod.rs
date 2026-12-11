@@ -99,10 +99,15 @@ fn calendar_keyboard_event(
     }
     match key {
         Key::Character(c) => letter_message(&c, status, modifiers),
-        Key::Named(Named::Space | Named::Enter) if modifiers.is_empty() => {
-            Some(Message::CalendarOpenKey)
-        }
-        Key::Named(Named::Escape) if modifiers.is_empty() => Some(Message::CalendarEscapeKey),
+        Key::Named(key) if modifiers.is_empty() => calendar_action_key(key),
+        _ => None,
+    }
+}
+
+fn calendar_action_key(key: Named) -> Option<Message> {
+    match key {
+        Named::Space | Named::Enter => Some(Message::CalendarOpenKey),
+        Named::Escape => Some(Message::CalendarEscapeKey),
         _ => None,
     }
 }
@@ -1152,54 +1157,9 @@ impl App {
                 })
             }
             Message::CalendarTabFocused { reverse, focused } => {
-                if !focused
-                    && (!reverse || self.calendar_focus.is_some())
-                    && self.advance_card_focus(reverse)
-                {
-                    return Task::none();
-                }
-                self.calendar_focus = None;
-                let focus = if reverse {
-                    iced::widget::operation::focus_previous()
-                } else {
-                    iced::widget::operation::focus_next()
-                };
-                focus
-                    .chain(focus::reveal())
-                    .chain(operate(focusable::count()).then(move |count| {
-                        if count.focused.is_some() {
-                            Task::none()
-                        } else {
-                            Task::done(Message::CalendarKey(Box::new(
-                                Message::CalendarTabFocused {
-                                    reverse,
-                                    focused: false,
-                                },
-                            )))
-                        }
-                    }))
+                self.tab_from_calendar_focus(reverse, focused)
             }
-            Message::CalendarKey(message) => match *message {
-                Message::CalendarOpenKey => {
-                    self.calendar_focus.clone().map_or_else(Task::none, |uuid| {
-                        self.update(Message::SelectCalendarCard(Some(uuid)))
-                    })
-                }
-                Message::CalendarLockKey => calendar::lock_key(self),
-                Message::CalendarUnscheduleKey => calendar::unschedule_key(self),
-                Message::CalendarEscapeKey => {
-                    if self.calendar_drag.take().is_none() {
-                        self.update(Message::SelectCalendarCard(None))
-                    } else {
-                        Task::none()
-                    }
-                }
-                Message::CalendarTabFocused { reverse, .. } => {
-                    self.advance_card_focus(reverse);
-                    Task::none()
-                }
-                _ => Task::none(),
-            },
+            Message::CalendarKey(message) => self.update_calendar_card_key(*message),
             message => operate(focusable::count()).then(move |count| {
                 if count.focused.is_none() {
                     Task::done(Message::CalendarKey(Box::new(message.clone())))
@@ -1207,6 +1167,55 @@ impl App {
                     Task::none()
                 }
             }),
+        }
+    }
+
+    fn tab_from_calendar_focus(&mut self, reverse: bool, widget_focused: bool) -> Task<Message> {
+        use iced::advanced::widget::{operate, operation::focusable};
+        if !widget_focused
+            && (!reverse || self.calendar_focus.is_some())
+            && self.advance_card_focus(reverse)
+        {
+            return Task::none();
+        }
+        self.calendar_focus = None;
+        let focus = if reverse {
+            iced::widget::operation::focus_previous()
+        } else {
+            iced::widget::operation::focus_next()
+        };
+        focus
+            .chain(focus::reveal())
+            .chain(operate(focusable::count()).then(move |count| {
+                if count.focused.is_some() {
+                    Task::none()
+                } else {
+                    Task::done(Message::CalendarKey(Box::new(
+                        Message::CalendarTabFocused {
+                            reverse,
+                            focused: false,
+                        },
+                    )))
+                }
+            }))
+    }
+
+    fn update_calendar_card_key(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::CalendarOpenKey => self
+                .calendar_focus
+                .clone()
+                .map_or_else(Task::none, |uuid| self.select_calendar_card(Some(uuid))),
+            Message::CalendarLockKey => calendar::lock_key(self),
+            Message::CalendarUnscheduleKey => calendar::unschedule_key(self),
+            Message::CalendarEscapeKey if self.calendar_drag.take().is_none() => {
+                self.select_calendar_card(None)
+            }
+            Message::CalendarTabFocused { reverse, .. } => {
+                self.advance_card_focus(reverse);
+                Task::none()
+            }
+            _ => Task::none(),
         }
     }
 
@@ -1544,22 +1553,7 @@ impl App {
                 self.calendar_previews.insert(uuid, Some(result));
                 return calendar::preview_tasks(self);
             }
-            Message::SelectCalendarCard(uuid) => {
-                let changed = self.calendar_selected != uuid;
-                self.calendar_selected = uuid;
-                let thumbnails = calendar::preview_tasks(self);
-                return if changed && self.calendar_selected.is_some() {
-                    Task::batch([
-                        thumbnails,
-                        iced::widget::operation::scroll_to(
-                            calendar::PANEL_SCROLL,
-                            iced::widget::scrollable::AbsoluteOffset::<f32>::default(),
-                        ),
-                    ])
-                } else {
-                    thumbnails
-                };
-            }
+            Message::SelectCalendarCard(uuid) => return self.select_calendar_card(uuid),
             // Each finished preview frees a slot: keep filling the on-screen placeholders.
             Message::PreviewFinished { source, result } => {
                 self.previews.insert(source, Some(result));
@@ -1575,6 +1569,23 @@ impl App {
             _ => unreachable!("message routed to previews handler"),
         }
         Task::none()
+    }
+
+    fn select_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
+        let changed = self.calendar_selected != uuid;
+        self.calendar_selected = uuid;
+        let thumbnails = calendar::preview_tasks(self);
+        if changed && self.calendar_selected.is_some() {
+            Task::batch([
+                thumbnails,
+                iced::widget::operation::scroll_to(
+                    calendar::PANEL_SCROLL,
+                    iced::widget::scrollable::AbsoluteOffset::<f32>::default(),
+                ),
+            ])
+        } else {
+            thumbnails
+        }
     }
 
     fn on_workflow_finished(

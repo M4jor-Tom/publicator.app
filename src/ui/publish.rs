@@ -357,46 +357,18 @@ pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, M
             || unselected_status(publication, platform),
             |app| platform_status(state, publication, app),
         );
-        let checked = matches!(delivery, Delivery::Locked | Delivery::Pending(Some(_)));
-        let control = focus::checkbox(
-            checked,
-            format!(
-                "{}{}: {}",
-                platform_label(platform),
-                if platform == "subscribestar" {
-                    " (selection only)"
-                } else {
-                    ""
-                },
-                status.label()
-            ),
-            (matches!(delivery, Delivery::Pending(_)) && !state.selection_locked(Some(uuid))).then(
-                || Message::SelectCell {
-                    key: format!("{uuid}:{platform}"),
-                    selected: !checked,
-                },
-            ),
+        panel = selection_controls(
+            panel,
+            state,
+            publication,
+            platform,
+            &delivery,
+            status,
+            entry,
         );
-        panel = panel.push(control);
-        if status == PlatformStatus::Incomplete {
-            panel = panel.push(
-                text(incomplete_reasons(publication))
-                    .size(13)
-                    .color(style::MUTED),
-            );
-        }
-        if let Some(url) = entry.and_then(stored_actual_url) {
-            panel = panel.push(focus::button(
-                "Open actual URL",
-                Some(Message::OpenActualUrl(url.to_owned())),
-            ));
-        }
-        if platform == "deviantart"
-            && let Delivery::Pending(Some(apparition)) = delivery
-        {
-            if let Some(outcome) = outcome_text(state.publish_cell_outcome(uuid).as_ref()) {
-                panel = panel.push(text(outcome).size(13));
-            }
+        if let ("deviantart", Delivery::Pending(Some(apparition))) = (platform, delivery) {
+            let outcome = outcome_text(state.publish_cell_outcome(uuid).as_ref());
+            panel = panel.push(outcome.map(|line| text(line).size(13)));
             panel = panel.push(options_view(state, uuid, apparition));
         }
     }
@@ -409,12 +381,7 @@ pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, M
             platform_name(app),
             platform_status(state, publication, app).label()
         )));
-        if let Some(url) = stored_actual_url(app) {
-            panel = panel.push(focus::button(
-                "Open actual URL",
-                Some(Message::OpenActualUrl(url.to_owned())),
-            ));
-        }
+        panel = panel.push(actual_url_button(Some(app)));
     }
     for attempt in state
         .unresolved_publish_attempts()
@@ -423,6 +390,50 @@ pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, M
         panel = panel.push(attempt_notice(state, attempt));
     }
     panel.into()
+}
+
+fn selection_controls<'a>(
+    panel: iced::widget::Column<'a, Message>,
+    state: &App,
+    publication: &Value,
+    platform: &'static str,
+    delivery: &Delivery<'_>,
+    status: PlatformStatus,
+    entry: Option<&Value>,
+) -> iced::widget::Column<'a, Message> {
+    let uuid = publication["uuid"].as_str().unwrap_or_default();
+    let checked = matches!(delivery, Delivery::Locked | Delivery::Pending(Some(_)));
+    let qualifier = if platform == "subscribestar" {
+        " (selection only)"
+    } else {
+        ""
+    };
+    let label = format!(
+        "{}{qualifier}: {}",
+        platform_label(platform),
+        status.label()
+    );
+    let message = (matches!(delivery, Delivery::Pending(_)) && !state.selection_locked(Some(uuid)))
+        .then(|| Message::SelectCell {
+            key: format!("{uuid}:{platform}"),
+            selected: !checked,
+        });
+    panel
+        .push(focus::checkbox(checked, label, message))
+        .push((status == PlatformStatus::Incomplete).then(|| {
+            text(incomplete_reasons(publication))
+                .size(13)
+                .color(style::MUTED)
+        }))
+        .push(actual_url_button(entry))
+}
+
+fn actual_url_button(entry: Option<&Value>) -> Option<Element<'static, Message>> {
+    let url = entry.and_then(stored_actual_url)?;
+    Some(focus::button(
+        "Open actual URL",
+        Some(Message::OpenActualUrl(url.to_owned())),
+    ))
 }
 
 fn unselected_status(publication: &Value, platform: &str) -> PlatformStatus {
