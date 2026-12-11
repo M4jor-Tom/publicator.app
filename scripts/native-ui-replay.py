@@ -1582,8 +1582,8 @@ def calendar_cards_and_frames(ctx):
 
     img, side, _ = select_card(app, palette, names[1])
     actions = panel_buttons(img, side)
-    check(len(actions) == 5, f"the plan's panel should offer Close, Profile, Save custom, Open publication "
-          f"and Delete…, got {len(actions)}")
+    check(len(actions) == 6, f"the plan's panel should offer Close, Profile, Save custom, Unschedule, "
+          f"Open publication and Delete…, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
     img.save(ctx.root / "plan-panel.png")
     app.click(center(actions[-2]))
