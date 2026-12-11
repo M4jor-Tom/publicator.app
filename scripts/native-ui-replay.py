@@ -1385,21 +1385,33 @@ def preview_in_panel(img, palette, name):
     return big and (img, side, big[0])
 
 
+def card_hovered(img, thumb):
+    x, y, w, h = thumb
+    # Probe the button's fill under the thumbnail, not its blue frame.
+    return img.boxes(CARD_HOVER, (x, y + h, x + w, y + h + 18), 8, 2)
+
+
+def aim_at_thumb(app, locate, what):
+    """Move first, then confirm the wanted card's hover in the rendered frame before input."""
+    aimed = None
+
+    def ready(img):
+        nonlocal aimed
+        if box := locate(img):
+            point = center(box)
+            if point != aimed:
+                app.x("mousemove", "--window", app.wid, *point)
+                aimed = point
+            elif card_hovered(img, box):
+                return img, box
+
+    return app.look(ready, f"the pointer over {what}")
+
+
 def select_card(app, palette, name):
     """Click `name`'s card thumbnail; return the capture, panel and its preview once open."""
-    # Let the thumbnail settle in layout before pressing: a newly loaded preview in a
-    # preceding week can move this card after the capture that first found it.
-    last = None
-
-    def settled(img):
-        nonlocal last
-        box = thumbs(img, palette).get(name)
-        same = box == last
-        last = box
-        return box if same else None
-
-    box = app.look(settled, f"stable position of {name}")
-    app.click(center(box))
+    aim_at_thumb(app, lambda img: thumbs(img, palette).get(name), name)
+    app.x("click", 1)
     return app.look(lambda img: preview_in_panel(img, palette, name), f"{name}'s panel")
 
 
@@ -1978,34 +1990,27 @@ def over(img, point):
     return bool(img.boxes(DROP_OVER, (x - 70, y - 90, x + 70, y + 90), 6, 6))
 
 
-def settled_card(app, color):
-    """The centre of the board's card thumbnail of `color`, once two captures half a second apart
-    agree on it."""
-    seen = []
-
-    def settled():
-        time.sleep(0.5)
-        img = app.shot()
-        boxes = img.boxes(color, board(img), 6, 6)
-        seen[:] = [boxes and center(max(boxes, key=lambda box: box[2] * box[3]))] + seen[:1]
-        return seen[0] and seen[1:] == seen[:1] and seen[0]
-    return wait_until(settled, "the dragged card to stay put")
+def aim_drag(app, color):
+    return aim_at_thumb(app, lambda img: max(img.boxes(color, board(img), 6, 6),
+                                            key=lambda box: box[2] * box[3], default=None),
+                        "the dragged card")
 
 
-def drag(app, start, end, color, onto=True, release=True):
-    """Drag on the app window from `start` to `end`: mouse down, stepped moves with short
-    pauses, then mouse up. Iced applies a batch of input at once, so each phase first waits for
-    what it shows: the card's copy (of `color`) following the pointer once past the threshold
-    and, `onto` a target, that target's under-pointer fill. Returns the last capture."""
+def drag(app, start, end, color, onto=True, release=True, *, fixed_target=False):
+    _, thumb = aim_drag(app, color)
+    now = center(thumb)
+    if onto and not fixed_target:
+        # A late wheel step moves the source and another day/slot together, not the strip.
+        end = (end[0] + now[0] - start[0], end[1] + now[1] - start[1])
+    return drag_from_thumb(app, thumb, end, color, onto, release)
+
+
+def drag_from_thumb(app, thumb, end, color, onto=True, release=True):
+    """Drag from an already hovered card. Confirm down, then copy and target, before release."""
     def move(point):
         app.x("mousemove", "--window", app.wid, *point)
 
-    # A board that settles after the capture `start` came from (a late wheel step, a row above
-    # growing as its thumbnails load) moves the card: follow it, and a target on the board too.
-    now = settled_card(app, color)
-    if now != start:
-        shift = (now[0] - start[0], now[1] - start[1])
-        start, end = now, ((end[0] + shift[0], end[1] + shift[1]) if onto else end)
+    start = center(thumb)
     path = [(start[0] + (end[0] - start[0]) * step // 8, start[1] + (end[1] - start[1]) * step // 8)
             for step in range(1, 9)]
     # The first move starts the drag; the copy shows from a later one, so nudge until it does.
@@ -2017,11 +2022,12 @@ def drag(app, start, end, color, onto=True, release=True):
         time.sleep(0.1)
         return follows(app.shot(), nudges[0], color)
 
-    move(start)
-    # Press only on the card itself: input can lag the captures it was found in by seconds.
-    app.look(lambda img: img.px(*start) == color, "the dragged card under the pointer")
     app.x("mousedown", 1)
     try:
+        # Pressed cards lose the hover fill. Do not send motion while Iced may still be
+        # processing the press at the cursor's latest position.
+        app.look(lambda img: img.px(*start) == color and not card_hovered(img, thumb),
+                 "the source card to render pressed")
         wait_until(started, "the dragged card's copy at the pointer")
         for point in path[1:]:
             move(point)
@@ -2345,7 +2351,7 @@ def calendar_unschedule_by_drop_on_the_strip(ctx):
     check(DRAG["unscheduled"] in in_strip(img, palette), "the strip shows no card")
     card = found[DRAG["unscheduled"]]
     target = (card[0] + card[2] + 150, center(card)[1])  # the strip beside its card
-    drag(app, center(found[q1]), target, colors[q1])
+    drag(app, center(found[q1]), target, colors[q1], fixed_target=True)
     unscheduled_queue_1(app, before)
     img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
     check(header_status(img) != status, "the header shows no summary")
@@ -2368,19 +2374,21 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
     before, stored = by_name(app), app.json_path.read_bytes()
     img = into_view(app, palette, QUEUE, "the queue")
     check(strip_height(img) < 30, f"a {strip_height(img)} px strip shows without an undated card")
-    top, found = list_view(img)[0][1], thumbs(img, palette)
-    target = (img.w // 2, top + 24)  # inside the zone, once it shows
+    top = board(img)[1]
+    target = (img.w // 2, top + 24)  # the zone is fixed to the top of the viewport
 
     def zone(img, fill):
         boxes = img.boxes(fill, (0, top, img.w, top + 48), 300, 44)
         return boxes and boxes[0]
 
-    # The queue card nearest the list's middle, held just past the threshold, is far from both
-    # edge bands: the list cannot scroll. The other queue cards below the zone and clear of the
-    # held card's copy, drawn 12 px below and right of the pointer, must stay put.
+    # Aim at a card far from both edge bands. Measure the board after the pointer has
+    # reached that card, not from the earlier wheel-scroll capture.
+    found = thumbs(img, palette)
     middle = sum(list_view(img)[0][1::2]) // 2
     held = min(QUEUE, key=lambda name: abs(center(found[name])[1] - middle))
-    beside = (center(found[held])[0] + 40, center(found[held])[1])
+    img, source = aim_drag(app, colors[held])
+    found = thumbs(img, palette)
+    beside = (center(source)[0] + 40, center(source)[1])
     copy = (beside[0], beside[1], beside[0] + 130, beside[1] + 130)
     kept = {name: box for name, box in found.items() if name in QUEUE and name != held
             and box[1] > top + 60 and not (box[0] < copy[2] and copy[0] < box[0] + box[2]
@@ -2394,7 +2402,7 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
         check(now == kept, f"{what}: the queue cards are at {now}, not {kept}")
         check(list_view(img)[1] == thumb, f"{what}: the scrollbar thumb is {list_view(img)[1]}, not {thumb}")
 
-    drag(app, center(found[held]), beside, colors[held], onto=False, release=False)
+    drag_from_thumb(app, source, beside, colors[held], onto=False, release=False)
     try:
         img = app.look(lambda img: zone(img, DROP_FILL) and img, "the empty drop zone over the months' top")
         unmoved(img, "the drag's start")
@@ -2408,7 +2416,7 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
     stays(lambda: app.json_path.read_bytes() == stored, "publications.json after Escape")
 
     img = into_view(app, palette, QUEUE, "the queue")
-    img = drag(app, center(thumbs(img, palette)[q1]), target, colors[q1])
+    img = drag(app, center(thumbs(img, palette)[q1]), target, colors[q1], fixed_target=True)
     check(zone(img, DROP_OVER), "the zone is not highlighted under the pointer")
     unscheduled_queue_1(app, before)
     img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
@@ -2719,12 +2727,11 @@ def blank_strip(app, keep):
     return marked
 
 
-def tinted(img, thumb, color, base=0x22):
-    """Pixels of the badges under the card thumbnail `thumb` that blend `color` into the dark
-    card or badge background: on every channel the same share of it, at least 40 %. Badges sit
-    at fractional positions, so their outlines and strokes rarely hit the exact colour."""
-    x, y, w, h = thumb
-    data, target = crop(img, (x - 4, y + h, w + 8, 40)), [c - base for c in color]
+def description_tint(img, thumb, color, base=0x22):
+    """Pixels of the first badge (description/AI), excluding the blue frame and other badges.
+    Count blends because glyphs and outlines can fall on fractional positions."""
+    x, y, _, h = thumb
+    data, target = crop(img, (x, y + h, 18, 14)), [c - base for c in color]
     count = 0
     for i in range(0, len(data), 3):
         share = [(data[i + k] - base) / target[k] for k in range(3) if abs(target[k]) >= 30]
@@ -2868,7 +2875,7 @@ def calendar_panel_generate_install_consent(ctx):
         found = preview_in_panel(img, palette, name)
         thumb = in_strip(img, palette).get(name)
         return (found and thumb and img.stems(TODAY, area(found[1]))
-                and tinted(img, thumb, TODAY) >= 8 and tinted(img, thumb, ERROR) < 8 and img)
+                and description_tint(img, thumb, TODAY) >= 8 and description_tint(img, thumb, ERROR) < 8 and img)
 
     app.park()
     app.look(shown, "the panel's Generated line and the card's done badge").save(ctx.root / "generated.png")
@@ -2917,7 +2924,7 @@ def calendar_generate_missing_badges_and_summary(ctx):
 
     def one_active(img):
         strip = in_strip(img, palette)
-        active = [name for name in names if name in strip and tinted(img, strip[name], ACCENT) >= 8]
+        active = [name for name in names if name in strip and description_tint(img, strip[name], ACCENT) >= 8]
         return active == [held] and img
 
     running = app.look(one_active, "exactly the held card's generating badge")
@@ -2942,9 +2949,9 @@ def calendar_generate_missing_badges_and_summary(ctx):
         if not set(names) <= strip.keys():
             return None
         by_uuid = {uuid_of[name]: strip[name] for name in names}
-        return (not any(tinted(img, box, ACCENT) >= 8 for box in by_uuid.values())
-                and all(tinted(img, by_uuid[uuid], TODAY) >= 8 for uuid in batch[1:])
-                and tinted(img, by_uuid[batch[0]], ERROR) >= 8 and img)
+        return (not any(description_tint(img, box, ACCENT) >= 8 for box in by_uuid.values())
+                and all(description_tint(img, by_uuid[uuid], TODAY) >= 8 for uuid in batch[1:])
+                and description_tint(img, by_uuid[batch[0]], ERROR) >= 8 and img)
 
     finished = app.look(settled, "done and failed badges and no card generating")
     finished.save(ctx.root / "finished.png")
