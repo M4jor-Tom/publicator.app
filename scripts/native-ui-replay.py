@@ -1105,32 +1105,28 @@ def publish_platform_selection_is_not_submission(ctx):
     wait_until(lambda: da(app.row(first)), "bulk selection from keyboard")
     wait_until(lambda: all(da(row) for row in app.rows()), "bulk selection includes offscreen cards")
 
-    def click_panel_cell(index, checked):
+    def panel_cell(index, checked, *, options):
         def ready(img):
             visible = preview_in_panel(img, palette, "20.png")
             if not visible or not publish_button(img):
                 return None
-            # A selection reload briefly replaces the preview with a short placeholder,
-            # moving everything below it. Click only after the full preview returns.
             boxes = publishing_panel_checks(img, visible[1])
-            # Schedule Lock precedes the delivery controls on undelivered cards.
-            return boxes[index][0] if len(boxes) > index and boxes[index][1] == checked else None
-        point = center(app.look(ready, f"panel checkbox {index}, checked={checked}"))
-        app.click(point)
+            # Lock, DeviantArt, four option checks if selected, then SubscribeStar.
+            # Require the saved layout and the full preview in the click's own capture;
+            # during reload the placeholder moves the entire checkbox column up.
+            if len(boxes) == (7 if options else 3) and boxes[index][1] == checked:
+                return boxes[index][0]
+        return app.look(ready, f"panel checkbox {index}, checked={checked}, options={options}")
 
-    click_panel_cell(1, True)
+    app.click(center(panel_cell(1, True, options=True)))
     wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target")
-    click_panel_cell(1, False)
+    app.click(center(panel_cell(1, False, options=False)))
     wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target")
-    app.look(lambda img: publish_button(img) and preview_in_panel(img, palette, "20.png"),
-             "DeviantArt selection saved and full preview restored")
-    jump(app, 1.0)  # panel bottom, past DeviantArt's options
-    app.click(center(app.look(lambda img: (side := panel(img)) and
-                              (boxes := publishing_panel_checks(img, side)) and boxes[-1][1]
-                              and boxes[-1][0], "checked SubscribeStar")))
+    app.click(center(panel_cell(-1, True, options=True)))
     wait_until(lambda: not selected_platform(app.row(first), "subscribestar"), "clear SubscribeStar")
+    panel_cell(-1, False, options=True)
     press_footer(app, 0)
-    app.look(lambda img: publish_button(img), "selections reloaded")
+    panel_cell(-1, False, options=True)
     check(not selected_platform(app.row(first), "subscribestar"), "Refresh restored a cleared selection")
     app.key("Escape")
     app.look(lambda img: not panel(img), "close panel")
