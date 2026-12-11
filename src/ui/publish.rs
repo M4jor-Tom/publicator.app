@@ -1,14 +1,14 @@
-use super::{App, Message, style};
+use super::{App, Message, calendar::actual_http_url, focus, style};
 use crate::{
     config::Config,
-    model::has_planned_date,
+    model::{has_planned_date, metadata_complete},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{PublishCellOutcome, PublishCellState, pending_deviantart},
-    workflow::{listed_in_publish, owed},
+    workflow::{SELECTION_PLATFORMS, owed},
 };
 use iced::{
     Element, Length,
-    widget::{button, checkbox, column, container, row, table, text, text_input},
+    widget::{button, column, container, row, scrollable, text, text_input},
 };
 use serde_json::Value;
 
@@ -30,79 +30,94 @@ pub fn selection_state(selected: &[bool]) -> SelectionState {
     }
 }
 
-pub fn view(state: &App) -> Element<'_, Message> {
-    let mut content = column![
-        text("Cell keyboard: F6 enter/exit · Tab/Shift+Tab move · Space toggle · Esc exit")
-            .color(style::MUTED),
-    ]
-    .spacing(10);
-    if state.publish_keyboard_mode {
-        let focus = state
-            .publish_keyboard_focus
-            .as_ref()
-            .map(|(uuid, platform)| {
-                format!("Keyboard focus: {uuid} — {}", platform_label(platform))
-            })
-            .unwrap_or_else(|| "No editable platform cell to focus".into());
-        content = content.push(text(focus));
+pub(super) const MESSAGES: &str = "calendar-publish-messages";
+
+pub(super) fn toolbar(state: &App) -> Element<'_, Message> {
+    let mut actions = row![].spacing(12);
+    for platform in SELECTION_PLATFORMS {
+        actions = actions.push(platform_header(state, platform));
     }
-    if let Some(error) = &state.publish_lock_error {
-        content =
-            content.push(text(format!("Publish status unavailable: {error}")).color(style::ERROR));
+    let count = state.publish_ready_count();
+    let send = (!state.publish_disabled()).then_some(Message::PublishSelected);
+    let publish = button(text(format!("Publish ready ({count})")))
+        .on_press_maybe(send.clone())
+        .style(|theme, status| {
+            let base = button::primary(theme, status);
+            let fill = match status {
+                button::Status::Disabled => iced::color!(0x38524f),
+                button::Status::Active => iced::color!(0x266962),
+                _ => iced::color!(0x337d75),
+            };
+            button::Style {
+                text_color: iced::Color::WHITE,
+                ..base.with_background(fill)
+            }
+        });
+    actions = actions.push(focus::target(publish.into(), send));
+    if state.publish_active {
+        actions = actions.push(focus::button(
+            "Cancel after current",
+            Some(Message::CancelAfterCurrent),
+        ));
     }
 
-    let rows = ordered_rows(
-        state.publications.as_deref().unwrap_or_default(),
-        state.application.store().config(),
-        state.revealed_publication(),
-    );
-    let mut list = column![
-        container(
-            table(
-                [
-                    table::column(text("Publication").font(style::BOLD), |publication| {
-                        summary(state, publication)
-                    })
-                    .width(Length::Fill),
-                    table::column(platform_header(state, &rows, "deviantart"), |publication| {
-                        platform_cell(state, publication, "deviantart")
-                    },)
-                    .width(Length::Fill),
-                    table::column(
-                        platform_header(state, &rows, "subscribestar"),
-                        |publication| platform_cell(state, publication, "subscribestar"),
-                    )
-                    .width(Length::Fill),
-                ],
-                rows,
-            )
-            .width(Length::Fill)
-            .padding(12)
-            .separator(1),
-        )
-        .style(style::cell)
-    ]
-    .spacing(12);
+    let mut messages = column![].spacing(4).width(Length::Fill);
     for attempt in state.unresolved_publish_attempts() {
-        list = list.push(
-            container(attempt_view(state, attempt))
-                .padding(12)
-                .width(Length::Fill)
-                .style(style::notice),
-        );
+        if let Some(row) = attempt_card(state, attempt) {
+            let name = row
+                .pointer("/files/0/basename")
+                .and_then(Value::as_str)
+                .unwrap_or(&attempt.uuid);
+            messages = messages.push(focus::button(
+                format!("Unresolved attempt — {name}"),
+                Some(Message::SelectCalendarCard(Some(attempt.uuid.clone()))),
+            ));
+        } else {
+            messages = messages.push(attempt_notice(state, attempt));
+        }
     }
-    // The optional status lines stay inside one header child, so the list keeps its slot.
+    if let Some(error) = &state.publish_lock_error {
+        messages = messages.push(style::warning(format!(
+            "Publish status unavailable: {error}"
+        )));
+    } else if let Some(reason @ "No pending registered deliveries selected") =
+        state.publish_admission_error()
+    {
+        messages = messages.push(text(reason).size(13).color(style::MUTED));
+    }
+    if let Some(result) = &state.publish_result {
+        messages = messages.push(text(result));
+    }
+    for skip in &state.publish_skips {
+        messages = messages.push(text(skip));
+    }
+    if let Some(diagnostic) = &state.publish_diagnostic {
+        messages = messages
+            .push(text(format!("Worker diagnostic (stderr): {diagnostic}")).color(style::ERROR));
+    }
+    // Many skips or orphaned attempts must not push the scrolling board off screen.
     column![
-        publish_actions(state, content),
-        super::tab_scrollable(super::Tab::Publish, list),
+        actions.wrap().vertical_spacing(4),
+        container(scrollable(messages).id(MESSAGES).height(Length::Shrink)).max_height(136)
     ]
-    .spacing(10)
+    .spacing(4)
     .into()
 }
 
+fn attempt_card<'a>(state: &'a App, attempt: &AttemptStatus) -> Option<&'a Value> {
+    attempt
+        .database_matches
+        .then(|| state.publication(&attempt.uuid))
+        .flatten()
+}
+
 /// Whether each of the column's editable cells is checked; none leaves the header disabled.
-pub(super) fn column_selections(state: &App, rows: &[&Value], platform: &str) -> Vec<bool> {
-    rows.iter()
+pub(super) fn column_selections(state: &App, platform: &str) -> Vec<bool> {
+    state
+        .publications
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
         .filter_map(|row| {
             let uuid = row["uuid"].as_str()?;
             if state.selection_locked(Some(uuid)) {
@@ -116,36 +131,38 @@ pub(super) fn column_selections(state: &App, rows: &[&Value], platform: &str) ->
         .collect()
 }
 
-fn platform_header(
-    state: &App,
-    rows: &[&Value],
-    platform: &'static str,
-) -> Element<'static, Message> {
-    let selections = column_selections(state, rows, platform);
+fn platform_header(state: &App, platform: &'static str) -> Element<'static, Message> {
+    let selections = column_selections(state, platform);
     let selection = selection_state(&selections);
-    let control = checkbox(selection == SelectionState::All).label(platform_label(platform));
+    let checked = selection == SelectionState::All;
+    let label = format!(
+        "Tick all {}{}",
+        platform_label(platform),
+        if platform == "subscribestar" {
+            " (selection only)"
+        } else {
+            ""
+        }
+    );
+    let control = focus::checkbox(
+        checked,
+        label,
+        (!selections.is_empty()).then_some(Message::SelectColumn {
+            platform,
+            selected: !checked,
+        }),
+    );
     column![
-        control.on_toggle_maybe(
-            (!selections.is_empty())
-                .then_some(move |selected| { Message::SelectColumn { platform, selected } })
-        ),
-        text(format!(
-            "{}{}",
-            if platform == "subscribestar" {
-                "Selection only · "
-            } else {
-                ""
-            },
-            match selection {
-                SelectionState::None => "None selected",
-                SelectionState::Partial => "Some selected",
-                SelectionState::All => "All selected",
-            }
-        ))
+        control,
+        text(match selection {
+            SelectionState::None => "None selected",
+            SelectionState::Partial => "Some selected",
+            SelectionState::All => "All selected",
+        })
         .size(13)
-        .color(style::MUTED),
+        .color(style::MUTED)
     ]
-    .spacing(4)
+    .spacing(2)
     .into()
 }
 
@@ -155,35 +172,6 @@ fn platform_label(platform: &str) -> &'static str {
         "subscribestar" => "SubscribeStar",
         _ => unreachable!("unknown selection platform"),
     }
-}
-
-fn publish_actions<'a>(
-    state: &'a App,
-    mut content: iced::widget::Column<'a, Message>,
-) -> iced::widget::Column<'a, Message> {
-    let publish = button("Publish selected");
-    let publish = if state.publish_disabled() {
-        publish
-    } else {
-        publish.on_press(Message::PublishSelected)
-    };
-    let mut actions = row![publish].spacing(8);
-    if state.publish_active {
-        actions =
-            actions.push(button("Cancel after current").on_press(Message::CancelAfterCurrent));
-    }
-    content = content.push(actions);
-    if let Some(result) = &state.publish_result {
-        content = content.push(text(result));
-    }
-    for skip in &state.publish_skips {
-        content = content.push(text(skip));
-    }
-    if let Some(diagnostic) = &state.publish_diagnostic {
-        content = content
-            .push(text(format!("Worker diagnostic (stderr): {diagnostic}")).color(style::ERROR));
-    }
-    content
 }
 
 /// Whether the row's DeviantArt target is checked, not yet delivered, and owed.
@@ -200,11 +188,22 @@ pub(super) fn checked_deviantart(config: &Config, publication: &Value) -> bool {
             })
 }
 
-/// `<file> — skipped: <reasons>` for a checked DeviantArt row that Publish selected does not send.
+/// `<file> — skipped: <reasons>` for a checked DeviantArt target that is not ready.
 pub(super) fn skip_line(config: &Config, publication: &Value) -> Option<String> {
     if !checked_deviantart(config, publication) || pending_deviantart(config, publication) {
         return None;
     }
+    let reasons = incomplete_reasons(publication);
+    let name = publication
+        .pointer("/files/0/basename")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| publication["uuid"].as_str())
+        .unwrap_or_default();
+    Some(format!("{name} — skipped: {reasons}"))
+}
+
+fn incomplete_reasons(publication: &Value) -> String {
     let blank = |key| {
         publication
             .get(key)
@@ -227,13 +226,7 @@ pub(super) fn skip_line(config: &Config, publication: &Value) -> Option<String> 
     {
         reasons.push("title over 50 characters");
     }
-    let name = publication
-        .pointer("/files/0/basename")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| publication.get("uuid").and_then(Value::as_str))
-        .unwrap_or_default();
-    Some(format!("{name} — skipped: {}", reasons.join(", ")))
+    reasons.join(", ")
 }
 
 pub(super) enum Delivery<'a> {
@@ -263,49 +256,6 @@ pub(super) fn delivery<'a>(
         Some("unpublished") | None => Delivery::Pending(target),
         Some(_) => Delivery::Other,
     }
-}
-
-fn summary<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
-    let uuid = publication
-        .get("uuid")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let title = publication
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    column![
-        state.row_art(uuid, 90.0),
-        text(title).font(style::BOLD),
-        text(super::schedule::date_label(state, publication)).font(style::BOLD),
-        text(status_line(state, publication)),
-    ]
-    .spacing(4)
-    .into()
-}
-
-/// One line of per-platform delivery: DA, then SubscribeStar, then others in record order.
-/// Undelivered entries of a platform that is not owed the publication are left out.
-pub fn status_line(state: &App, publication: &Value) -> String {
-    let apparitions = listed_apparitions(state.application.store().config(), publication);
-    if apparitions.is_empty() {
-        return "No platform selected".into();
-    }
-    apparitions
-        .into_iter()
-        .map(|app| {
-            let label = match platform_name(app) {
-                "deviantart" => "DA",
-                "subscribestar" => "SubscribeStar",
-                other => other,
-            };
-            format!(
-                "{label}: {}",
-                platform_status(state, publication, app).label()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// The apparitions a status shows, DA, then SubscribeStar, then others in record order;
@@ -343,7 +293,7 @@ pub(super) fn platform_name(apparition: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// One platform's delivery status, as the Publish tab and the Calendar badges show it.
+/// One platform’s delivery status, shared by the Calendar panel and badges.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformStatus {
     Sent,
@@ -368,13 +318,11 @@ impl PlatformStatus {
 /// DA comes from its publish outcome, else ready when sendable, else incomplete; other
 /// platforms are sent or ready.
 pub fn platform_status(state: &App, publication: &Value, apparition: &Value) -> PlatformStatus {
+    if apparition["state"] == "published_or_scheduled" {
+        return PlatformStatus::Sent;
+    }
     if platform_name(apparition) != "deviantart" {
-        return if apparition.get("state").and_then(Value::as_str) == Some("published_or_scheduled")
-        {
-            PlatformStatus::Sent
-        } else {
-            PlatformStatus::Ready
-        };
+        return PlatformStatus::Ready;
     }
     let uuid = publication["uuid"].as_str().unwrap_or_default();
     match state
@@ -391,87 +339,115 @@ pub fn platform_status(state: &App, publication: &Value, apparition: &Value) -> 
     }
 }
 
-fn platform_cell<'a>(
-    state: &'a App,
-    publication: &'a Value,
-    platform: &'static str,
-) -> Element<'a, Message> {
+pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, Message> {
     let uuid = publication["uuid"].as_str().unwrap_or_default();
-    let label = platform_label(platform);
-    let is_da = platform == "deviantart";
-    let mut cell = column![].spacing(6);
-    if state.publish_keyboard_mode
-        && state
-            .publish_keyboard_focus
-            .as_ref()
-            .is_some_and(|(id, name)| id == uuid && *name == platform)
-    {
-        cell = cell.push(text(format!("Keyboard focus → {label}")).color(style::ACCENT));
-    }
-    if is_da && state.revealed_publication() == Some(uuid) {
-        cell = cell.push(style::warning(format!(
-            "Opened from Calendar — {uuid} — {label}"
-        )));
-    }
-    cell = cell.push(selection_view(state, publication, uuid, platform));
     let config = state.application.store().config();
-    if is_da && let Delivery::Pending(pending) = delivery(config, publication, platform) {
-        cell = cell.push(deviantart_actions(state, uuid, pending));
+    let apparitions = listed_apparitions(config, publication);
+    let mut panel = column![].spacing(8);
+    for platform in SELECTION_PLATFORMS {
+        let entry = apparitions
+            .iter()
+            .copied()
+            .find(|app| platform_name(app) == platform);
+        let delivery = delivery(config, publication, platform);
+        if matches!(delivery, Delivery::NotOwed) {
+            continue;
+        }
+        let status = entry.map_or_else(
+            || unselected_status(publication, platform),
+            |app| platform_status(state, publication, app),
+        );
+        let checked = matches!(delivery, Delivery::Locked | Delivery::Pending(Some(_)));
+        let control = focus::checkbox(
+            checked,
+            format!(
+                "{}{}: {}",
+                platform_label(platform),
+                if platform == "subscribestar" {
+                    " (selection only)"
+                } else {
+                    ""
+                },
+                status.label()
+            ),
+            (matches!(delivery, Delivery::Pending(_)) && !state.selection_locked(Some(uuid))).then(
+                || Message::SelectCell {
+                    key: format!("{uuid}:{platform}"),
+                    selected: !checked,
+                },
+            ),
+        );
+        panel = panel.push(control);
+        if status == PlatformStatus::Incomplete {
+            panel = panel.push(
+                text(incomplete_reasons(publication))
+                    .size(13)
+                    .color(style::MUTED),
+            );
+        }
+        if let Some(url) = entry.and_then(stored_actual_url) {
+            panel = panel.push(focus::button(
+                "Open actual URL",
+                Some(Message::OpenActualUrl(url.to_owned())),
+            ));
+        }
+        if platform == "deviantart"
+            && let Delivery::Pending(Some(apparition)) = delivery
+        {
+            if let Some(outcome) = outcome_text(state.publish_cell_outcome(uuid).as_ref()) {
+                panel = panel.push(text(outcome).size(13));
+            }
+            panel = panel.push(options_view(state, uuid, apparition));
+        }
     }
-    cell.into()
+    for app in apparitions
+        .into_iter()
+        .filter(|app| !SELECTION_PLATFORMS.contains(&platform_name(app)))
+    {
+        panel = panel.push(text(format!(
+            "{}: {}",
+            platform_name(app),
+            platform_status(state, publication, app).label()
+        )));
+        if let Some(url) = stored_actual_url(app) {
+            panel = panel.push(focus::button(
+                "Open actual URL",
+                Some(Message::OpenActualUrl(url.to_owned())),
+            ));
+        }
+    }
+    for attempt in state
+        .unresolved_publish_attempts()
+        .filter(|attempt| attempt.database_matches && attempt.uuid == uuid)
+    {
+        panel = panel.push(attempt_notice(state, attempt));
+    }
+    panel.into()
 }
 
-fn selection_view<'a>(
-    state: &'a App,
-    publication: &'a Value,
-    uuid: &'a str,
-    platform: &'static str,
-) -> Element<'a, Message> {
-    let pending = match delivery(state.application.store().config(), publication, platform) {
-        Delivery::Pending(apparition) => apparition,
-        Delivery::NotOwed => return column![].into(),
-        Delivery::Locked => return checkbox(true).label("Published (locked)").into(),
-        Delivery::Other => return checkbox(false).label("Unavailable").into(),
-    };
-    let checked = pending.is_some();
-    let key = format!("{uuid}:{platform}");
-    let selection = checkbox(checked).label(if checked { "Selected" } else { "Select" });
-    selection
-        .on_toggle_maybe(
-            (!state.selection_locked(Some(uuid))).then_some(move |selected| Message::SelectCell {
-                key: key.clone(),
-                selected,
-            }),
-        )
+fn unselected_status(publication: &Value, platform: &str) -> PlatformStatus {
+    if platform == "deviantart"
+        && !(metadata_complete(publication) && has_planned_date(publication))
+    {
+        PlatformStatus::Incomplete
+    } else {
+        PlatformStatus::Ready
+    }
+}
+
+pub(super) fn stored_actual_url(apparition: &Value) -> Option<&str> {
+    (apparition["state"] == "published_or_scheduled")
+        .then(|| apparition["url"].as_str())
+        .flatten()
+        .filter(|url| actual_http_url(url).is_ok())
+}
+
+fn attempt_notice<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, Message> {
+    container(attempt_view(state, attempt))
+        .padding(8)
+        .width(Length::Fill)
+        .style(style::notice)
         .into()
-}
-
-fn deviantart_actions<'a>(
-    state: &'a App,
-    uuid: &'a str,
-    pending: Option<&'a Value>,
-) -> Element<'a, Message> {
-    let mut cell = column![].spacing(6);
-    let outcome = state.publish_cell_outcome(uuid);
-    if let Some(outcome) = outcome_text(outcome.as_ref()) {
-        cell = cell.push(text(outcome));
-    }
-    if let Some(apparition) = pending {
-        cell = cell.push(options_view(state, uuid, apparition));
-    }
-    cell.into()
-}
-
-/// The rows a selection platform is owed, the Calendar-revealed one first.
-pub(super) fn ordered_rows<'a>(
-    rows: &'a [Value],
-    config: &Config,
-    target: Option<&str>,
-) -> Vec<&'a Value> {
-    super::revealed_rows(
-        rows.iter().filter(|row| listed_in_publish(config, row)),
-        target,
-    )
 }
 
 fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, Message> {
@@ -486,6 +462,9 @@ fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, M
     if !attempt.database_matches {
         panel = panel.push(text("This receipt belongs to a different publication database and cannot be reconciled here."));
         return panel.into();
+    }
+    if let AttemptState::Unknown { error } = &attempt.state {
+        panel = panel.push(text(error));
     }
     if attempt.current_matches == Some(false) {
         panel = panel
@@ -517,26 +496,28 @@ fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, M
         Some(value.trim().to_owned())
     };
     let scheduled_id = attempt.attempt_id.clone();
-    let mut actions =
-        row![
-            button("I verified this was scheduled").on_press(Message::ReconcileAttempt {
-                attempt_id: scheduled_id,
-                outcome: ReconcileOutcome::Scheduled { actual_url },
-            })
-        ]
-        .spacing(8);
+    let available = !state.busy && !state.publish_active && state.publish_locks.is_some();
+    let mut actions = row![focus::button(
+        "I verified this was scheduled",
+        available.then_some(Message::ReconcileAttempt {
+            attempt_id: scheduled_id,
+            outcome: ReconcileOutcome::Scheduled { actual_url },
+        })
+    )]
+    .spacing(8);
     if matches!(
         &attempt.state,
         AttemptState::Pending | AttemptState::Unknown { .. }
     ) {
-        actions = actions.push(button("Confirm not submitted").on_press(
-            Message::ReconcileAttempt {
+        actions = actions.push(focus::button(
+            "Confirm not submitted",
+            available.then(|| Message::ReconcileAttempt {
                 attempt_id: attempt.attempt_id.clone(),
                 outcome: ReconcileOutcome::NotSubmitted,
-            },
+            }),
         ));
     }
-    panel = panel.push(actions);
+    panel = panel.push(actions.wrap().vertical_spacing(4));
     panel.into()
 }
 
@@ -585,28 +566,35 @@ fn current_summary(state: &App, uuid: &str) -> String {
 }
 
 fn outcome_text(outcome: Option<&PublishCellOutcome>) -> Option<String> {
-    outcome.map(|outcome| {
-        let retry = if outcome.retryable() {
-            "retry available"
-        } else {
-            "retry blocked"
-        };
-        let status = match &outcome.state {
-            PublishCellState::Success => "Published",
-            PublishCellState::SafeFailed => "Safe failure",
-            PublishCellState::Unknown => "Unknown; reconcile first",
-            PublishCellState::Unattempted => "Unattempted",
-            PublishCellState::ConfirmedNotSubmitted => "Confirmed not submitted",
-        };
-        format!(
-            "{status} ({retry}){}",
-            outcome
-                .detail
-                .as_deref()
-                .map(|detail| format!(": {detail}"))
-                .unwrap_or_default()
-        )
-    })
+    outcome
+        .filter(|outcome| {
+            !matches!(
+                outcome.state,
+                PublishCellState::Unattempted | PublishCellState::Success
+            )
+        })
+        .map(|outcome| {
+            let retry = if outcome.retryable() {
+                "retry available"
+            } else {
+                "retry blocked"
+            };
+            let status = match &outcome.state {
+                PublishCellState::Success => "Published",
+                PublishCellState::SafeFailed => "Safe failure",
+                PublishCellState::Unknown => "Unknown; reconcile first",
+                PublishCellState::Unattempted => "Unattempted",
+                PublishCellState::ConfirmedNotSubmitted => "Confirmed not submitted",
+            };
+            format!(
+                "{status} ({retry}){}",
+                outcome
+                    .detail
+                    .as_deref()
+                    .map(|detail| format!(": {detail}"))
+                    .unwrap_or_default()
+            )
+        })
 }
 
 fn options_view<'a>(state: &'a App, uuid: &'a str, apparition: &'a Value) -> Element<'a, Message> {
@@ -632,39 +620,38 @@ fn options_view<'a>(state: &'a App, uuid: &'a str, apparition: &'a Value) -> Ele
             value,
         })
     });
-    for tier in &state.application.store().config().tiers {
-        let selected = draft
-            .map(|options| options.tiers.contains(tier))
-            .unwrap_or_else(|| contains_option(apparition, "tiers", tier));
-        let control = checkbox(selected).label(tier.as_str());
-        let uuid = uuid.to_owned();
-        let tier = tier.clone();
-        panel = panel.push(
-            control.on_toggle_maybe((!locked).then_some(move |selected| {
-                Message::OptionTierChanged {
-                    uuid: uuid.clone(),
-                    value: tier.clone(),
-                    selected,
+    for (field, values) in [
+        ("tiers", &state.application.store().config().tiers),
+        ("galleries", &state.application.store().config().galleries),
+    ] {
+        for value in values {
+            let selected = draft
+                .map(|options| {
+                    if field == "tiers" {
+                        &options.tiers
+                    } else {
+                        &options.galleries
+                    }
+                    .contains(value)
+                })
+                .unwrap_or_else(|| contains_option(apparition, field, value));
+            let message = (!locked).then(|| {
+                if field == "tiers" {
+                    Message::OptionTierChanged {
+                        uuid: uuid.to_owned(),
+                        value: value.clone(),
+                        selected: !selected,
+                    }
+                } else {
+                    Message::OptionGalleryChanged {
+                        uuid: uuid.to_owned(),
+                        value: value.clone(),
+                        selected: !selected,
+                    }
                 }
-            })),
-        );
-    }
-    for gallery in &state.application.store().config().galleries {
-        let selected = draft
-            .map(|options| options.galleries.contains(gallery))
-            .unwrap_or_else(|| contains_option(apparition, "galleries", gallery));
-        let control = checkbox(selected).label(gallery.as_str());
-        let uuid = uuid.to_owned();
-        let gallery = gallery.clone();
-        panel = panel.push(
-            control.on_toggle_maybe((!locked).then_some(move |selected| {
-                Message::OptionGalleryChanged {
-                    uuid: uuid.clone(),
-                    value: gallery.clone(),
-                    selected,
-                }
-            })),
-        );
+            });
+            panel = panel.push(focus::checkbox(selected, value.as_str(), message));
+        }
     }
     if let Some(error) = draft
         .and_then(|options| options.error.as_deref())
@@ -673,12 +660,10 @@ fn options_view<'a>(state: &'a App, uuid: &'a str, apparition: &'a Value) -> Ele
         panel = panel.push(text(error));
     }
     if draft.is_some_and(|options| options.dirty) {
-        let save = button("Save options");
-        panel = panel.push(if locked {
-            save
-        } else {
-            save.on_press(Message::SaveOptions(uuid.to_owned()))
-        });
+        panel = panel.push(focus::button(
+            "Save options",
+            (!locked).then(|| Message::SaveOptions(uuid.to_owned())),
+        ));
         if state.publish_locks.is_none() {
             panel = panel.push(text("Checking unresolved attempts; options are locked."));
         }
@@ -691,32 +676,4 @@ fn contains_option(apparition: &Value, key: &str, selected: &str) -> bool {
         .get(key)
         .and_then(Value::as_array)
         .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(selected)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn revealed_publish_publication_is_first_in_the_scroll_list() {
-        let rows = vec![
-            serde_json::json!({"uuid":"first"}),
-            serde_json::json!({"uuid":"target"}),
-        ];
-        let ordered = ordered_rows(&rows, &Config::default(), Some("target"));
-        assert_eq!(ordered[0]["uuid"], "target");
-    }
-
-    #[test]
-    fn every_publication_is_listed_once() {
-        let rows = [
-            serde_json::json!({"uuid":"undated"}),
-            serde_json::json!({"uuid":"dated", "apparitionTimestampIfDifferentThanSubmission": 1}),
-            serde_json::json!({"uuid":"delivered", "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]}),
-        ];
-        assert_eq!(
-            ordered_rows(&rows, &Config::default(), None),
-            rows.iter().collect::<Vec<_>>()
-        );
-    }
 }

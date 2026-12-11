@@ -4,66 +4,10 @@ use crate::{
     model::has_delivery_success,
 };
 use iced::{
-    Element, Length, Task,
+    Element, Length,
     widget::{button, column, container, row, text, text_editor, text_editor::Binding, text_input},
 };
 use serde_json::Value;
-
-/// Publication thumbnails for the on-screen placeholders of the Publish list, which report row
-/// UUIDs (Pick's report candidate paths and match no row).
-pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
-    let Some(rows) = state.publications.as_ref() else {
-        return Task::none();
-    };
-    let capacity = 4usize.saturating_sub(
-        state
-            .row_previews
-            .values()
-            .filter(|result| result.is_none())
-            .count(),
-    );
-    let records: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            let uuid = row.get("uuid")?.as_str()?;
-            if !state.shown_previews.contains(uuid) || state.row_previews.contains_key(uuid) {
-                return None;
-            }
-            Some((uuid.to_owned(), row.clone()))
-        })
-        .take(capacity)
-        .collect();
-    let root = state.application.store().paths().data_dir.clone();
-    let cache = root.join(".thumbs");
-    let mut tasks = Vec::new();
-    for (uuid, row) in records {
-        state.row_previews.insert(uuid.clone(), None);
-        let task_uuid = uuid.clone();
-        let root = root.clone();
-        let cache = cache.clone();
-        let index = state.artwork_index.clone();
-        tasks.push(Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let index = super::artwork_index(&index, &root)?;
-                    crate::artwork::preview_source(index, &row)
-                        .and_then(|(source, sha512)| {
-                            let thumb = crate::images::ensure_thumb(&source, &cache, &sha512)?;
-                            Ok((source, thumb))
-                        })
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-            },
-            move |result| Message::RowPreviewFinished {
-                uuid: task_uuid,
-                result,
-            },
-        ));
-    }
-    Task::batch(tasks)
-}
 
 /// A provider or model choice; the current one shows pressed.
 fn choice<'a>(label: String, selected: bool, message: Message) -> Element<'a, Message> {

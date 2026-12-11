@@ -59,9 +59,8 @@ pub fn view(state: &App) -> Element<'_, Message> {
     let rows = state.publications.as_deref().unwrap_or_default();
     let mut content = column![].spacing(8);
     if let Some(error) = &state.calendar_error {
-        return text(format!("Calendar unavailable: {error}"))
-            .color(style::ERROR)
-            .into();
+        content = content
+            .push(text(format!("Calendar artwork unavailable: {error}")).color(style::ERROR));
     }
     let events = match calendar::timeline(rows) {
         Ok(events) => events,
@@ -111,6 +110,13 @@ pub fn view(state: &App) -> Element<'_, Message> {
     });
     let page = row![column![
         super::describe::toolbar(state),
+        publish::toolbar(state),
+        iced::widget::rule::horizontal(1).style(|_| iced::widget::rule::Style {
+            color: iced::color!(0x454e4d),
+            radius: 0.0.into(),
+            fill_mode: iced::widget::rule::FillMode::Full,
+            snap: true,
+        }),
         column![].push(strip),
         stack![super::tab_scrollable(super::Tab::Calendar, content)].push(zone)
     ]]
@@ -160,6 +166,7 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Ele
 }
 
 /// The selected publication's panel width, right of the board.
+pub(super) const PANEL_SCROLL: &str = "calendar-panel";
 const PANEL_WIDTH: f32 = 320.0;
 const PANEL_GAP: f32 = 16.0;
 /// The page's padding on each side of the board.
@@ -1838,42 +1845,23 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
     let controls = super::schedule::panel_controls(state, publication);
     let unsent = controls.is_some();
     panel = panel.push(controls);
-    for (platform, status) in platforms(state, publication) {
-        let label = status.map_or("off", |(_, status)| status.label());
-        let mut line = row![
-            text(format!("{}: {label}", platform_label(platform)))
-                .size(13)
-                .width(Length::Fill)
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
-        if let Some(url) = status
-            .and_then(|(app, _)| app.get("url")?.as_str())
-            .filter(|url| actual_http_url(url).is_ok())
-        {
-            line = line.push(
-                button(text("Open actual URL").size(12))
-                    .on_press(Message::OpenActualUrl(url.to_owned())),
-            );
-        }
-        panel = panel.push(line);
-    }
+    panel = panel.push(publish::panel(state, publication));
     if let Some(prompt) = prompt_view(state, publication) {
         panel = panel.push(prompt);
     }
-    panel = panel.push(
-        button(text("Open publication").size(12))
-            .on_press(Message::JumpToPublication(uuid.to_owned())),
-    );
     if unsent {
         panel = panel.push(super::schedule::delete_button(uuid.to_owned()));
     }
     Some(
-        container(scrollable(panel.padding(10)).height(Length::Fill))
-            .width(PANEL_WIDTH)
-            .height(Length::Fill)
-            .style(style::panel)
-            .into(),
+        container(
+            scrollable(panel.padding(10))
+                .id(PANEL_SCROLL)
+                .height(Length::Fill),
+        )
+        .width(PANEL_WIDTH)
+        .height(Length::Fill)
+        .style(style::panel)
+        .into(),
     )
 }
 
@@ -2300,7 +2288,7 @@ pub fn open_stored_actual_url_with(
     value: &str,
     opener: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let url = actual_http_url(value)?;
+    actual_http_url(value)?;
     let stored = rows
         .iter()
         .flat_map(|row| row.get("apparitions").and_then(Value::as_array))
@@ -2309,22 +2297,20 @@ pub fn open_stored_actual_url_with(
     if !stored {
         return Err("URL is not stored on an apparition".into());
     }
-    opener(url.as_str())
+    opener(value)
 }
 
 pub(super) fn system_open_url(value: &str) -> Result<(), String> {
-    let url = actual_http_url(value)?;
+    actual_http_url(value)?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("rundll32.exe")
         .arg("url.dll,FileProtocolHandler")
-        .arg(url.as_str())
+        .arg(value)
         .spawn();
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url.as_str()).spawn();
+    let result = std::process::Command::new("open").arg(value).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .spawn();
+    let result = std::process::Command::new("xdg-open").arg(value).spawn();
     result
         .map(|_| ())
         .map_err(|error| format!("could not open actual URL: {error}"))

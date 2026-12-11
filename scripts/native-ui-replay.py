@@ -61,7 +61,10 @@ PROMPT_EXACT = (0xEE, 0xF4, 0xEE)
 PROMPT_TEXT = (0xF7, 0xF7, 0xF7)  # a prompt panel's text lines
 RAIL = (0x32, 0x32, 0x32)  # scrollbar rail; also an unchecked checkbox
 THUMB = (0x4C, 0x4C, 0x4C)
-TABLE = (0x55, 0x55, 0x55)  # the Publish table's border
+PUBLISH_READY = (0x26, 0x69, 0x62)
+PUBLISH_HOVER = (0x33, 0x7d, 0x75)
+PUBLISH_DISABLED = (0x38, 0x52, 0x4f)
+BOARD_RULE = (0x45, 0x4e, 0x4d)
 LOCKED_CHECK = (0x3F, 0x3F, 0x3F)  # Iced background for a disabled checked box
 PARIS = zoneinfo.ZoneInfo("Europe/Paris")
 KIRITIMATI = zoneinfo.ZoneInfo("Pacific/Kiritimati")
@@ -515,7 +518,7 @@ def schedule_of(row):
 
 
 # Views --------------------------------------------------------------------------------------
-TABS = ("Pick", "Calendar", "Publish")
+TABS = ("Pick", "Calendar")
 
 
 def tabs(img):
@@ -546,6 +549,8 @@ def content(img):
 def footer(img):
     """Footer buttons: Refresh, Retry save, Keep editing, Discard drafts and close."""
     found = buttons(img, (0, content(img)[3], img.w, img.h))
+    if len(found) == 3:  # Refresh is disabled during an active run.
+        found.insert(0, (8, found[0][1], found[0][0] - 16, found[0][3]))
     check(len(found) == 4, f"footer shows {len(found)} buttons")
     return found
 
@@ -556,14 +561,12 @@ def press_footer(app, index):
 
 def list_view(img):
     """The scrolled list's region (from its vertical scrollbar) and the scrollbar thumb; when
-    everything fits, no thumb and the content area, from the Publish table's top if shown."""
+    everything fits, no thumb and the content area."""
     strip = (img.w - 60, 60, img.w, content(img)[3])
     thumb = img.boxes(THUMB, strip, 6, 10) + [b for b in img.boxes(HOVER, strip, 6, 10) if b[2] <= 12]
     parts = img.boxes(RAIL, strip, 6, 20) + thumb
     if not parts:
-        region = content(img)
-        table = table_edges(img, region)
-        return ((0, table[0][1] - 1, region[2], region[3]) if table else region), None
+        return content(img), None
     top = min(y for _, y, _, _ in parts)
     bottom = max(y + h for _, y, _, h in parts)
     right = max(x + w for x, _, w, _ in parts)
@@ -604,12 +607,6 @@ def buttons(img, region, min_w=30):
     """Buttons and pick lists, hovered or not, in reading order."""
     found = [box for color in (CONTROL, HOVER, CONTROL_PRESSED) for box in img.boxes(color, region, min_w, 18)]
     return sorted(found, key=lambda box: (box[1] // 8, box[0]))
-
-
-def table_edges(img, region):
-    """The Publish table's left border at the content padding (x = 20), one segment per row
-    from its header down: row separators split it, and its top border anti-aliases."""
-    return img.boxes(TABLE, (0, region[1], 40, region[3]), 1, 20)
 
 
 def cards(img, region):
@@ -681,9 +678,6 @@ def previews(app, palette, what, timeout=90, order=None):
         region, thumb = list_view(img)
         listed = cards(img, region)
         blocks = palette.blocks(img, region)
-        if not listed:  # a table (Publish) keeps its previews in the left column
-            left = (region[0], region[1], region[0] + (region[2] - region[0]) // 4, region[3])
-            return (img, region, blocks) if blocks and not img.stems(MUTED, left) else None
         # A card scrolled partly out starts on the region's top edge, and so does the first row
         # of a list scrolled to its top; only the thumb tells them apart.
         top = region[1] - 1 if thumb and thumb[1] <= region[1] + 1 else region[1] + 3
@@ -857,17 +851,6 @@ def basenames(app, keep=lambda row: True):
     return [row["files"][0]["basename"] for row in app.rows() if keep(row)]
 
 
-# Publish lists every publication.
-TAB_ROWS = {"Publish": lambda row: True}
-
-
-def listed_names(app, tab):
-    return basenames(app, TAB_ROWS[tab])
-
-
-SMOKE = {"empty": "Publish", "history": "Publish", "mixed": "Publish", "publish": "Publish"}
-
-
 @story
 def launch_and_close_every_scenario(ctx):
     """Each fixture scenario opens, renders its data without writing, and exits on a window
@@ -876,24 +859,8 @@ def launch_and_close_every_scenario(ctx):
                      "prompt-search", "prompt-search-missing-archive", "gallery"):
         app = ctx.launch(scenario, fixture=scenario)
         before = app.digest()
-        if scenario in SMOKE:
-            tab = SMOKE[scenario]
-            navigate(app, tab)
-            expected = listed_names(app, tab)
-            palette = Palette.files(app.fixture.glob("art/*.png"))
-            if expected:
-                app.look(lambda img: (names := [n for n, _ in palette.blocks(img, content(img))])
-                         and names == expected[:len(names)], f"{scenario} {tab} artwork {expected}")
-            elif tab == "Publish":  # a rendered table whose borders span only its header row
-                app.look(lambda img: (edges := table_edges(img, content(img)))
-                         and edges[-1][1] + edges[-1][3] - edges[0][1] < 80,
-                         f"an empty {scenario} Publish table")
-            else:
-                app.look(lambda img: not cards(img, content(img)), f"an empty {scenario} {tab}")
-        elif scenario == "calendar":
-            navigate(app, "Calendar")
-            # Today's week of image cards can fill the window: a week of day cells is the grid.
-            app.look(lambda img: len(img.boxes(DAY, content(img), 40, 40)) >= 7, "calendar month grid")
+        navigate(app, "Calendar")
+        app.look(lambda img: len(img.boxes(DAY, board(img), 40, 40)) >= 7, "Calendar month grid")
         check(app.digest() == before, f"{scenario}: rendering changed publications.json")
         close_and_wait(app)
 
@@ -1018,12 +985,12 @@ def pick_search_limit_subset_selection_and_delete(ctx):
     app.look(lambda img: name not in [n for n, _ in palette.blocks(img, content(img))],
              f"deleted {name} to leave the list")
     check(app.digest() == before, "deleting an unpicked file changed publications.json")
-    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Publish.
+    # Each tab keeps its own scroll: Pick resumes where it was left after visiting Calendar.
     jump(app, 0.5)
     previews(app, palette, "Pick")
     app.park()
     thumb = list_view(app.shot())[1]
-    navigate(app, "Publish")
+    navigate(app, "Calendar")
     navigate(app, "Pick")
     app.park()
     app.look(lambda img: list_view(img)[1] == thumb, "Pick to resume its scroll")
@@ -1073,213 +1040,174 @@ def pressed(img, box):
     return img.px(box[0] + 4, box[1] + box[3] // 2) == CONTROL_PRESSED
 
 
-def publish_row(img, palette, name):
-    """The Publish table row (box) showing artwork `name`, from its thumbnail to the next one.
-    Located per capture: editing options grows the row by its Save options button."""
-    region, _ = list_view(img)
-    blocks = palette.blocks(img, region)
-    for index, (found, box) in enumerate(blocks):
-        if found == name:
-            bottom = blocks[index + 1][1][1] - 12 if index + 1 < len(blocks) else region[3]
-            return (region[0], box[1] - 12, region[2] - region[0], bottom - box[1] + 12)
-    raise Failure(f"no Publish row shows {name}")
+def publish_button(img, enabled=True):
+    colors = (PUBLISH_READY, PUBLISH_HOVER) if enabled else (PUBLISH_DISABLED,)
+    region = content(img)
+    return next((box for color in colors for box in img.boxes(color, region, 95, 20)), None)
 
 
-def publish_controls(img):
-    """Publish selected (and Cancel after current) above the table."""
-    region, _ = list_view(img)
-    top = content(img)[1]
-    return buttons(img, (0, top, img.w, region[1]), 40)
+def publish_area(img):
+    top = max((y + h for _, y, _, h in toolbar(img)), default=content(img)[1])
+    area_ = board(img)
+    return (area_[0], top, area_[2], area_[1])
 
 
-def row_cells(img, row, platform=1):
-    """Table checkboxes in one platform column; selection comes before any options."""
-    x, y, w, h = row
-    left = x + w * platform // 3
-    # Checkbox and option controls are all left-aligned inside the column.
-    region = (left, y, min(left + 75, x + w * (platform + 1) // 3 - 20), y + h)
+def platform_cells(img, region):
     found = checkboxes(img, region)
     found.extend((box, True) for box in img.boxes(LOCKED_CHECK, region, 10, 10)
                  if box[2] <= 20 and box[3] <= 20)
-    return sorted(found, key=lambda item: item[0][1])
+    return sorted(found, key=lambda pair: (pair[0][1] // 8, pair[0][0]))
+
+
+def selected_platform(row, platform):
+    return any(a["platformName"] == platform for a in row["apparitions"])
+
+
+def published_card(app, palette, name):
+    if panel(app.shot()):
+        app.key("Escape")
+        app.look(lambda img: not panel(img), "close previous panel")
+    # The fake rows are dated in the fixture's first month (including past history).
+    jump(app, 0.0)
+    app.look(lambda img: name in thumbs(img, palette), f"{name} in Calendar")
+    return select_card(app, palette, name)
 
 
 @story
 def publish_platform_selection_is_not_submission(ctx):
-    app = ctx.launch("publish-selection", size=(1440, 1030))
+    app = ctx.launch("publish-selection", size=(1440, 1200))
     before = app.rows()
-    names = [row["files"][0]["basename"] for row in before]
     palette = Palette.files(app.fixture.glob("art/*.png"))
     first = before[0]["uuid"]
+    navigate(app, "Calendar")
+    img, side, _ = published_card(app, palette, "20.png")
+    # Native Tab reaches a publishing checkbox after the cards, without F6.
+    for _ in range(len(before) + 1):
+        app.key("Tab")
+    img = app.look(lambda img: img.boxes(ACCENT, publish_area(img), 90, 1) and img,
+                   "visible keyboard focus on the DeviantArt toolbar checkbox")
+    img.save(ctx.root / "publishing-keyboard-focus.png")
+    app.key("space")
+    wait_until(lambda: da(app.row(first)), "bulk selection from keyboard")
+    wait_until(lambda: all(da(row) for row in app.rows()), "bulk selection includes offscreen cards")
 
-    def matrix(img):
-        region, _ = list_view(img)
-        blocks = palette.blocks(img, region)
-        if [name for name, _ in blocks] != names:
-            return None
-        # Probe the selection controls near the top of each thumbnail, not the options below.
-        rows = [(region[0], y - 12, region[2] - region[0], 60) for _, (_, y, _, _) in blocks]
-        cells = [[row_cells(img, row, platform) for platform in (1, 2)] for row in rows]
-        if all(column for row in cells for column in row):
-            return [[column[0][1] for column in row] for row in cells]
-
-    def expect(expected, what):
-        return app.look(lambda img: matrix(img) == expected and img, what, timeout=90)
-
-    def header(img, platform):
-        (x, y, w, h) = publish_row(img, palette, names[0])
-        top = list_view(img)[0][1]
-        boxes = row_cells(img, (x, top, w, y - top), platform)
-        return boxes[0] if boxes else None
-
-    def focus_first(platform):
-        def focused(img):
-            x, y, w, h = publish_row(img, palette, names[0])
-            return img.stems(ACCENT, (x + w * platform // 3, y,
-                                      x + w * (platform + 1) // 3, y + min(h, 60)))
-        app.look(focused, f"first row keyboard focus in column {platform}")
-
-    def click_header(platform, checked):
+    def click_panel_cell(index, checked):
         def ready(img):
-            found = header(img, platform)
-            return found and found[1] == checked and found[0]
-        app.click(center(app.look(ready, f"column {platform} header (checked={checked})")))
+            side = panel(img)
+            if not side:
+                return None
+            boxes = platform_cells(img, area(side))
+            # Schedule Lock precedes the delivery controls on undelivered cards.
+            return boxes[index][0] if len(boxes) > index and boxes[index][1] == checked else None
+        app.click(center(app.look(ready, f"panel checkbox {index}, checked={checked}")))
 
-    navigate(app, "Publish")
-    img = expect([[False, True], [False, False], [True, False], [True, False]],
-                 "all four rows and both selection columns")
-    img.save(ctx.root / "platform-selection.png")
-    (dx, dy, _, _), _ = header(img, 1)
-    (x, y, w, h), _ = header(img, 2)
-    check(dy == y, "the column header checkboxes are not on one row")
-    # Only SubscribeStar's caption extends past "Some selected" with its selection-only qualifier.
-    def caption_tail(left, top):
-        return img.stems(MUTED, (left + 130, top + h, left + 260, top + h + 24))
-    check(caption_tail(x, y) and not caption_tail(dx, dy),
-          "SubscribeStar header is missing its selection-only qualifier")
-    app.key("F6")
-    focus_first(1)
-    app.key("space")
-    wait_until(lambda: da(app.row(first)), "early DeviantArt selection from keyboard")
-    expect([[True, True], [False, False], [True, False], [True, False]], "saved DeviantArt cell")
-    app.key("Tab")
-    focus_first(2)
-    app.key("space")
-    wait_until(lambda: not any(a["platformName"] == "subscribestar"
-                               for a in app.row(first)["apparitions"]), "SubscribeStar clear from keyboard")
-    after_keyboard = [[True, False], [False, False], [True, False], [True, False]]
-    expect(after_keyboard, "saved SubscribeStar cell")
+    click_panel_cell(1, True)
+    wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target")
+    click_panel_cell(1, False)
+    wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target")
+    jump(app, 1.0)  # panel bottom, past DeviantArt's options
+    app.click(center(app.look(lambda img: (boxes := platform_cells(img, area(panel(img)))) and boxes[-1][1]
+                              and boxes[-1][0], "checked SubscribeStar")))
+    wait_until(lambda: not selected_platform(app.row(first), "subscribestar"), "clear SubscribeStar")
+    press_footer(app, 0)
+    app.look(lambda img: publish_button(img), "selections reloaded")
+    check(not selected_platform(app.row(first), "subscribestar"), "Refresh restored a cleared selection")
     app.key("Escape")
-    press_footer(app, 0)  # Refresh
-    expect(after_keyboard, "keyboard changes after refresh")
-    # Restore a mixed SubscribeStar column, then toggle each header independently.
-    app.key("F6")
-    focus_first(1)
-    app.key("Tab")
-    focus_first(2)
-    app.key("space")
-    app.key("Escape")
-    expect([[True, True], [False, False], [True, False], [True, False]], "both columns mixed")
-    click_header(1, False)
-    expect([[True, True], [True, False], [True, False], [True, False]], "DeviantArt column selected")
-    click_header(1, True)
-    expect([[False, True], [False, False], [False, False], [True, False]], "DeviantArt cleared except delivery")
-    click_header(2, False)
-    img = expect([[False, True], [False, True], [False, True], [True, True]], "SubscribeStar column selected")
-    check(not publish_controls(img), "selection-only targets enabled Publish selected")
-    delivered = app.rows()[-1]
-    check(da(delivered) == da(before[-1]), "delivery changed")
-    click_header(2, True)
-    expect([[False, False], [False, False], [False, False], [True, False]], "SubscribeStar column cleared")
-    check(not app.lines("worker-calls.jsonl"), "selection or reload reached the fake worker")
+    app.look(lambda img: not panel(img), "close panel")
+
+    def bulk(index, checked):
+        def header(img):
+            boxes = platform_cells(img, publish_area(img))
+            return boxes[index][0] if len(boxes) == 2 and boxes[index][1] == checked else None
+        app.click(center(app.look(header, "editable toolbar bulk control")))
+
+    bulk(0, True)
+    wait_until(lambda: all(not da(row) for row in app.rows()[:-1]), "clear editable DA cells")
+    check(da(app.rows()[-1]) == da(before[-1]), "bulk action changed a sent delivery")
+    bulk(1, False)
+    wait_until(lambda: all(selected_platform(row, "subscribestar") for row in app.rows()),
+               "SubscribeStar tick-all includes the still-editable sent card")
+    app.look(lambda img: publish_button(img, enabled=False), "selection-only targets do not enable Publish")
+    bulk(1, True)
+    wait_until(lambda: not any(selected_platform(row, "subscribestar") for row in app.rows()), "clear SubscribeStar")
+    check(not app.lines("worker-calls.jsonl"), "selection or Refresh reached the fake worker")
     close_and_wait(app)
 
 
 @story
 def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     settings = {"worker_outcomes": ["failed", "scheduled", "unknown", "scheduled"]}
-    app = ctx.launch("publish", settings=settings)
-    name_of = {row["uuid"]: row["files"][0]["basename"] for row in app.rows()}
+    app = ctx.launch("publish", settings=settings, size=(1440, 1350))
     palette = Palette.files(app.fixture.glob("art/*.png"))
     first, second = (f"00000000-0000-4000-8000-{n:012}" for n in (20, 21))
-
-    def row(img, uuid_):
-        return area(publish_row(img, palette, name_of[uuid_]))
-
-    def selected(img, uuid_):
-        """The row's Select box is ticked: the app's reloaded rows, never an optimistic state."""
-        cells = row_cells(img, publish_row(img, palette, name_of[uuid_]))
-        return cells[0][1] if cells else None
-
-    navigate(app, "Publish")
-    img, region, _ = previews(app, palette, "Publish")
-    # Options: tick Fixture Premium on the first row, then save.
-    app.click(center(row_cells(img, publish_row(img, palette, name_of[first]))[2][0]))
-    save = app.look(lambda img: buttons(img, row(img, first), 40), "Save options")
-    app.click(center(save[0]))
-    wait_until(lambda: app.row(first)["apparitions"][0].get("tiers") == ["Fixture Premium"], "options saved")
-    # Keyboard: F6 focuses the first pending cell, two Tabs move to the next row's DeviantArt cell.
-    app.key("F6")
-    app.look(lambda img: img.stems(ACCENT, row(img, first)), "keyboard focus on the first row")
-    # The viewer owns the keyboard; even an active Publish keyboard mode stays put.
-    digest = app.digest()
-    name = name_of[first]
-    thumb = dict(palette.blocks(app.last, list_view(app.last)[0]))[name]
-    app.click(center(thumb))
-    app.look(lambda img: viewer_image(img, palette, name), "Publish viewer open")
-    app.key("Tab", "F6", "space", "Escape")
-    app.look(lambda img: tabs(img) and img.stems(ACCENT, row(img, first)),
-             "Publish keyboard focus unchanged after closing the viewer")
-    check(app.digest() == digest, "viewer keyboard input changed Publish selection")
-    app.key("Tab")
-    app.key("Tab")
-    app.look(lambda img: img.stems(ACCENT, row(img, second)), "keyboard focus on the second row")
-    app.key("space")
-    wait_until(lambda: not da(app.row(second)), "keyboard deselection persisted")
-    app.look(lambda img: selected(img, second) is False, "the keyboard deselection shown")
-    app.key("space")
-    wait_until(lambda: da(app.row(second)), "keyboard reselection persisted")
-    app.look(lambda img: selected(img, second), "the keyboard reselection shown")
+    navigate(app, "Calendar")
+    app.park()
+    ready = app.look(publish_button, "Publish ready (2)")
+    two_ready = crop(app.last, ready)
+    _, side, _ = published_card(app, palette, "20.png")
+    price = app.look(lambda img: len(boxes := inputs(img, area(side))) == 5 and boxes[-1], "price field")
+    before = app.digest()
+    app.click(center(price))
+    app.type("lu")
     app.key("Escape")
-    app.look(lambda img: not img.stems(ACCENT, row(img, second)), "keyboard mode to end")
-    # Selected-set drift: another tool deselects the second row. The run on screen no longer
-    # matches disk, so the app refuses it whole and reloads to show the drift; the next run
-    # sends only what is still selected.
+    check(app.digest() == before and panel(app.shot()), "typing in price moved a card or closed its panel")
+    app.click(center(price))
+    app.key("ctrl+a")
+    app.type("0")
+    app.key("Escape")
+    app.park()
+    boxes = platform_cells(app.shot(), area(side))
+    app.click(center(boxes[3][0]))  # second fixture tier, after Lock and DA
+    app.click(center(app.look(lambda img: (found := panel_buttons(img, side)) and found[-2], "Save options")))
+    wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
+    check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "close options panel")
+
+    # The toolbar's saved count is not dispatch authority: disk drift must fail before worker start.
     app.edit_rows(lambda saved: deselect(saved, second))
     press_publish(app)
-    app.look(lambda img: selected(img, second) is False, "the refused run to show the drifted selection")
+    app.park()
+    app.look(lambda img: (box := publish_button(img)) and crop(img, box) != two_ready,
+             "the toolbar count changes to one after drift reload")
     check(not app.lines("worker-calls.jsonl"), "a drifted run reached the worker")
-    publish = press_publish(app)
-    wait_until(lambda: len(app.lines("worker-calls.jsonl")) >= 1 and not publishing(app), "first run")
-    stays(lambda: len(app.lines("worker-calls.jsonl")) == 1, "worker calls after a drifted selection", 2)
-    check([c["uuid"] for c in app.lines("worker-calls.jsonl")] == [first], "drifted cell was sent")
+    press_publish(app)
+    wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 1 and not publishing(app), "safe failure")
     check(da(app.row(first))["state"] == "unpublished", "a safe failure must stay retryable")
-    # Retry with both selected: the failure is retried, the second is sent once (unknown).
-    press_footer(app, 0)
-    # Cells stay locked until the finished run's receipts reload, as Publish selected shows.
-    app.look(lambda img: publish_controls(img)[:1], "receipt state reloaded")
-    img, region, _ = previews(app, palette, "Publish")
-    app.click(center(row_cells(img, publish_row(img, palette, name_of[second]))[0][0]))
-    app.look(lambda img: selected(img, second), "the second row reselected")
+    _, side, _ = published_card(app, palette, "21.png")
+    box = app.look(lambda img: len(cells := platform_cells(img, area(side))) >= 2 and cells[1][0], "second DA checkbox")
+    app.click(center(box))
     wait_until(lambda: da(app.row(second)), "second row reselected")
     press_publish(app)
     wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 3 and not publishing(app), "retry run")
     check(da(app.row(first))["state"] == "published_or_scheduled", "retried failure not recorded")
     check(da(app.row(second))["state"] == "unpublished", "unknown outcome must not look published")
-    # Unknown blocks every resend until reconciled, across a restart.
-    app.look(lambda img: not publish_controls(img), "Publish disabled by the unknown outcome")
-    app.click(center(publish))
-    stays(lambda: len(app.lines("worker-calls.jsonl")) == 3, "worker calls while unknown", 3)
+    app.look(lambda img: publish_button(img, enabled=False), "unknown outcome blocks Publish")
     close_and_wait(app)
-    app = ctx.launch("publish")
-    navigate(app, "Publish")
+    app = ctx.launch("publish", size=(900, 1100))
+    navigate(app, "Calendar")
+    jump(app, 0.4)
+    digest = app.digest()
+    warn = app.look(lambda img: buttons(img, publish_area(img), 165), "toolbar unresolved attempt")[-1]
+    app.click(center(warn))
+    _, side, _ = app.look(lambda img: preview_in_panel(img, palette, "21.png"), "warning opens affected card")
+    check(app.digest() == digest and len(app.lines("worker-calls.jsonl")) == 3,
+          "opening an attempt wrote to the store or submitted")
     jump(app, 1.0)
-    _, (verified, not_submitted) = app.look(lambda img: notice(img, list_view(img)[0]), "unresolved attempt")
+    banner, (_, not_submitted) = app.look(lambda img: notice(img, area(side)), "both reconciliation actions")
+    value = inputs(app.last, area(banner))[-1]
+    app.click(center(value))
+    app.type("https://example.test/lu")
+    app.key("Escape")
+    check(app.digest() == digest and panel(app.shot()), "typing a URL acted on the card")
+    app.shot().save(ctx.root / "reconcile-panel.png")
     app.click(center(not_submitted))
-    app.look(lambda img: not notice(img, list_view(img)[0]), "the attempt to be reconciled")
+    app.look(publish_button, "attempt reconciled; publishing available")
+    check(len(app.lines("worker-calls.jsonl")) == 3, "reconciliation resubmitted")
     press_publish(app)
-    wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 4 and not publishing(app), "post-reconcile run")
+    wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 4 and not publishing(app), "explicit post-reconcile run")
     check(da(app.row(second))["state"] == "published_or_scheduled", "reconciled retry not recorded")
+    check([c["uuid"] for c in app.lines("worker-calls.jsonl")] == [first, first, second, second], "wrong targets sent")
     close_and_wait(app)
 
 
@@ -1293,15 +1221,16 @@ def deselect(rows, target):
 
 
 def publishing(app):
-    """A run is active while Cancel after current shows right of (disabled) Publish selected."""
-    return any(box[0] > 100 for box in publish_controls(app.shot()))
+    img = app.shot()
+    action = publish_button(img, enabled=False)
+    return bool(action and any(abs(box[1] - action[1]) <= 1 and box[0] > action[0]
+                               for box in buttons(img, publish_area(img))))
 
 
 def press_publish(app):
-    """Click Publish selected once it is enabled; return where it is."""
-    button = app.look(lambda img: publish_controls(img)[:1], "Publish selected")[0]
-    app.click(center(button))
-    return button
+    action = app.look(publish_button, "enabled Publish ready (N)")
+    app.click(center(action))
+    return action
 
 
 def close_choices(app):
@@ -1314,7 +1243,7 @@ def close_choices(app):
 def gated_publish_survives_every_close_route(ctx):
     settings = {"worker_gate": True, "worker_outcomes": ["scheduled", "scheduled"]}
     app = ctx.launch("publish", settings=settings)
-    navigate(app, "Publish")
+    navigate(app, "Calendar")
     press_publish(app)
     started = app.fixture / "worker-1-started"
     wait_until(started.exists, "the gated worker to start")
@@ -1322,9 +1251,13 @@ def gated_publish_survives_every_close_route(ctx):
     app.close_window()
     wait_buttons = close_choices(app)
     check(len(wait_buttons) == 2, f"close choices {wait_buttons}")
-    for index in (3, 0):  # Discard drafts and close, then Refresh
-        press_footer(app, index)
-        stays(app.alive, "app while publishing", 2)
+    press_footer(app, 3)  # Discard drafts and close
+    stays(app.alive, "app while publishing", 2)
+    img = app.shot()
+    check(not publish_button(img) and len(buttons(img, (0, content(img)[3], img.w, img.h))) == 3,
+          "Publish and Refresh must be disabled while held")
+    app.click(center(publish_button(img, enabled=False)))
+    check(len(app.lines("worker-calls.jsonl")) == 1, "duplicate publish reached worker")
     app.click(center(wait_buttons[0]))  # Wait for publishing
     stays(app.alive, "app while waiting", 2)
     check(not (app.fixture / "worker-cleaned").exists(), "worker cleaned before its outcome")
@@ -1339,7 +1272,7 @@ def gated_publish_survives_every_close_route(ctx):
           "durable outcome missing after close")
     # Cancel after current: the gated delivery finishes, later cells are not sent.
     app = ctx.launch("publish", fixture="cancel", settings=settings)
-    navigate(app, "Publish")
+    navigate(app, "Calendar")
     press_publish(app)
     wait_until((app.fixture / "worker-1-started").exists, "the gated worker to start")
     app.close_window()
@@ -1369,7 +1302,9 @@ def toolbar(img):
     model choices, Generate missing (N), and an install confirmation's while it shows. No other
     button shows left of the panel, so its top 200 px hold all of them."""
     region, side = content(img), panel(img)
-    return buttons(img, (region[0], region[1], side[0] if side else region[2], region[1] + 200))
+    action = publish_button(img) or publish_button(img, enabled=False)
+    top = action[1] if action else region[1] + 200
+    return buttons(img, (region[0], region[1], side[0] if side else region[2], top))
 
 
 def board(img):
@@ -1380,7 +1315,8 @@ def board(img):
     if "board" not in img.cards:
         region = content(img)
         side = panel(img)
-        top = max((y + h + 4 for _, y, _, h in toolbar(img)), default=region[1])
+        rules = img.boxes(BOARD_RULE, region, 100, 1)
+        top = rules[0][1] + 1 if rules else region[1]
         img.cards["board"] = (region[0], top, side[0] if side else region[2], region[3])
     return img.cards["board"]
 
@@ -1405,7 +1341,7 @@ def panel_buttons(img, side):
 
 def date_inputs(img, side):
     """An unsent panel's date and time inputs, its last white boxes, below Title and Description."""
-    return inputs(img, area(side))[-2:]
+    return inputs(img, area(side))[2:4]
 
 
 def thumbs(img, palette):
@@ -1490,12 +1426,11 @@ def viewer_open(img):
 
 
 @story
-def calendar_zone_cards_prompts_url_and_jump(ctx):
+def calendar_zone_cards_prompts_and_actual_url(ctx):
     """Configured-zone day buckets with one card per publication, exact/nearest/unknown prompts
-    in the panel, the actual URL opened, and a jump that shows its target."""
+    in the panel and the actual URL opened."""
     app = ctx.launch("calendar", size=(1100, 1500))
     entries = json.loads((app.fixture / "calendar-fixture-manifest.json").read_text())
-    manifest = {e["title"]: e for e in entries}
     palette = Palette((e["basename"], e["rgb"]) for e in entries if e["rgb"])
     before = app.digest()
     now = datetime.datetime.now(KIRITIMATI)
@@ -1523,7 +1458,7 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
     prompt = img.boxes(PROMPT_EXACT, area(side), 40, 40)
     check(prompt and prompt[0][3] > 150, f"12-line exact prompt panel missing or short: {prompt}")
     actions = buttons(img, area(side), 40)
-    check(len(actions) == 3, f"exact panel shows {len(actions)} buttons: Close, Open actual URL, Open publication")
+    check(len(actions) == 2, f"exact panel shows {len(actions)} buttons: Close and Open actual URL")
     status = header_status(img)
     app.click(center(actions[1]))
     wait_until(lambda: (app.fixture / "opened-urls.log").exists(), "the URL opener")
@@ -1538,19 +1473,6 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
     lines = [y for index, y in enumerate(rows) if index == 0 or y - rows[index - 1] > 8]
     check(len(lines) >= 2 and not img.boxes(PROMPT_EXACT, area(side), 20, 20)
           and not img.boxes(NOTICE, area(side), 20, 20), "no unknown prompt state in the panel")
-    # Jump: open the complete, dated pending target; Publish shows it first, on screen and marked.
-    target = manifest["Calendar jump target pending"]
-    app.park()
-    app.key("Escape")  # the board's scrollbar is at the window's edge only without the panel
-    app.look(lambda img: not panel(img), "Escape to close the panel")
-    reveal(app, palette, [target["basename"]], "the jump target's card")
-    img, side, _ = select_card(app, palette, target["basename"])
-    app.click(center(panel_buttons(img, side)[-2]))  # Open publication, before Delete…
-    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from Calendar")
-    color = tuple(target["rgb"])
-    app.look(lambda img: any(img.px(x, y) == color for y in range(list_view(img)[0][1], list_view(img)[0][1] + 140, 3)
-                             for x in range(20, 200, 3)) and img.stems(WARNING, list_view(img)[0]),
-             "the jump target first and marked in Publish")
     check(app.digest() == before, "the Calendar changed publications.json")
     close_and_wait(app)
 
@@ -1559,7 +1481,7 @@ def calendar_zone_cards_prompts_url_and_jump(ctx):
 def calendar_cards_and_frames(ctx):
     """One card per publication, a dated plan and a two-platform delivery included: dashed while
     nothing is sent, solid once something is, dimmed without a frame once past and fully sent.
-    The unsent plan's panel offers its date controls, Open publication and Delete…."""
+    The unsent plan’s panel offers its date controls and Delete…."""
     app = ctx.launch("calendar-plans", size=(1100, 1500))
     before = app.json_path.read_bytes()
     palette = Palette.files(app.fixture.glob("art/plan-fixture-*.png"))
@@ -1582,14 +1504,10 @@ def calendar_cards_and_frames(ctx):
 
     img, side, _ = select_card(app, palette, names[1])
     actions = panel_buttons(img, side)
-    check(len(actions) == 6, f"the plan's panel should offer Close, Profile, Save custom, Unschedule, "
-          f"Open publication and Delete…, got {len(actions)}")
+    check(len(actions) == 5, f"the plan's panel should offer Close, Profile, Save custom, Unschedule, "
+          f"and Delete…, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
     img.save(ctx.root / "plan-panel.png")
-    app.click(center(actions[-2]))
-    # Dated with complete metadata, the plan lacks nothing: Publish opens.
-    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from the plan")
-    check(app.json_path.read_bytes() == before, "navigating from the plan changed publications.json")
     close_and_wait(app)
     check(app.json_path.read_bytes() == before, "closing the fixture changed publications.json")
 
@@ -1657,9 +1575,9 @@ def calendar_board_layout_and_badges(ctx):
 
 
 @story
-def calendar_panel_url_viewer_keyboard_and_jump(ctx):
+def calendar_panel_url_viewer_and_keyboard(ctx):
     """The panel: the stored URL opens, the preview opens the viewer, Escape closes the viewer
-    before the panel, Tab outlines the first card and Enter opens it, Open publication jumps;
+    before the panel, Tab outlines the first card and Enter opens it;
     publications.json never changes."""
     app = ctx.launch("calendar-board", size=(1440, 900))
     before = app.json_path.read_bytes()
@@ -1668,7 +1586,7 @@ def calendar_panel_url_viewer_keyboard_and_jump(ctx):
     board_loaded(app, palette)
     img, side, preview = select_card(app, palette, BOARD[2])
     actions = buttons(img, area(side), 40)
-    check(len(actions) == 3, f"the sent card's panel shows {len(actions)} buttons: Close, Open actual URL, Open publication")
+    check(len(actions) == 2, f"the sent card's panel shows {len(actions)} buttons: Close and Open actual URL")
     status = header_status(img)
     app.click(center(actions[1]))
     wait_until(lambda: (app.fixture / "opened-urls.log").exists(), "the URL opener")
@@ -1694,10 +1612,6 @@ def calendar_panel_url_viewer_keyboard_and_jump(ctx):
     app.key("Return")
     img, side, _ = app.look(lambda img: preview_in_panel(img, palette, BOARD[0]),
                             "Enter to open the focused card's panel")
-    jump(app, 1.0)  # the panel's end: while it is open, its scrollbar is at the window's edge
-    app.click(center(panel_buttons(app.last, side)[-2]))  # Open publication, before Delete…
-    # Complete, dated and pending, the row lacks nothing: Publish opens.
-    app.look(lambda img: tabs(img)[TABS.index("Publish")][1], "Publish to open from the panel")
     check(app.json_path.read_bytes() == before, "the Calendar changed publications.json")
     close_and_wait(app)
 
@@ -3118,7 +3032,7 @@ def seed_viewer_rows(rows):
 
 @story
 def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
-    """Pick and Publish share the viewer and keep their tab and scroll position; the Calendar
+    """Pick keeps its tab and scroll position when the viewer closes; the Calendar
     panel's preview shows the publication's description below its image, and closing the
     viewer keeps the panel open."""
     app = ctx.launch("gallery")
@@ -3132,8 +3046,7 @@ def thumbnail_opens_the_viewer_and_closing_keeps_the_view(ctx):
         region, thumb = list_view(img)
         return tabs(img), (region, thumb), palette.blocks(img, region)
 
-    for tab, close in (("Pick", "click"), ("Pick", "Escape"), ("Publish", "click"),
-                       ("Publish", "Escape")):
+    for tab, close in (("Pick", "click"), ("Pick", "Escape")):
         navigate(app, tab)
         jump(app, 0.45)
         _, _, blocks = previews(app, palette, tab)
@@ -3207,16 +3120,12 @@ def every_visible_card_loads_its_own_image(ctx):
     search(app, limit_index=2)
     for size in SIZES:
         app.resize(*size)
-        for tab in ("Pick", "Publish"):
+        for tab in ("Pick",):
             navigate(app, tab)
             for fraction in (1.0, 0.45, 0.0, 0.8):
                 what = f"{tab} at {size} {fraction:.0%}"
                 jump(app, fraction)
-                expected = listed_names(app, tab) if tab in TAB_ROWS else None
-                img, region, blocks = previews(app, palette, what, order=expected)
-                if expected is not None:
-                    assert_order(blocks, expected, tab)
-                    continue
+                img, region, blocks = previews(app, palette, what)
                 if not blocks:
                     # Pick cards are about as tall as the view, so a stop can fall between two
                     # rows of thumbnails; 40 px up, the upper row's always shows.

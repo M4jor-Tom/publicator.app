@@ -1,4 +1,4 @@
-Feature: Publication calendar, scheduled by dragging cards
+Feature: Schedule and publish artwork from Calendar
 
   Scenario: One card per dated publication
     Given dated publications, one with two saved apparitions and one with none
@@ -55,10 +55,10 @@ Feature: Publication calendar, scheduled by dragging cards
     When Calendar shows its card
     Then a D badge is complete (+, green) when the saved title and description pass the metadata check, else missing (-, red)
     And while a generation run has covered the image since the last Refresh, that badge shows its state instead: queued (AI., grey), generating (AI~, accent), done (AI+, green) or failed (AIx, red)
-    And each platform the Publish tab lists shows its Publish status: sent (+, green), ready (*, accent), incomplete (!, amber), failed (x, red) or unknown (?, red)
+    And each platform with an entry shows its delivery status: sent (+, green), ready (*, accent), incomplete (!, amber), failed (x, red) or unknown (?, red)
     And DeviantArt and SubscribeStar without an entry show off (o, grey) when owed, and nothing when not owed
     And an unsent entry of a platform that is not owed shows nothing, while a sent entry always shows sent
-    And badges read DA, SS, PX for pixiv, else the platform's first two letters, in Publish order
+    And badges read DA, SS, PX for pixiv, else the platform's first two letters, with DeviantArt first, SubscribeStar next and others in record order
     And a lock badge shows while the date is kept by hand or something was sent
 
   Scenario: Frame a card by its deliveries
@@ -80,9 +80,8 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user clicks a card, thumbnail included
     Then a panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
     And with nothing sent the title and description are fields, with Generate and Save draft, above the date
-    And a platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
+    And a sent platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
     And the prompt match is shown, never as exact unless it is
-    And Open publication opens Publish, without reserving, saving or publishing anything
     And clicking the panel's preview opens the full-window viewer, whose Escape closes only the viewer
     And Escape or Close then closes the panel
     And the panel scrolls when its content is taller than the window, and nothing in it widens it
@@ -182,9 +181,9 @@ Feature: Publication calendar, scheduled by dragging cards
     And the summary counts one outcome per publication, not one per attempt
 
   Scenario: Type in the panel's fields
-    Given the panel's Title, Description, date or time field has the focus
+    Given a panel field (including price or reconciliation URL) has the focus
     When the user types, including Backspace, the arrows, Space, Escape, Tab and Enter
-    Then the panel stays open on the same card and no card's focus outline moves or opens
+    Then no card opens, locks, moves or unschedules; Tab and Shift+Tab traverse focusable controls normally
     And Escape only leaves the field; a second Escape closes the panel
 
   Scenario: Keep the panel through a refresh
@@ -194,7 +193,7 @@ Feature: Publication calendar, scheduled by dragging cards
 
   Scenario: Use the board from the keyboard
     When the user presses Tab or Shift+Tab on the Calendar
-    Then an accent outline moves through the Unscheduled strip's cards, then the board's in on-screen order
+    Then an accent outline moves through the Unscheduled strip’s cards, then the board’s in on-screen order, then through focusable controls
     And the board's order is days by date, a day's items by time and a slot's cards in place order, never a free placeholder
     And Enter or Space opens the outlined card's panel, unless a panel field has the focus
     And L, in either case and without Ctrl, Alt or Super, flips the outlined card's lock like its lock toggle
@@ -389,8 +388,78 @@ Feature: Publication calendar, scheduled by dragging cards
     Then each shows only its own artwork or recorded preview
     And an unresolvable row shows Artwork unavailable with its reason in the panel
 
-  Scenario: Navigate without changing a publication
+  Scenario: Inspect a nearest prompt match without changing a publication
     Given a card with a nearest prompt match but no valid stored URL
-    When the user inspects it and jumps to its publication
-    Then the candidate prompt is not presented as exact and no URL is guessed
-    And Publish opens without reserving, saving or publishing anything
+    When the user opens its panel
+    Then the candidate prompt is not presented as exact, no URL is guessed and nothing is saved or sent
+
+  Rule: Selecting a delivery does not submit it
+
+    Scenario: Choose platforms independently before editing is finished or after another delivery
+      When the user opens any card's panel
+      Then DeviantArt and SubscribeStar (selection only) have independent, keyboard-operable checkboxes when owed
+      And sent entries are shown, checked and locked, regardless of the platform start date
+      And other existing platforms follow in record order and are read-only
+      And a selection saves across Refresh without submitting anything
+
+    Scenario: Show delivery statuses and actual URLs
+      When the user opens a panel
+      Then its delivery controls show sent, ready, incomplete with reasons, failed or unknown, independent of whether the target is selected
+      And failed and unknown outcomes show their retry information
+      And a sent entry offers Open actual URL only when it has a valid stored HTTP(S) URL
+
+    Scenario: Both platforms start on 1 December
+      Given both platforms start on 1 December in the schedule timezone
+      When the user opens an artwork sent to DeviantArt on 24 November
+      Then DeviantArt shows sent, checked and locked, while SubscribeStar is absent unless already sent
+      And an artwork planned for 8 December shows both checkboxes
+
+    Scenario: Only SubscribeStar starts on 1 December
+      Given only SubscribeStar starts on 1 December in the schedule timezone
+      When the user opens an artwork from 24 November
+      Then it has a DeviantArt checkbox, but an unsent SubscribeStar entry is absent and unchanged
+      And an explicit tick or untick of the non-owed entry is refused
+
+    Scenario: Select or clear the editable targets of a platform
+      When the user changes a toolbar tick-all checkbox
+      Then it reflects none, some or all of the platform's editable targets across the store
+      And it changes only those targets, leaving non-owed, sent and unresolved targets unchanged
+      And it is disabled when no target is editable
+
+    Scenario: Edit the options on a selected pending DeviantArt target
+      Given the selected card has an owed pending DeviantArt entry
+      Then its price, tiers and galleries use the existing draft and save rules
+      And another operation, an active run or an unresolved attempt on the card locks the options
+      And navigation, close and explicit publish flush drafts first; an invalid draft does not dispatch
+
+  Rule: Only an explicit publish can send to DeviantArt
+
+    Scenario: Publish the ready DeviantArt targets
+      When the user presses Publish ready (N) in the toolbar
+      Then N counts only checked, sendable DeviantArt targets, based on their saved date, title and description
+      And only those targets are sent, after fresh-store admission
+      And each checked, owed, incomplete DeviantArt target gets a line "<file> — skipped: <reasons>" in store order
+      And the reasons are "no publication date", "no title", "no description" and "title over 50 characters", joined by ", "
+      And the lines persist until the next press or a Refresh that reloads
+      And with only incomplete targets checked, Publish ready (0) produces skips but starts no worker
+
+    Scenario: A checked DeviantArt entry before DeviantArt's start date
+      Given the only checked pending DeviantArt entry predates its platform start date
+      Then Publish ready (0) is disabled with "No pending registered deliveries selected"
+      And no skip line is shown and nothing is sent
+
+    Scenario: Recover without submitting
+      Given a publish attempt is unresolved
+      Then the toolbar prevents publishing and offers a warning that opens the affected card
+      And the panel shows the attempt and any comparison or verification errors, with explicit recovery actions as permitted
+      And a missing or foreign card does not hide the warning or attach it to the wrong publication
+      And only the affected card's selections are locked after receipt status is known
+      When the user reconciles, refreshes or restarts
+      Then nothing is automatically sent; a verified delivery is locked, and confirming non-submission permits a later explicit retry
+
+    Scenario: Close, refresh, submit again or cancel during publishing
+      Given a delivery is in progress
+      Then Refresh, a second publish and dragging are refused
+      And Cancel after current lets the current durable outcome land but does not start later targets
+      And a close request offers Wait or Cancel, and no route exits before the durable result and worker cleanup
+      And the toolbar keeps run results and worker diagnostics visible

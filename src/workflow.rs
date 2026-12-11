@@ -32,13 +32,6 @@ pub fn owed(config: &Config, row: &Value, platform: &str) -> bool {
         .is_none_or(|(start, date)| date >= start)
 }
 
-/// Whether the Publish tab lists the row: a selection platform is owed it.
-pub fn listed_in_publish(config: &Config, row: &Value) -> bool {
-    SELECTION_PLATFORMS
-        .into_iter()
-        .any(|platform| owed(config, row, platform))
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformOptions {
     pub price: Option<Option<f64>>,
