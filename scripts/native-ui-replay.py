@@ -1930,7 +1930,7 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
 
     # The rest of the order, with the board's week W in view: strip, then dates, then places.
     reveal(app, palette, WEEK, "week W's cards")
-    order = [STRIP[1], SLOTS["custom"]] + FULL + [SLOTS["partly"]] + OVER + [STRIP[0]]
+    order = [STRIP[1], SLOTS["custom"]] + FULL + [SLOTS["partly"]] + OVER
     seen = 0
     for name in order:
         app.key("Tab")
@@ -1940,6 +1940,9 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
                                 for f in free_places(img, board(img)))), f"Tab outlined a free place at {edge}")
         seen += bool(outlined(img, palette, name))
     check(seen >= 6, f"Tab outlined only {seen} cards in view")
+    app.key("Tab")
+    app.look(lambda img: not focus_edge(img) and img.boxes(ACCENT, publish_area(img), 90, 1),
+             "Tab from the last card to the Calendar publishing toolbar")
     check(app.json_path.read_bytes() == before, "the strip and keyboard changed publications.json")
     close_and_wait(app)
 
@@ -2568,7 +2571,7 @@ def reads(app, palette, name, lock, what):
 def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
     """Queue-1's lock toggle reads unlocked: a click locks it at its date without opening the
     panel and it reads lock; another click returns it to its queue. With its panel open, the
-    toggle and the panel's single Lock agree. Tab to queue-1, then L locks it and L again
+    toggle and the panel's schedule Lock agree. Tab to queue-1, then L locks it and L again
     unlocks it; L typed in the panel's Date field changes nothing."""
     app, palette, _ = drag_fixture(ctx)
     q1 = DRAG["queue-1"]
@@ -2592,10 +2595,10 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
         stored(lock, f"queue-1's lock set to {lock} beside the panel")
 
         def agree(img, lock=lock):
-            ticks = checkboxes(img, area(side))
+            ticks = publishing_panel_checks(img, side)
             thumb = thumbs(img, palette).get(q1)
             shown = preview_in_panel(img, palette, q1) and thumb and lock_toggle(img, thumb)
-            return shown and shown[1] == lock and len(ticks) == 1 and ticks[0][1] == lock and img
+            return shown and shown[1] == lock and ticks and ticks[0][1] == lock and img
         app.look(agree, f"the toggle and the panel's Lock to read {lock}").save(
             ctx.root / f"panel-{'locked' if lock else 'unlocked'}.png")
     app.park()
@@ -2640,8 +2643,9 @@ def calendar_panel_lock_and_unlock(ctx):
     for name, lock in ((q1, True), (locked, False)):
         into_view(app, palette, [name], f"{name}'s card")
         img, side, _ = select_card(app, palette, name)
-        boxes = checkboxes(img, area(side))
-        check(len(boxes) == 1 and boxes[0][1] != lock, f"{name}'s Lock reads {boxes}")
+        # Schedule Lock is above the delivery and option checkboxes.
+        boxes = publishing_panel_checks(img, side)
+        check(boxes and boxes[0][1] != lock, f"{name}'s Lock reads {boxes}")
         badges = muted(img, thumbs(img, palette)[name])
         app.click(center(boxes[0][0]))
         row = saved(app, before[name]["uuid"], f"{name}'s lock set to {lock}",
@@ -2653,10 +2657,10 @@ def calendar_panel_lock_and_unlock(ctx):
 
         def reloaded(img, name=name, lock=lock, side=side, badges=badges):
             shown = thumbs(img, palette).get(name)
-            ticks = checkboxes(img, area(side))
+            ticks = publishing_panel_checks(img, side)
             count = shown and muted(img, shown)
             badge = count and (count >= badges * 3 // 2 if lock else count * 3 // 2 <= badges)
-            return badge and len(ticks) == 1 and ticks[0][1] == lock and img
+            return badge and ticks and ticks[0][1] == lock and img
         app.look(reloaded, f"{name}'s Lock and lock badge after the reload").save(
             ctx.root / f"{'lock' if lock else 'unlock'}.png")
     close_and_wait(app)
