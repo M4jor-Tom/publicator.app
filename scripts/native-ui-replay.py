@@ -1940,6 +1940,19 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
                                 for f in free_places(img, board(img)))), f"Tab outlined a free place at {edge}")
         seen += bool(outlined(img, palette, name))
     check(seen >= 6, f"Tab outlined only {seen} cards in view")
+
+    # The last card now leads to the two editable bulk controls, not directly back to the strip.
+    # Publish ready is disabled in this fixture (nothing selected), so it adds no stop.
+    bulk = app.look(lambda img: len(cells := checkboxes(img, publish_area(img))) == 2 and cells,
+                    "both editable bulk checkboxes before Tab")
+    for (box, _), platform in zip(bulk, ("DeviantArt", "SubscribeStar")):
+        x, y = center(box)
+        app.key("Tab")
+        app.look(lambda img: any(a <= x < a + w and abs(y - b) <= 16
+                                 for a, b, w, _ in img.boxes(ACCENT, publish_area(img), 100, 1)),
+                 f"Tab to outline Tick all {platform}")
+    app.key("Tab")
+    app.look(lambda img: outlined(img, palette, STRIP[0]), "Tab wraps back to the first strip card")
     app.key("Tab")
     app.look(lambda img: not focus_edge(img) and img.boxes(ACCENT, publish_area(img), 90, 1),
              "Tab from the last card to the Calendar publishing toolbar")
