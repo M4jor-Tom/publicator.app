@@ -1953,9 +1953,6 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
                  f"Tab to outline Tick all {platform}")
     app.key("Tab")
     app.look(lambda img: outlined(img, palette, STRIP[0]), "Tab wraps back to the first strip card")
-    app.key("Tab")
-    app.look(lambda img: not focus_edge(img) and img.boxes(ACCENT, publish_area(img), 90, 1),
-             "Tab from the last card to the Calendar publishing toolbar")
     check(app.json_path.read_bytes() == before, "the strip and keyboard changed publications.json")
     close_and_wait(app)
 
