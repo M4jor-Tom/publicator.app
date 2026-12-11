@@ -126,6 +126,7 @@ fn calendar_orders_events_and_months_include_now() {
     );
 }
 
+/// A publication with something sent and no planned date stays on its submission day.
 #[test]
 fn calendar_falls_back_to_submission_time_and_handles_publications_without_files() {
     let mut p = row(1, "Fallback", 1700000000);
@@ -133,7 +134,7 @@ fn calendar_falls_back_to_submission_time_and_handles_publications_without_files
         .unwrap()
         .shift_remove("apparitionTimestampIfDifferentThanSubmission");
     p["files"] = json!([]);
-    p["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
+    p["apparitions"] = json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
     let event = &timeline(&[p]).unwrap()[0];
     assert_eq!(event.timestamp, 1700000000);
     assert_eq!(event.basename, None);
@@ -171,6 +172,7 @@ fn calendar_projects_one_plan_for_missing_or_empty_apparitions() {
     assert_eq!(timeline(&[p]).unwrap(), empty);
 }
 
+/// An unsent publication without a planned date is unscheduled, whatever its platforms.
 #[test]
 fn calendar_omits_unslotted_picks_and_rows_without_timestamps() {
     let mut p = row(1, "Not planned", 1700000000);
@@ -178,6 +180,9 @@ fn calendar_omits_unslotted_picks_and_rows_without_timestamps() {
         .unwrap()
         .shift_remove("apparitionTimestampIfDifferentThanSubmission");
     assert!(timeline(std::slice::from_ref(&p)).unwrap().is_empty());
+    let mut unsent = p.clone();
+    unsent["apparitions"] = json!([{"platformName":"deviantart","state":"unpublished"}]);
+    assert!(timeline(&[unsent]).unwrap().is_empty());
     p.as_object_mut()
         .unwrap()
         .shift_remove("submissionTimestamp");

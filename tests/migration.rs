@@ -246,6 +246,7 @@ fn migrated_partial_delivery_keeps_date_and_calendar_when_another_row_is_resched
     let f = common::Fixture::new();
     let mut other = common::row(2);
     other["files"] = json!([]);
+    other["scheduleProfile"] = json!("default");
     f.write(json!([migrated[0], other]));
     let before = f.store.read().unwrap();
     let history_events = |rows: &[Value]| {

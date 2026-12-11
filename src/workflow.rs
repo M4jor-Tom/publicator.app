@@ -5,8 +5,8 @@ use crate::{
     model::{RECORDED_SHA512_KEYS, effective_schedule, has_delivery_success, validate_metadata},
     publish_journal::{PublishJournal, publisher_lock},
     scheduling::{
-        MoveTarget, move_publication, position_of, profiles, repack, resolve_wall_clock,
-        to_queue_end, unlock,
+        MoveTarget, is_unscheduled, move_publication, position_of, profiles, repack,
+        resolve_wall_clock, to_queue_end, unlock, unschedule,
     },
     store::Store,
 };
@@ -54,6 +54,8 @@ pub enum DateEdit {
     Move(MoveTarget),
     Lock,
     Unlock,
+    /// Removes the date, lock and profile: the publication goes to the Unscheduled strip.
+    Unschedule,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,11 +190,12 @@ fn pick_with_hooks(
                 }
             }
             let uuid = uuid::Uuid::new_v4().to_string();
+            let profile = profiles(store.config())?.remove(0).name;
             rows.push(json!({
                 "uuid": uuid, "title":"", "description":"",
                 "submissionTimestamp":now,
                 "files":[{"basename":candidate.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),"sha512sum":sha}],
-                "apparitions":[]
+                "apparitions":[], "scheduleProfile":profile
             }));
             repack(rows, store.config(), now, held)?;
             before_commit();
@@ -274,8 +277,16 @@ pub fn merge_generated_blanks(
 }
 
 /// Returns whether a profile change, by a move or a preset, reset unsent DeviantArt options.
+/// Unscheduling an unscheduled publication writes nothing.
 pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
     with_held(store, |held| {
+        // Every date writer holds the publisher lock, as this does: the row stays unscheduled.
+        if edit == DateEdit::Unschedule {
+            let rows = store.read()?;
+            if is_unscheduled(&rows[position_of(&rows, uuid)?]) {
+                return Ok(false);
+            }
+        }
         store.mutate(|rows| {
             let config = store.config();
             let before = editable(rows, uuid, held)?.get("scheduleProfile").cloned();
@@ -303,6 +314,7 @@ fn apply_to_queue(
     match edit {
         DateEdit::Move(target) => move_publication(rows, uuid, &target, config, now, held),
         DateEdit::Unlock => unlock(rows, uuid, config, held),
+        DateEdit::Unschedule => unschedule(rows, uuid),
         DateEdit::Preset(name) => preset(rows, uuid, &name, config, held),
         edit => apply_date_edit(find_mut(rows, uuid)?, edit, config),
     }
@@ -350,7 +362,7 @@ fn preset(
     row.as_object_mut()
         .unwrap()
         .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-    to_queue_end(rows, uuid, name, config, held)
+    to_queue_end(rows, uuid, name, held)
 }
 
 fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<()> {
@@ -375,7 +387,7 @@ fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<(
             }
             row["scheduleIsManual"] = json!(true);
         }
-        DateEdit::Preset(_) | DateEdit::Move(_) | DateEdit::Unlock => {
+        DateEdit::Preset(_) | DateEdit::Move(_) | DateEdit::Unlock | DateEdit::Unschedule => {
             unreachable!("edit_date applies them to the whole queue")
         }
     }

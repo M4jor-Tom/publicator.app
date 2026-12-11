@@ -872,8 +872,8 @@ SMOKE = {"empty": "Publish", "history": "Publish", "mixed": "Publish", "publish"
 def launch_and_close_every_scenario(ctx):
     """Each fixture scenario opens, renders its data without writing, and exits on a window
     close within the bound, leaving no process behind."""
-    for scenario in ("empty", "history", "mixed", "publish", "calendar", "prompt-search",
-                     "prompt-search-missing-archive", "gallery"):
+    for scenario in ("empty", "history", "mixed", "publish", "calendar", "calendar-drag-dated",
+                     "prompt-search", "prompt-search-missing-archive", "gallery"):
         app = ctx.launch(scenario, fixture=scenario)
         before = app.digest()
         if scenario in SMOKE:
@@ -1582,8 +1582,8 @@ def calendar_cards_and_frames(ctx):
 
     img, side, _ = select_card(app, palette, names[1])
     actions = panel_buttons(img, side)
-    check(len(actions) == 5, f"the plan's panel should offer Close, Profile, Save custom, Open publication "
-          f"and Delete…, got {len(actions)}")
+    check(len(actions) == 6, f"the plan's panel should offer Close, Profile, Save custom, Unschedule, "
+          f"Open publication and Delete…, got {len(actions)}")
     check(app.json_path.read_bytes() == before, "inspecting the plan changed publications.json")
     img.save(ctx.root / "plan-panel.png")
     app.click(center(actions[-2]))
@@ -2334,6 +2334,153 @@ def calendar_drag_cancels(ctx):
     app.last.save(ctx.root / "cancelled.png")
     close_and_wait(app)
     check(app.json_path.read_bytes() == before, "closing changed publications.json")
+
+
+QUEUE = [DRAG[n] for n in ("queue-1", "queue-2", "queue-3", "queue-4", "locked")]
+
+
+def unscheduled_queue_1(app, before):
+    """Wait until queue-1 is stored without date, lock and profile; then queue-3 and queue-4
+    hold the slots queue-2 and the locked card are in, and both of those are unchanged."""
+    q1, q2, q3, q4, locked = QUEUE
+    row = saved(app, before[q1]["uuid"], "queue-1 unscheduled", lambda row: "scheduleProfile" not in row)
+    kept = {"apparitionTimestampIfDifferentThanSubmission", "scheduleIsManual"} & row.keys()
+    check(not kept, f"queue-1 keeps {sorted(kept)}")
+    after = by_name(app)
+    for name, place in ((q3, q2), (q4, locked)):
+        check(schedule_of(after[name]) == schedule_of(before[place]), f"{name} is not where {place} was")
+    for name in (q2, locked):
+        check(after[name] == before[name], f"{name} changed")
+
+
+def unscheduled_outlines(app, palette, what):
+    """Bring the queue's slots into view; return the capture once queue-1 shows the moved
+    outline in the strip and queue-3 and queue-4 on the board, but neither queue-2 nor the
+    locked card."""
+    q1, q2, q3, q4, locked = QUEUE
+    into_view(app, palette, [q2, q3, q4, locked], what)
+    return app.look(lambda img: q1 in in_strip(img, palette) and (found := moved(img, palette)) >= {q1, q3, q4}
+                    and not found & {q2, locked} and img, what)
+
+
+@story
+def calendar_unschedule_by_drop_on_the_strip(ctx):
+    """While a queue card is dragged, the Unscheduled strip is highlighted as a target; dropped
+    there, the card loses its date, lock and profile and shows in the strip. The queue cards
+    behind it move up a place, the locked card keeps its date, and the cards placed differently
+    show the moved outline; the header sums it up."""
+    app, palette, colors = drag_fixture(ctx)
+    q1 = QUEUE[0]
+    before = by_name(app)
+    img = into_view(app, palette, QUEUE, "the queue")
+    status, found = header_status(img), thumbs(img, palette)
+    check(DRAG["unscheduled"] in in_strip(img, palette), "the strip shows no card")
+    card = found[DRAG["unscheduled"]]
+    target = (card[0] + card[2] + 150, center(card)[1])  # the strip beside its card
+    drag(app, center(found[q1]), target, colors[q1])
+    unscheduled_queue_1(app, before)
+    img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
+    check(header_status(img) != status, "the header shows no summary")
+    img.save(ctx.root / "strip-drop.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
+    """Without an undated publication there is no strip. While a queue card is dragged, an
+    empty drop zone at least 48 px tall lies over the months' top, where the strip would be,
+    clear of the scrollbar, and nothing on the board or the scrollbar moves; Escape takes it
+    away and writes nothing. Dropped on it, highlighted under the pointer, the card is
+    unscheduled as on the strip."""
+    app = ctx.launch("calendar-drag-dated", size=(1440, 1500))
+    palette = Palette.files(app.fixture.glob("art/drag-*.png"))
+    navigate(app, "Calendar")
+    colors = {name: rgb for rgb, name in palette.name.items()}
+    q1 = QUEUE[0]
+    before, stored = by_name(app), app.json_path.read_bytes()
+    img = into_view(app, palette, QUEUE, "the queue")
+    check(strip_height(img) < 30, f"a {strip_height(img)} px strip shows without an undated card")
+    top, found = list_view(img)[0][1], thumbs(img, palette)
+    target = (img.w // 2, top + 24)  # inside the zone, once it shows
+
+    def zone(img, fill):
+        boxes = img.boxes(fill, (0, top, img.w, top + 48), 300, 44)
+        return boxes and boxes[0]
+
+    # The queue card nearest the list's middle, held just past the threshold, is far from both
+    # edge bands: the list cannot scroll. The other queue cards below the zone and clear of the
+    # held card's copy, drawn 12 px below and right of the pointer, must stay put.
+    middle = sum(list_view(img)[0][1::2]) // 2
+    held = min(QUEUE, key=lambda name: abs(center(found[name])[1] - middle))
+    beside = (center(found[held])[0] + 40, center(found[held])[1])
+    copy = (beside[0], beside[1], beside[0] + 130, beside[1] + 130)
+    kept = {name: box for name, box in found.items() if name in QUEUE and name != held
+            and box[1] > top + 60 and not (box[0] < copy[2] and copy[0] < box[0] + box[2]
+                                           and box[1] < copy[3] and copy[1] < box[1] + box[3])}
+    check(kept, "no other queue card shows below the zone's place, clear of the copy")
+
+    thumb = list_view(img)[1]  # the scrollbar thumb, which the zone leaves whole
+
+    def unmoved(img, what):
+        now = {name: thumbs(img, palette).get(name) for name in kept}
+        check(now == kept, f"{what}: the queue cards are at {now}, not {kept}")
+        check(list_view(img)[1] == thumb, f"{what}: the scrollbar thumb is {list_view(img)[1]}, not {thumb}")
+
+    drag(app, center(found[held]), beside, colors[held], onto=False, release=False)
+    try:
+        img = app.look(lambda img: zone(img, DROP_FILL) and img, "the empty drop zone over the months' top")
+        unmoved(img, "the drag's start")
+        img.save(ctx.root / "zone.png")
+        app.key("Escape")
+        img = app.look(lambda img: not zone(img, DROP_FILL) and img, "Escape to take the zone away")
+        unmoved(img, "the drag's end")
+        img.save(ctx.root / "zone-gone.png")
+    finally:
+        app.x("mouseup", 1)
+    stays(lambda: app.json_path.read_bytes() == stored, "publications.json after Escape")
+
+    img = into_view(app, palette, QUEUE, "the queue")
+    img = drag(app, center(thumbs(img, palette)[q1]), target, colors[q1])
+    check(zone(img, DROP_OVER), "the zone is not highlighted under the pointer")
+    unscheduled_queue_1(app, before)
+    img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
+    img.save(ctx.root / "zone-drop.png")
+    close_and_wait(app)
+
+
+@story
+def calendar_unschedule_from_the_panel_with_the_keyboard(ctx):
+    """Tab to queue-1, Enter opens its panel and U unschedules it: the store changes as for a
+    drop, the panel stays open on the card, now in the strip, and once the focus moves on the
+    cards placed differently show the moved outline."""
+    app, palette, _ = drag_fixture(ctx)
+    q1 = QUEUE[0]
+    before = by_name(app)
+    into_view(app, palette, QUEUE, "the queue")
+    app.park()
+    for _ in range(30):
+        app.key("Tab")
+        try:  # as in the lock story: a first capture can predate the Tab
+            app.look(lambda img: outlined(img, palette, q1), "Tab to outline queue-1", 6)
+            break
+        except Failure:
+            pass
+    else:
+        raise Failure("Tab never outlined queue-1")
+    app.key("Return")
+    app.look(lambda img: preview_in_panel(img, palette, q1), "Enter to open queue-1's panel")
+    app.last.save(ctx.root / "panel-before.png")
+    app.key("u")
+    unscheduled_queue_1(app, before)
+    img = app.look(lambda img: q1 in in_strip(img, palette) and preview_in_panel(img, palette, q1) and img,
+                   "queue-1 in the strip with its panel open")
+    img.save(ctx.root / "panel.png")
+    app.key("Escape")
+    app.look(lambda img: not panel(img), "Escape to close the panel")
+    app.key("Tab")  # the focus outline would hide queue-1's moved outline
+    img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
+    img.save(ctx.root / "keyboard.png")
+    close_and_wait(app)
 
 
 def scrolled_by(img, start):

@@ -96,7 +96,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|calendar-drag|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|calendar-drag|calendar-drag-dated|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -847,6 +847,13 @@ fn calendar_drag_fixture(art: &Path) -> (Vec<Value>, Config) {
             json!([])
         }
     });
+    (rows, config)
+}
+
+/// `calendar-drag` without its undated row: the Unscheduled strip is empty.
+fn calendar_drag_dated_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let (mut rows, config) = calendar_drag_fixture(art);
+    rows.retain(|row| row["apparitionTimestampIfDifferentThanSubmission"].is_i64());
     (rows, config)
 }
 
@@ -2141,6 +2148,7 @@ fn calendar_art_fixture(scenario: &str, art: &Path) -> (Vec<Value>, Config) {
         "calendar-board" => calendar_board_fixture(art),
         "calendar-slots" => calendar_slots_fixture(art),
         "calendar-drag" => calendar_drag_fixture(art),
+        "calendar-drag-dated" => calendar_drag_dated_fixture(art),
         _ => usage(),
     }
 }

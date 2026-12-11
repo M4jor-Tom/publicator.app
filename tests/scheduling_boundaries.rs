@@ -112,11 +112,12 @@ fn profiles_consume_rows_in_persisted_order_around_preserved_reservations() {
     ]);
     repack(&mut rows, &cfg, epoch(NOW), &held()).unwrap();
     assert_eq!(rows[..3], reserved);
-    let expected = [fri(0), tue(2), fri(1), tue(3), fri(1)];
-    assert_eq!(dates(&rows[3..]), expected.map(Some));
+    let expected = [Some(fri(0)), None, Some(fri(1)), Some(tue(2)), Some(fri(1))];
+    assert_eq!(dates(&rows[3..]), expected);
     assert_eq!(
-        rows[4]["scheduleProfile"], "tue",
-        "fallback is the first profile"
+        rows[4],
+        automatic(None),
+        "a row without a profile is in no queue"
     );
 }
 
@@ -133,10 +134,10 @@ fn exhausting_all_52_slots_allocates_the_last_unit_and_clears_the_next() {
         .enumerate()
         .map(|(kind, ts)| reservation(kind, ts))
         .collect();
-    let mut stale = automatic(None);
+    let mut stale = automatic(Some("default"));
     stale["apparitionTimestampIfDifferentThanSubmission"] = json!(1);
     let mut rows = reserved.clone();
-    rows.extend([automatic(None), stale]);
+    rows.extend([automatic(Some("default")), stale]);
     repack(&mut rows, &cfg, epoch(NOW), &held()).unwrap();
     assert_eq!(rows[..reserved.len()], reserved);
     assert_eq!(dates(&rows[reserved.len()..]), [Some(last), None]);

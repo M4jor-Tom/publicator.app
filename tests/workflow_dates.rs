@@ -434,3 +434,117 @@ fn moves_locks_and_unlocks_are_refused_without_writing() {
         epoch("2026-12-01T19:30:00Z")
     );
 }
+
+/// The keys an unscheduled row has none of.
+const SCHEDULE_KEYS: [&str; 3] = [
+    "apparitionTimestampIfDifferentThanSubmission",
+    "scheduleIsManual",
+    "scheduleProfile",
+];
+
+fn unscheduled(f: &Fixture, n: u64) -> bool {
+    let row = saved(f, n);
+    SCHEDULE_KEYS.iter().all(|key| row.get(key).is_none())
+}
+
+fn dates(f: &Fixture, numbers: &[u64]) -> Vec<Value> {
+    (numbers.iter())
+        .map(|n| saved(f, *n)["apparitionTimestampIfDifferentThanSubmission"].clone())
+        .collect()
+}
+
+fn tuesday(d: u32) -> Value {
+    json!(epoch(&format!("2026-12-{d:02}T20:00:00Z")))
+}
+
+/// Unscheduling row 1 removes its date, lock and profile and nothing else; the later unlocked
+/// rows of its queue move up, the locked row 3 stays. A pick, a delete and a move of other
+/// rows leave it unscheduled, and Pick writes the first profile on the row it creates.
+#[test]
+fn unscheduling_moves_the_queue_up_and_lasts_through_other_saves() {
+    let f = queues();
+    let deviantart = json!([{"platformName":"deviantart","state":"unpublished",
+        "tiers":[],"galleries":[],"priceIfNotFree":3.0}]);
+    f.store
+        .mutate(|rows| {
+            rows[0]["apparitions"] = deviantart.clone();
+            Ok(())
+        })
+        .unwrap();
+    edit(&f, 3, DateEdit::Lock).unwrap();
+    let before = saved(&f, 1);
+    assert!(!edit(&f, 1, DateEdit::Unschedule).unwrap());
+    let after = saved(&f, 1);
+    assert!(unscheduled(&f, 1), "{after}");
+    for key in ["title", "description", "apparitions"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    assert_eq!(dates(&f, &[2, 4, 3, 5]), [8, 8, 15, 15].map(tuesday));
+    assert_eq!(saved(&f, 3)["scheduleIsManual"], true);
+
+    let picked = pick(&f.store, &candidate(&f, "new.png"), now()).unwrap();
+    let rows = f.store.read().unwrap();
+    let new = rows.iter().find(|row| row["uuid"] == picked).unwrap();
+    assert_eq!(
+        new["scheduleProfile"], "default",
+        "Pick writes the first profile"
+    );
+    assert_eq!(
+        new["apparitionTimestampIfDifferentThanSubmission"],
+        tuesday(22)
+    );
+    delete_publication(&f.store, &common::id(5), now()).unwrap();
+    edit(&f, 2, DateEdit::Move(day(12))).unwrap();
+    assert!(unscheduled(&f, 1), "{}", saved(&f, 1));
+}
+
+/// Unscheduling a sent row, any row while another publisher holds the lock, and a row already
+/// unscheduled write nothing.
+#[test]
+fn unscheduling_is_refused_like_a_move_and_writes_nothing_when_unscheduled() {
+    let f = queues();
+    edit(&f, 1, DateEdit::Unschedule).unwrap();
+    let json = f.store.paths().json.clone();
+    let before = std::fs::read(&json).unwrap();
+    assert!(!edit(&f, 1, DateEdit::Unschedule).unwrap());
+    assert_eq!(std::fs::read(&json).unwrap(), before, "already unscheduled");
+
+    let lock = publicator::publish_journal::publisher_lock(f.root.path()).unwrap();
+    let busy = edit(&f, 2, DateEdit::Unschedule);
+    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    drop(lock);
+    assert_eq!(std::fs::read(&json).unwrap(), before, "busy");
+
+    let mut sent = saved(&f, 2);
+    sent["apparitions"] = json!([{"platformName":"deviantart","state":"published_or_scheduled"}]);
+    f.write(json!([sent]));
+    let before = std::fs::read(&json).unwrap();
+    let result = edit(&f, 2, DateEdit::Unschedule);
+    assert!(
+        matches!(&result, Err(Error::InvalidState(message)) if message.contains("locked after delivery")),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(&json).unwrap(), before, "sent");
+}
+
+/// An unscheduled row given a custom date is locked there without a profile; unlocking it only
+/// clears the lock, and a profile puts it in that queue.
+#[test]
+fn a_custom_date_without_a_profile_is_locked_with_no_profile() {
+    let f = queues();
+    edit(&f, 1, DateEdit::Unschedule).unwrap();
+    edit(&f, 1, DateEdit::Custom("2026-12-09T10:00".into())).unwrap();
+    let custom = json!(epoch("2026-12-09T10:00:00Z"));
+    let row = saved(&f, 1);
+    assert_eq!(row["apparitionTimestampIfDifferentThanSubmission"], custom);
+    assert_eq!(row["scheduleIsManual"], true);
+    assert!(row.get("scheduleProfile").is_none());
+    edit(&f, 1, DateEdit::Unlock).unwrap();
+    let row = saved(&f, 1);
+    assert_eq!(row["apparitionTimestampIfDifferentThanSubmission"], custom);
+    assert_eq!(row["scheduleIsManual"], false);
+    assert!(row.get("scheduleProfile").is_none());
+    edit(&f, 1, DateEdit::Preset("other".into())).unwrap();
+    assert_eq!(saved(&f, 1)["scheduleProfile"], "other");
+    assert_eq!(dates(&f, &[1]), [json!(epoch("2026-12-10T20:00:00Z"))]);
+}

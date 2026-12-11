@@ -3,7 +3,7 @@ use crate::{
     application::Application,
     error::Result,
     model::{effective_schedule, has_delivery_success},
-    scheduling::{profiles, timezone},
+    scheduling::{is_unscheduled, profiles, timezone},
     workflow::{self, DateEdit},
 };
 use chrono::{DateTime, Utc};
@@ -196,8 +196,8 @@ fn profile_picker<'a>(
     stack![picker, label].width(Length::Fill).into()
 }
 
-/// The Calendar panel's date controls: Profile, the custom date and time with Save custom, and
-/// Lock. None once something was sent: its date is locked.
+/// The Calendar panel's date controls: Profile, the custom date and time with Save custom, Lock
+/// and Unschedule, inactive while unscheduled. None once something was sent: its date is locked.
 pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a, Message>> {
     if has_delivery_success(row) {
         return None;
@@ -215,8 +215,13 @@ pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a,
         .map(str::to_owned);
     let locked = row.get("scheduleIsManual").and_then(Value::as_bool) == Some(true);
     let (date, time) = date_parts(state, row);
-    let (preset_uuid, date_uuid, time_uuid, lock_uuid) =
-        (uuid.clone(), uuid.clone(), uuid.clone(), uuid.clone());
+    let (preset_uuid, date_uuid, time_uuid, lock_uuid, save_uuid) = (
+        uuid.clone(),
+        uuid.clone(),
+        uuid.clone(),
+        uuid.clone(),
+        uuid.clone(),
+    );
     Some(
         column![
             row![
@@ -246,13 +251,15 @@ pub(super) fn panel_controls<'a>(state: &App, row: &Value) -> Option<Element<'a,
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            style::wide("Save custom").on_press(Message::SaveCustomDate(uuid)),
+            style::wide("Save custom").on_press(Message::SaveCustomDate(save_uuid)),
             checkbox(locked)
                 .label("Lock")
                 .on_toggle(move |locked| Message::SetLock {
                     uuid: lock_uuid.clone(),
                     locked,
                 }),
+            style::wide("Unschedule")
+                .on_press_maybe((!is_unscheduled(row)).then_some(Message::Unschedule(uuid))),
         ]
         .spacing(8)
         .into(),

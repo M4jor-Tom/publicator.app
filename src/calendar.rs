@@ -1,6 +1,6 @@
 use crate::{
     error::{Error, Result},
-    model::{Delivery, effective_schedule, needs_generation},
+    model::{Delivery, effective_schedule, has_delivery_success, needs_generation},
 };
 use chrono::{DateTime, Datelike, NaiveDate, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -57,7 +57,7 @@ pub fn timeline(rows: &[Value]) -> Result<Vec<Event>> {
                 )));
             }
         };
-        let Some(timestamp) = event_timestamp(row, !apparitions.is_empty()) else {
+        let Some(timestamp) = event_timestamp(row) else {
             continue;
         };
         let event = |apparition| Event {
@@ -78,13 +78,14 @@ pub fn timeline(rows: &[Value]) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-fn event_timestamp(row: &Value, has_platform: bool) -> Option<i64> {
-    if !has_platform {
-        // Pick saves a submission timestamp even when there is no slot.
+/// The planned date; a row with something sent and none keeps its submission day. An unsent
+/// row without one is undated: Pick saves a submission timestamp even when there is no slot.
+fn event_timestamp(row: &Value) -> Option<i64> {
+    if has_delivery_success(row) {
+        effective_schedule(row)
+    } else {
         row.get("apparitionTimestampIfDifferentThanSubmission")
             .and_then(Value::as_i64)
-    } else {
-        effective_schedule(row)
     }
 }
 

@@ -3,7 +3,7 @@ use publicator::config::Config;
 use publicator::model::Publications;
 use publicator::scheduling::{
     MoveTarget, Profile, holds_reserved_place, move_publication, profiles, repack,
-    resolve_wall_clock, slots,
+    resolve_wall_clock, slots, unlock, unschedule,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -147,7 +147,7 @@ fn repack_keeps_explicit_overcapacity_pins_and_custom_profile_mismatch() {
     let mut rows: Publications = vec![
         json!({"scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
         json!({"scheduleIsManual":true, "scheduleProfile":"Custom", "apparitionTimestampIfDifferentThanSubmission":pin}),
-        json!({"scheduleIsManual":false}),
+        json!({"scheduleIsManual":false, "scheduleProfile":"default"}),
     ];
     repack(&mut rows, &cfg, pin - 3600, &HashSet::new()).unwrap();
     assert_eq!(rows[0]["apparitionTimestampIfDifferentThanSubmission"], pin);
@@ -208,7 +208,10 @@ fn repack_clears_automatic_suggestions_after_the_52_slot_horizon() {
         .iter()
         .map(|ts| json!({"scheduleIsManual":true, "apparitionTimestampIfDifferentThanSubmission":ts}))
         .collect();
-    rows.push(json!({"scheduleIsManual":false, "apparitionTimestampIfDifferentThanSubmission":1}));
+    rows.push(
+        json!({"scheduleIsManual":false, "scheduleProfile":"default",
+        "apparitionTimestampIfDifferentThanSubmission":1}),
+    );
     repack(&mut rows, &cfg, now, &HashSet::new()).unwrap();
     assert!(
         rows.last()
@@ -242,7 +245,8 @@ fn repack_reserves_partially_delivered_history() {
     let delivered = json!({"submissionTimestamp":slot, "apparitions":[
         {"state":"published_or_scheduled"}, {"state":"published_or_scheduled"}, {"state":"unpublished"}
     ]});
-    let mut rows: Publications = vec![delivered.clone(), json!({}), json!({})];
+    let queued = json!({"scheduleProfile":"default"});
+    let mut rows: Publications = vec![delivered.clone(), queued.clone(), queued];
     repack(&mut rows, &cfg, slot - 3600, &HashSet::new()).unwrap();
     assert_eq!(rows[0], delivered);
     assert_eq!(
@@ -301,7 +305,7 @@ fn repack_keeps_a_held_automatic_rows_date_and_its_capacity() {
     );
 }
 
-/// Locked, delivered, held and unknown-profile rows hold a place before the queue.
+/// Locked, delivered, held, unknown-profile and profileless rows hold a place before the queue.
 #[test]
 fn reserved_places_are_locked_delivered_held_or_unknown_profile_rows() {
     let all = profiles(&queues()).unwrap();
@@ -317,7 +321,10 @@ fn reserved_places_are_locked_delivered_held_or_unknown_profile_rows() {
     assert!(!reserved(
         json!({"uuid":"d", "scheduleProfile":"other", "scheduleIsManual":false})
     ));
-    assert!(!reserved(json!({"uuid":"e"})));
+    assert!(
+        reserved(json!({"uuid":"e"})),
+        "a row without a profile is in no queue"
+    );
 }
 
 /// Tuesdays and Thursdays at 20:00 UTC, two places each; `now` is Friday Dec 4.
@@ -477,6 +484,57 @@ fn a_place_held_by_a_publication_that_cannot_move_gives_the_next_place() {
     assert_eq!(plan(&start), "Dec 08 [A B] Dec 15 [C* X*] Dec 22 [D E]");
     let rows = moved(start, "E", place("default", DEC_15, 0));
     assert_eq!(plan(&rows), "Dec 08 [A B] Dec 15 [C* X*] Dec 22 [E D]");
+}
+
+/// A row without a profile is in no queue: repacking gives it no profile, date or lock and
+/// keeps its date, on which it holds its place before the slot's queue. Unlocking it only
+/// clears the lock.
+#[test]
+fn a_dated_row_without_a_profile_keeps_its_date_and_holds_its_slot_place() {
+    let dec_8 = epoch("2026-12-08T20:00:00Z");
+    let mut rows = queue("default", &letters()[..2]);
+    rows.push(json!({"uuid":"N", "scheduleIsManual":true,
+        "apparitionTimestampIfDifferentThanSubmission":dec_8}));
+    rows.push(json!({"uuid":"U"}));
+    let rows = packed(rows);
+    assert_eq!(plan(&rows), "Dec 08 [N* A] Dec 15 [B]");
+    assert_eq!(rows[3], json!({"uuid":"U"}), "an undated row stays undated");
+
+    let mut rows = rows;
+    unlock(&mut rows, "N", &queues(), &HashSet::new()).unwrap();
+    let rows = packed(rows);
+    assert_eq!(
+        rows[2],
+        json!({"uuid":"N", "scheduleIsManual":false,
+        "apparitionTimestampIfDifferentThanSubmission":dec_8})
+    );
+    let names = rows
+        .iter()
+        .map(|row| row["uuid"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["A", "B", "N", "U"], "unlocking joins no queue");
+    let all = profiles(&queues()).unwrap();
+    assert!(holds_reserved_place(&rows[2], &all, &HashSet::new()));
+    assert_eq!(plan(&rows), "Dec 08 [A N] Dec 15 [B]");
+}
+
+/// Unscheduling a queue member removes its date, lock and profile; repacking then moves the
+/// later unlocked members of its queue up one place, while a locked member keeps its date.
+#[test]
+fn unscheduling_a_queue_member_moves_the_later_unlocked_members_up() {
+    let mut names = letters();
+    names[2].1 = Some(DEC_15);
+    let start = packed(queue("default", &names));
+    assert_eq!(plan(&start), "Dec 08 [A B] Dec 15 [C* D] Dec 22 [E]");
+    let mut rows = start;
+    unschedule(&mut rows, "A").unwrap();
+    let rows = packed(rows);
+    assert_eq!(rows[0], json!({"uuid":"A"}));
+    assert_eq!(plan(&rows), "Dec 08 [B D] Dec 15 [C* E]");
+
+    let mut rows = rows;
+    unschedule(&mut rows, "C").unwrap();
+    assert_eq!(plan(&packed(rows)), "Dec 08 [B D] Dec 15 [E]");
 }
 
 #[test]
