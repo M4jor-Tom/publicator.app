@@ -35,6 +35,66 @@ Feature: Scheduling publications
       Then the held publication keeps its date and its slot's capacity
       And while another process holds the publisher lock, the pick, delete or edit fails as busy and writes nothing
 
+  Rule: A publication without a profile is in no queue
+
+    Scenario: Pick assigns the first profile
+      Given the profiles "default" and "other", in that order
+      When the user picks an image
+      Then its new publication has the profile "default" and the first free place of its queue
+
+    Scenario: Repacking leaves a publication without a profile alone
+      Given an undelivered, unlocked publication without a profile, dated or not
+      When picking, deleting or editing another publication repacks the dates
+      Then it gets no profile, keeps its date or lack of one and stays unlocked
+      And when dated on a slot it holds its place before that slot's queue, like a publication whose profile was removed
+
+  Rule: A custom date without a profile is locked with no profile
+
+    Scenario: Date an unscheduled publication by hand
+      Given a publication without a date, lock or profile
+      When the user saves a custom date for it, or drops it on a day without a slot
+      Then it is locked on that date and still has no profile
+      And unlocking it only clears the lock: it keeps its date
+      And choosing a profile, or a drop on a slot's place, puts it in that profile's queue
+
+  Rule: Unscheduling removes a publication's date, lock and profile
+
+    Background:
+      Given the profile "default" has Tuesday 20:00 slots with two places each
+      And unlocked publications A and B fill Dec 8, C is locked on Dec 15 beside D, and E is on Dec 22
+
+    Scenario: Unschedule a queue member
+      When A is unscheduled
+      Then A has no date, lock or profile and shows in the Calendar's Unscheduled strip
+      And the slots are Dec 8 [B D], Dec 15 [C* E]: the queue moves up and C keeps its date
+      And A's title, description, platforms and DeviantArt tiers, price and galleries are unchanged
+
+    Scenario: Unschedule a locked publication
+      When C is unscheduled
+      Then C has no date, lock or profile and the slots are Dec 8 [A B], Dec 15 [D E]
+
+    Scenario: An unscheduled publication stays unscheduled
+      Given A is unscheduled
+      When the user picks another image, deletes or moves another publication
+      Then A still has no date, lock or profile
+
+    Scenario: Unschedule an unscheduled publication
+      Given A is unscheduled
+      When A is unscheduled again
+      Then nothing is written: publications.json is byte-identical
+
+    Scenario Outline: Refuse to unschedule
+      Given <state>
+      When the publication is unscheduled
+      Then the change is refused with <error> and the store is unchanged
+
+      Examples:
+        | state                                                   | error                   |
+        | the publication has a published_or_scheduled apparition | "locked after delivery" |
+        | an unresolved attempt names the publication             | reconciliation required |
+        | another publisher holds the publisher lock              | busy                    |
+        | a publish run or the image's generation is active       | busy                    |
+
   Rule: A user can pin or release a date without selecting a platform
 
     Scenario: Save a date outside the preset slots

@@ -8,10 +8,10 @@ Feature: Publication calendar, scheduled by dragging cards
     And a card whose artwork cannot be resolved shows Artwork unavailable where its thumbnail would be
 
   Scenario: List undated publications in the Unscheduled strip
-    Given a platformless publication with only its pick-time submission timestamp
+    Given a publication with nothing sent and no planned date, with or without platforms, that has only its pick-time submission timestamp
     And another publication with neither a date override nor a submission timestamp
     When Calendar loads the store
-    Then neither adds a card to a day
+    Then neither adds a card to a day, not even on its pick day
     And both show, in stored order, in an Unscheduled strip above the months that stays in view while they scroll
     And a strip card shows its thumbnail and badges but no time, opens the panel like any card, and is never dimmed
     And the strip scrolls sideways when its cards do not fit, and is absent when every publication is dated
@@ -199,6 +199,8 @@ Feature: Publication calendar, scheduled by dragging cards
     And Enter or Space opens the outlined card's panel, unless a panel field has the focus
     And L, in either case and without Ctrl, Alt or Super, flips the outlined card's lock like its lock toggle
     And L typed in a panel field, with no outlined card, with the viewer open or on another tab changes nothing
+    And U, in either case and without Ctrl, Alt or Super, unschedules the outlined card like its panel's Unschedule, with or without the panel open
+    And U typed in a panel field, with no outlined card, with the viewer open, on another tab or on an unscheduled card changes nothing
 
   Scenario: Lock or unlock a card from its lock toggle
     Given a card on the board or in the Unscheduled strip with nothing sent
@@ -214,13 +216,14 @@ Feature: Publication calendar, scheduled by dragging cards
     When the user clicks a card's lock toggle, or presses L on the outlined card, and the change is refused
     Then nothing is written and the status line says why in the panel's words: a save or publish run under way, or "Could not save the date: <reason>" for a held card or a lock without a planned date
     And L on a card with something sent says "<name> cannot be unlocked: something was sent for it"
-    And unlocking a locked undated card returns it to its profile's queue
+    And unlocking a locked undated card returns it to its profile's queue, while a card without a profile only loses its lock
 
   Scenario: Drag a card to move it
     Given a card on the board or in the Unscheduled strip with nothing sent and no send in flight or unresolved holding it
     When the user presses it with the left button and moves the pointer more than about 4 pixels
     Then a copy of the card follows the pointer
     And every place, free place and day the card can drop on is highlighted, the one under the pointer more brightly
+    And for a card from the board the Unscheduled strip is highlighted too, heading included
     And days before today and cards that are locked, sent or held show as not allowed, and so does the pointer over them
     And the rest of the board, the selection and the panel stay as they are
 
@@ -271,7 +274,7 @@ Feature: Publication calendar, scheduled by dragging cards
     When a card is dropped on it
     Then the move operation gives the card a locked custom date on that day at its current time of day
     And on a day that holds an upcoming slot only that slot's places and cards accept a drop
-    And a day before today and the Unscheduled strip never accept one
+    And a day before today never accepts one, and the Unscheduled strip accepts only a card from the board
 
   Scenario: Drop where the card already is
     When a card is dropped on its own place, a free place of its own slot or the day it is already on
@@ -301,7 +304,44 @@ Feature: Publication calendar, scheduled by dragging cards
     And the gliding copy is the card's thumbnail as loaded at the drop, or its name, in the dragged copy's frame, sized like the card, and the card itself is not drawn at its new place until the glide ends
     And clicks, the wheel, keys and a new drag reach the board during the glide
     And the glide writes nothing: publications.json is the same at its start and its end
-    And only a drop glides: a panel date save, a lock toggle, L, a delete and a Refresh redraw at once
+    And only a drop glides: a panel date save, Unschedule, U, a lock toggle, L, a delete and a Refresh redraw at once
+
+  Scenario: Drop a card on the Unscheduled strip
+    Given a card from the board with nothing sent and no send holding it, locked or not
+    When it is dropped anywhere on the Unscheduled strip, its heading and cards included
+    Then the unschedule operation removes its date, lock and profile, and it shows in the strip
+    And the unlocked cards behind it in its profile's queue move up, and locked ones keep their dates
+    And its title, description, platforms and DeviantArt tiers, price and galleries are unchanged
+
+  Scenario: Drop on an empty drop zone
+    Given no publication is in the Unscheduled strip
+    When the user drags any card
+    Then an empty drop zone headed "Unscheduled", at least 48 pixels tall and as wide as the strip, shows in the strip's place above the months for the length of the drag
+    And it is highlighted like the strip, and a drop on it unschedules the card as a drop on the strip does
+    And the months keep their scroll position when the zone shows and when it goes
+
+  Scenario: Release a strip card on the strip
+    Given a card in the Unscheduled strip is being dragged
+    When it is released on the strip
+    Then the strip is not highlighted, nothing is written and no card is marked
+
+  Scenario: Unschedule from the panel or with U
+    Given the panel of a publication with nothing sent
+    Then after Lock it shows Unschedule, inactive while the publication has no date, lock or profile
+    When the user presses Unschedule, or U on the outlined card
+    Then the unschedule operation runs as for a drop on the strip, without a glide: every card redraws at its new place at once
+    And the panel stays open on the publication, now in the strip, and its Profile reads "Custom / unassigned"
+    And a publication with something sent shows no Unschedule, and U on its card says "<name> cannot be unscheduled: something was sent for it"
+    And while a save, a generation or a publish run is under way nothing is written and the status line says so in the words of a move
+
+  Scenario: Report a refused unschedule
+    When the unschedule operation refuses, like for a card an unresolved publish attempt holds
+    Then publications.json is unchanged, nothing glides, no card is marked and the status line reads "Could not unschedule <name>: <reason>"
+
+  Scenario: Show what an unschedule changed
+    When an unschedule succeeds and the store reloads
+    Then the status line reads "<name> unscheduled; <n> others rescheduled", saying "1 other" for one and nothing for none, counted as for a move, and never names tiers and price
+    And every card placed differently has the moved outline and caption, the unscheduled card in the strip reading "from <Ddd D>"
 
   Scenario: Cut a glide short
     Given cards are gliding after a move
@@ -338,7 +378,7 @@ Feature: Publication calendar, scheduled by dragging cards
     And if today cannot be placed, the list starts at the top
 
   Scenario: Bucket a card near midnight
-    Given no date override and a submission timestamp on different dates in UTC and the schedule timezone
+    Given a publication with something sent, no date override and a submission timestamp on different dates in UTC and the schedule timezone
     When Calendar places the card
     Then the day is the submission date in the configured schedule timezone
 
