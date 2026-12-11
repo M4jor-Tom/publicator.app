@@ -1744,16 +1744,30 @@ def calendar_panel_custom_profile_refresh_and_persistence(ctx):
     date = date_inputs(img, side)[0]
     text = (date[0] + 3, date[1] + 3, date[2] - 6, date[3] - 6)  # inside its focus border
     pristine = crop(img, text)
+    title = panel_fields(img, side)[0]
+    old_title = crop(img, title)
     type_into(app, date, "2032-12-31")
     app.look(lambda img: crop(img, text) != pristine, "typed custom date")
     other = next(row for row in app.rows() if row["apparitions"] and not is_delivered(row))
     shifted = schedule_of(other) + 7 * 86400
-    app.edit_rows(lambda saved: next(r for r in saved if r["uuid"] == other["uuid"]).update(
-        apparitionTimestampIfDifferentThanSubmission=shifted))
+
+    def edit_external(rows):
+        by_uuid = {row["uuid"]: row for row in rows}
+        by_uuid[other["uuid"]]["apparitionTimestampIfDifferentThanSubmission"] = shifted
+        by_uuid[strip[3]["uuid"]]["title"] = "Externally refreshed"
+
+    app.edit_rows(edit_external)
     external = app.digest()
     press_footer(app, 0)
-    app.look(lambda img: crop(img, text) == pristine, "Refresh to discard the unsaved date")
-    app.click(center(panel_buttons(app.shot(), side)[2]))  # Save custom with nothing typed
+
+    def refreshed(img):
+        # Clearing custom input precedes the reload. Wait for the external title and
+        # loaded preview in the actual capture used to locate Save custom.
+        found = preview_in_panel(img, palette, names[3])
+        if found and crop(img, title) != old_title and crop(img, text) == pristine:
+            return panel_buttons(img, found[1])[2]
+
+    app.click(center(app.look(refreshed, "Refresh to show the external edit and discard the date")))
     stays(lambda: app.digest() == external, "publications.json after Save custom without input")
     close_and_wait(app)
     # Restart: saved dates persist and the external edit is not reverted.
