@@ -65,7 +65,6 @@ PUBLISH_READY = (0x26, 0x69, 0x62)
 PUBLISH_HOVER = (0x33, 0x7d, 0x75)
 PUBLISH_DISABLED = (0x38, 0x52, 0x4f)
 BOARD_RULE = (0x45, 0x4e, 0x4d)
-LOCKED_CHECK = (0x3F, 0x3F, 0x3F)  # Iced background for a disabled checked box
 PARIS = zoneinfo.ZoneInfo("Europe/Paris")
 KIRITIMATI = zoneinfo.ZoneInfo("Pacific/Kiritimati")
 
@@ -1046,17 +1045,23 @@ def publish_button(img, enabled=True):
     return next((box for color in colors for box in img.boxes(color, region, 95, 20)), None)
 
 
+def publish_label(img):
+    """The ready-count lettering, independent of hover changing the button's fill."""
+    if box := publish_button(img):
+        return bytes(pixel == 255 for pixel in crop(img, box))
+    return None
+
+
 def publish_area(img):
     top = max((y + h for _, y, _, h in toolbar(img)), default=content(img)[1])
     area_ = board(img)
     return (area_[0], top, area_[2], area_[1])
 
 
-def platform_cells(img, region):
-    found = checkboxes(img, region)
-    found.extend((box, True) for box in img.boxes(LOCKED_CHECK, region, 10, 10)
-                 if box[2] <= 20 and box[3] <= 20)
-    return sorted(found, key=lambda pair: (pair[0][1] // 8, pair[0][0]))
+def publishing_panel_checks(img, side):
+    # Only the checkbox column, not grey letter strokes from its labels.
+    x, y, _, h = side
+    return checkboxes(img, (x + 9, y, x + 28, y + h))
 
 
 def selected_platform(row, platform):
@@ -1080,8 +1085,16 @@ def publish_platform_selection_is_not_submission(ctx):
     navigate(app, "Calendar")
     img, side, _ = published_card(app, palette, "20.png")
     # Native Tab reaches a publishing checkbox after the cards, without F6.
-    for _ in range(len(before) + 1):
+    for row in before:
+        name = row["files"][0]["basename"]
         app.key("Tab")
+        def outlined(img):
+            thumb = thumbs(img, palette).get(name)
+            edge = focus_edge(img)
+            return (thumb and edge and edge[0] <= thumb[0] and edge[0] + edge[2] >= thumb[0] + thumb[2]
+                    and 0 < thumb[1] - edge[1] < 30)
+        app.look(outlined, f"Tab focus on {name}")
+    app.key("Tab")
     img = app.look(lambda img: img.boxes(ACCENT, publish_area(img), 90, 1) and img,
                    "visible keyboard focus on the DeviantArt toolbar checkbox")
     img.save(ctx.root / "publishing-keyboard-focus.png")
@@ -1091,25 +1104,26 @@ def publish_platform_selection_is_not_submission(ctx):
 
     def click_panel_cell(index, checked):
         def ready(img):
-            side = panel(img)
-            if not side or not publish_button(img):
+            visible = preview_in_panel(img, palette, "20.png")
+            if not visible or not publish_button(img):
                 return None
-            boxes = checkboxes(img, area(side))
+            # A selection reload briefly replaces the preview with a short placeholder,
+            # moving everything below it. Click only after the full preview returns.
+            boxes = publishing_panel_checks(img, visible[1])
             # Schedule Lock precedes the delivery controls on undelivered cards.
             return boxes[index][0] if len(boxes) > index and boxes[index][1] == checked else None
         point = center(app.look(ready, f"panel checkbox {index}, checked={checked}"))
         app.click(point)
-        return point
 
-    da_cell = click_panel_cell(1, True)
+    click_panel_cell(1, True)
     wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target")
-    app.look(publish_button, "selection saved and controls unlocked")
-    app.click(da_cell)
+    click_panel_cell(1, False)
     wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target")
-    app.look(publish_button, "DeviantArt selection saved")
+    app.look(lambda img: publish_button(img) and preview_in_panel(img, palette, "20.png"),
+             "DeviantArt selection saved and full preview restored")
     jump(app, 1.0)  # panel bottom, past DeviantArt's options
     app.click(center(app.look(lambda img: (side := panel(img)) and
-                              (boxes := checkboxes(img, area(side))) and boxes[-1][1]
+                              (boxes := publishing_panel_checks(img, side)) and boxes[-1][1]
                               and boxes[-1][0], "checked SubscribeStar")))
     wait_until(lambda: not selected_platform(app.row(first), "subscribestar"), "clear SubscribeStar")
     press_footer(app, 0)
@@ -1145,8 +1159,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     first, second = (f"00000000-0000-4000-8000-{n:012}" for n in (20, 21))
     navigate(app, "Calendar")
     app.park()
-    ready = app.look(publish_button, "Publish ready (2)")
-    two_ready = crop(app.last, ready)
+    app.look(publish_button, "Publish ready (2)")
+    two_ready = publish_label(app.last)
     _, side, _ = published_card(app, palette, "20.png")
     price = app.look(lambda img: len(boxes := inputs(img, area(side))) == 5 and boxes[-1], "price field")
     before = app.digest()
@@ -1158,9 +1172,9 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.key("ctrl+a")
     app.type("0")
     app.look(lambda img: len(panel_buttons(img, side)) >= 6, "dirty options show Save options")
-    boxes = checkboxes(app.last, area(side))
+    boxes = publishing_panel_checks(app.last, side)
     app.click(center(boxes[3][0]))  # second fixture tier, after Lock and DA
-    app.look(lambda img: len(boxes := checkboxes(img, area(side))) >= 4 and boxes[3][1], "tier draft ticked")
+    app.look(lambda img: len(boxes := publishing_panel_checks(img, side)) >= 4 and boxes[3][1], "tier draft ticked")
     app.click(center(panel_buttons(app.last, side)[-2]))
     wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
     check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
@@ -1170,15 +1184,14 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     # The toolbar's saved count is not dispatch authority: disk drift must fail before worker start.
     app.edit_rows(lambda saved: deselect(saved, second))
     press_publish(app)
-    app.park()
-    app.look(lambda img: (box := publish_button(img)) and crop(img, box) != two_ready,
+    app.look(lambda img: (label := publish_label(img)) and label != two_ready,
              "the toolbar count changes to one after drift reload")
     check(not app.lines("worker-calls.jsonl"), "a drifted run reached the worker")
     press_publish(app)
     wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 1 and not publishing(app), "safe failure")
     check(da(app.row(first))["state"] == "unpublished", "a safe failure must stay retryable")
     _, side, _ = published_card(app, palette, "21.png")
-    box = app.look(lambda img: len(cells := platform_cells(img, area(side))) >= 2 and cells[1][0], "second DA checkbox")
+    box = app.look(lambda img: len(cells := publishing_panel_checks(img, side)) >= 2 and not cells[1][1] and cells[1][0], "second DA checkbox")
     app.click(center(box))
     wait_until(lambda: da(app.row(second)), "second row reselected")
     press_publish(app)
@@ -1361,7 +1374,19 @@ def preview_in_panel(img, palette, name):
 
 def select_card(app, palette, name):
     """Click `name`'s card thumbnail; return the capture, panel and its preview once open."""
-    app.click(center(thumbs(app.last, palette)[name]))
+    # Let the thumbnail settle in layout before pressing: a newly loaded preview in a
+    # preceding week can move this card after the capture that first found it.
+    last = None
+
+    def settled(img):
+        nonlocal last
+        box = thumbs(img, palette).get(name)
+        same = box == last
+        last = box
+        return box if same else None
+
+    box = app.look(settled, f"stable position of {name}")
+    app.click(center(box))
     return app.look(lambda img: preview_in_panel(img, palette, name), f"{name}'s panel")
 
 
