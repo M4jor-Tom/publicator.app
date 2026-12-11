@@ -137,8 +137,11 @@ class Image:
         """Horizontal [start, end) runs of exactly `color` in row y."""
         x1 = self.w if x1 is None else x1
         row = self.data[(y * self.w + x0) * 3:(y * self.w + x1) * 3]
+        rgb = bytes(color)
+        if rgb not in row:
+            return []
         found = []
-        for match in re.finditer(b"(?:" + re.escape(bytes(color)) + b")+", row):
+        for match in re.finditer(b"(?:" + re.escape(rgb) + b")+", row):
             start, end = -(-match.start() // 3), match.end() // 3  # snap to whole pixels
             if end > start:
                 found.append((x0 + start, x0 + end))
@@ -442,7 +445,7 @@ class App:
 
     def shot(self):
         data = tool("import", "-silent", "-window", self.wid, "-depth", "8", "ppm:-",
-                    env=self.display.env(), timeout=30)
+                    env=self.display.env(MAGICK_THREAD_LIMIT="1"), timeout=30)
         header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
         check(header, "window capture is not a binary PPM")
         width, height, pixels = int(header[1]), int(header[2]), data[header.end():]
@@ -1178,7 +1181,10 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.click(center(panel_buttons(app.last, side)[-2]))
     wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
     check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
-    app.key("Escape")
+    # An editor may still own Escape after a checkbox captures its mouse press.
+    close = app.look(lambda img: (side := panel(img)) and buttons(img, area(side), 40)[0],
+                     "panel Close")
+    app.click(center(close))
     app.look(lambda img: not panel(img), "close options panel")
 
     # The toolbar's saved count is not dispatch authority: disk drift must fail before worker start.
@@ -1309,8 +1315,11 @@ def on_today(img):
 
 def panel(img):
     """The Calendar's side panel, or None while it is closed."""
-    found = img.boxes(PANEL, content(img), 250, 200)
-    return found[0] if found else None
+    if "panel" not in img.cards:
+        _, top, right, bottom = content(img)
+        found = img.boxes(PANEL, (max(0, right - 360), top, right, bottom), 250, 200)
+        img.cards["panel"] = found[0] if found else None
+    return img.cards["panel"]
 
 
 def toolbar(img):
@@ -1362,7 +1371,10 @@ def date_inputs(img, side):
 
 def thumbs(img, palette):
     """Card thumbnails on the board by fixture image name (the largest box of each colour)."""
-    return dict(palette.blocks(img, board(img)))
+    key = ("thumbnails", palette)
+    if key not in img.cards:
+        img.cards[key] = dict(palette.blocks(img, board(img)))
+    return img.cards[key]
 
 
 def preview_in_panel(img, palette, name):
