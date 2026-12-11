@@ -2389,8 +2389,9 @@ def calendar_unschedule_by_drop_on_the_strip(ctx):
 def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
     """Without an undated publication there is no strip. While a queue card is dragged, an
     empty drop zone at least 48 px tall lies over the months' top, where the strip would be,
-    and nothing on the board moves; Escape takes it away and writes nothing. Dropped on it,
-    highlighted under the pointer, the card is unscheduled as on the strip."""
+    clear of the scrollbar, and nothing on the board or the scrollbar moves; Escape takes it
+    away and writes nothing. Dropped on it, highlighted under the pointer, the card is
+    unscheduled as on the strip."""
     app = ctx.launch("calendar-drag-dated", size=(1440, 1500))
     palette = Palette.files(app.fixture.glob("art/drag-*.png"))
     navigate(app, "Calendar")
@@ -2418,9 +2419,12 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
                                            and box[1] < copy[3] and copy[1] < box[1] + box[3])}
     check(kept, "no other queue card shows below the zone's place, clear of the copy")
 
+    rail = list_view(img)  # the list's region and scrollbar thumb, which the zone leaves whole
+
     def unmoved(img, what):
         now = {name: thumbs(img, palette).get(name) for name in kept}
         check(now == kept, f"{what}: the queue cards are at {now}, not {kept}")
+        check(list_view(img) == rail, f"{what}: the list and its scrollbar are {list_view(img)}, not {rail}")
 
     drag(app, center(found[held]), beside, colors[held], onto=False, release=False)
     try:

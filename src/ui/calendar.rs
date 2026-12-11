@@ -101,9 +101,14 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .and_then(|uuid| panel_view(state, uuid));
     let strip_look = look(dragging.as_ref(), &Spot::Strip);
     let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip, strip_look));
-    // With no strip, a drag lays the empty drop zone over the months' top: nothing moves.
-    let zone = (board.strip.is_empty() && dragging.is_some())
-        .then(|| strip_view(state, &board.strip, strip_look));
+    // With no strip, a drag lays the empty drop zone over the months' top, clear of the list's
+    // scrollbar: nothing moves.
+    let zone = (board.strip.is_empty() && dragging.is_some()).then(|| {
+        container(strip_view(state, &board.strip, strip_look)).padding(Padding {
+            right: SCROLLBAR_WIDTH,
+            ..Padding::ZERO
+        })
+    });
     let page = row![column![
         super::describe::toolbar(state),
         column![].push(strip),
@@ -168,6 +173,8 @@ const THUMB_HEIGHT: f32 = 120.0;
 const STRIP_CARD_WIDTH: f32 = 100.0;
 /// The empty Unscheduled drop zone's height, heading included.
 const DROP_ZONE_HEIGHT: f32 = 48.0;
+/// The width of the list's scrollbar: Iced's default scrollbar and scroller are 10 px wide.
+const SCROLLBAR_WIDTH: f32 = 10.0;
 /// The id of the Unscheduled strip's fill, which `list_metrics` asks for.
 const STRIP: &str = "calendar-unscheduled-strip";
 
