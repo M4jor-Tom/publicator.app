@@ -1092,19 +1092,24 @@ def publish_platform_selection_is_not_submission(ctx):
     def click_panel_cell(index, checked):
         def ready(img):
             side = panel(img)
-            if not side:
+            if not side or not publish_button(img):
                 return None
-            boxes = platform_cells(img, area(side))
+            boxes = checkboxes(img, area(side))
             # Schedule Lock precedes the delivery controls on undelivered cards.
             return boxes[index][0] if len(boxes) > index and boxes[index][1] == checked else None
-        app.click(center(app.look(ready, f"panel checkbox {index}, checked={checked}")))
+        point = center(app.look(ready, f"panel checkbox {index}, checked={checked}"))
+        app.click(point)
+        return point
 
-    click_panel_cell(1, True)
+    da_cell = click_panel_cell(1, True)
     wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target")
-    click_panel_cell(1, False)
+    app.look(publish_button, "selection saved and controls unlocked")
+    app.click(da_cell)
     wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target")
+    app.look(publish_button, "DeviantArt selection saved")
     jump(app, 1.0)  # panel bottom, past DeviantArt's options
-    app.click(center(app.look(lambda img: (boxes := platform_cells(img, area(panel(img)))) and boxes[-1][1]
+    app.click(center(app.look(lambda img: (side := panel(img)) and
+                              (boxes := checkboxes(img, area(side))) and boxes[-1][1]
                               and boxes[-1][0], "checked SubscribeStar")))
     wait_until(lambda: not selected_platform(app.row(first), "subscribestar"), "clear SubscribeStar")
     press_footer(app, 0)
@@ -1115,7 +1120,7 @@ def publish_platform_selection_is_not_submission(ctx):
 
     def bulk(index, checked):
         def header(img):
-            boxes = platform_cells(img, publish_area(img))
+            boxes = checkboxes(img, publish_area(img))
             return boxes[index][0] if len(boxes) == 2 and boxes[index][1] == checked else None
         app.click(center(app.look(header, "editable toolbar bulk control")))
 
@@ -1146,17 +1151,17 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     price = app.look(lambda img: len(boxes := inputs(img, area(side))) == 5 and boxes[-1], "price field")
     before = app.digest()
     app.click(center(price))
+    app.look(lambda img: img.boxes(ACCENT, (price[0] - 3, price[1] - 3, price[0] + price[2] + 3,
+                                           price[1] + price[3] + 3), 100, 1), "focus on price")
     app.type("lu")
-    app.key("Escape")
     check(app.digest() == before and panel(app.shot()), "typing in price moved a card or closed its panel")
-    app.click(center(price))
     app.key("ctrl+a")
     app.type("0")
-    app.key("Escape")
-    app.park()
-    boxes = platform_cells(app.shot(), area(side))
+    app.look(lambda img: len(panel_buttons(img, side)) >= 6, "dirty options show Save options")
+    boxes = checkboxes(app.last, area(side))
     app.click(center(boxes[3][0]))  # second fixture tier, after Lock and DA
-    app.click(center(app.look(lambda img: (found := panel_buttons(img, side)) and found[-2], "Save options")))
+    app.look(lambda img: len(boxes := checkboxes(img, area(side))) >= 4 and boxes[3][1], "tier draft ticked")
+    app.click(center(panel_buttons(app.last, side)[-2]))
     wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
     check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
     app.key("Escape")
