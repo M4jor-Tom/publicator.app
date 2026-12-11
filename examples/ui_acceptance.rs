@@ -152,7 +152,7 @@ fn delivered(uuid: u64, color: [u8; 3], dir: &Path) -> Value {
 }
 
 fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
-    match scenario {
+    let mut rows = match scenario {
         "empty" => Vec::new(),
         "history" => vec![delivered(1, [80, 140, 210], dir)],
         "publish-selection" => {
@@ -202,7 +202,20 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
             ]
         }
         _ => usage(),
+    };
+    if matches!(scenario, "publish" | "publish-selection") {
+        let today = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(9, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["apparitionTimestampIfDifferentThanSubmission"] =
+                json!(today + index as i64 * 3_600);
+        }
     }
+    rows
 }
 
 /// The issue's second example: only SubscribeStar starts on 2026-12-01T00:00:00 Europe/Paris.

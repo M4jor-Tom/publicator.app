@@ -1067,8 +1067,6 @@ def published_card(app, palette, name):
     if panel(app.shot()):
         app.key("Escape")
         app.look(lambda img: not panel(img), "close previous panel")
-    # The fake rows are dated in the fixture's first month (including past history).
-    jump(app, 0.0)
     app.look(lambda img: name in thumbs(img, palette), f"{name} in Calendar")
     return select_card(app, palette, name)
 
