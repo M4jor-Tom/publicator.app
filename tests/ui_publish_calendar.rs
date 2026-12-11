@@ -559,7 +559,7 @@ async fn close_exits_once_only_after_the_final_draft_flush_succeeds() {
         1,
         "an immediate exit is observed, never mistaken for waiting"
     );
-    let (mut app, store, _root) = scheduled_jump_app();
+    let (mut app, store, _root) = options_app();
     let before = std::fs::read(&store.paths().json).unwrap();
     for (title, saves) in [("x".repeat(51), false), ("Saved before close".into(), true)] {
         let _ = app.update(Message::Edited {
@@ -637,7 +637,7 @@ async fn publish_options_ui_persists_plural_allow_lists_zero_and_clear() {
         "clear task messages: {clear_messages:?}; persisted bytes: {}",
         String::from_utf8_lossy(&cleared_bytes)
     );
-    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
+    let _: iced::Element<'_, Message> = publicator::ui::calendar::view(&app);
 }
 
 #[tokio::test]
