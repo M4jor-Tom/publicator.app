@@ -99,7 +99,8 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .calendar_selected
         .as_deref()
         .and_then(|uuid| panel_view(state, uuid));
-    let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip));
+    let strip = (!board.strip.is_empty() || dragging.is_some())
+        .then(|| strip_view(state, &board.strip, look(dragging.as_ref(), &Spot::Strip)));
     let page = row![column![
         super::describe::toolbar(state),
         column![].push(strip),
@@ -111,8 +112,9 @@ pub fn view(state: &App) -> Element<'_, Message> {
 }
 
 /// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
-/// scrolling months and scrolls sideways when its cards do not fit.
-fn strip_view<'a>(state: &'a App, rows: &[&'a Value]) -> Element<'a, Message> {
+/// scrolling months and scrolls sideways when its cards do not fit. While a card is dragged
+/// (`look`), all of it is a drop spot; without cards it is then an empty drop zone.
+fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Element<'a, Message> {
     let cards = rows.iter().filter_map(|publication| {
         let uuid = publication.get("uuid")?.as_str()?;
         Some(
@@ -121,7 +123,7 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value]) -> Element<'a, Message> {
                 .into(),
         )
     });
-    container(
+    let strip = container(
         column![
             text("Unscheduled").size(12).color(style::MUTED),
             scrollable(row(cards).spacing(CARD_GAP))
@@ -130,11 +132,19 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value]) -> Element<'a, Message> {
         ]
         .spacing(4),
     )
-    .padding(Padding {
-        bottom: 8.0,
-        ..Padding::ZERO
+    .width(Length::Fill)
+    .height(if rows.is_empty() {
+        Length::Fixed(DROP_ZONE_HEIGHT)
+    } else {
+        Length::Shrink
     })
-    .into()
+    .style(style::free_place(fill(look)));
+    container(spotted(strip, Spot::Strip, look))
+        .padding(Padding {
+            bottom: 8.0,
+            ..Padding::ZERO
+        })
+        .into()
 }
 
 /// The selected publication's panel width, right of the board.
@@ -149,6 +159,8 @@ const CARD_GAP: f32 = 4.0;
 const THUMB_HEIGHT: f32 = 120.0;
 /// An Unscheduled strip card: its thumbnail is at least 88 px wide.
 const STRIP_CARD_WIDTH: f32 = 100.0;
+/// The empty Unscheduled drop zone's height, heading included.
+const DROP_ZONE_HEIGHT: f32 = 48.0;
 
 /// A dated publication's card: its first event, which carries its shared date, and its row.
 pub(super) type Card<'e, 'r> = (&'e Event, &'r Value);
@@ -326,8 +338,8 @@ fn uuid_of(row: &Value) -> Option<&str> {
     row.get("uuid")?.as_str()
 }
 
-/// What the pointer is over while a card is dragged: a board card, a slot's free place, or a
-/// day's background. The Unscheduled strip holds none.
+/// What the pointer is over while a card is dragged: a board card, a slot's free place, a
+/// day's background, or the Unscheduled strip, its cards included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Spot {
     Card(String),
@@ -338,6 +350,7 @@ pub enum Spot {
         index: usize,
     },
     Day(NaiveDate),
+    Strip,
 }
 
 /// A card being dragged.
@@ -381,9 +394,14 @@ impl Drag {
     }
 }
 
-/// A move dropped on the board, until the reload that follows it.
+/// A move or unschedule sent from the board, until the reload that follows it.
 pub(super) struct Move {
     pub uuid: String,
+    /// The edit unschedules the card rather than moving it.
+    pub unschedule: bool,
+    /// It was dropped: its reload glides what it placed differently, which otherwise redraws at
+    /// once.
+    pub glide: bool,
     /// `load_generation` at the drop: a reply after a newer reload request marks nothing.
     pub dropped: u64,
     /// The reload its success requested, whose rows set the markers.
@@ -401,7 +419,7 @@ pub(super) struct Move {
 /// How a spot looks while a card is dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Look {
-    /// A drop here moves the card.
+    /// A drop here moves or unschedules the card.
     Target,
     /// The target under the pointer.
     Over,
@@ -459,23 +477,25 @@ fn spotted<'a>(
         .into()
 }
 
-/// The move a drop of `dragged` on `spot` asks for, if any. A slot's card or free place gives
+/// The edit a drop of `dragged` on `spot` asks for, if any. A slot's card or free place gives
 /// that place, counted as the board shows the slot; a day from today on without an upcoming
-/// slot gives the day. A card that cannot be displaced, a past day, the empty part of a slot's
-/// day and wherever the dragged card already is give none.
+/// slot gives the day; the strip unschedules a board card. A card that cannot be displaced, a
+/// past day, the empty part of a slot's day and wherever the dragged card already is give none.
 pub(super) fn drop_target(
     board: &Board,
     dragged: &str,
     spot: &Spot,
     now: i64,
     held: &HashSet<String>,
-) -> Option<MoveTarget> {
+) -> Option<DateEdit> {
     let today = local_date(now, board.zone)?;
-    match spot {
+    let target = match spot {
         Spot::Card(uuid) => card_target(board, dragged, uuid, today, held),
         Spot::Free { at, profile, index } => free_target(board, dragged, *at, profile, *index),
         Spot::Day(date) => day_target(board, dragged, *date, today),
-    }
+        Spot::Strip => return locate(board, dragged).map(|_| DateEdit::Unschedule),
+    };
+    target.map(DateEdit::Move)
 }
 
 fn card_target(
@@ -603,10 +623,11 @@ pub(super) fn name(row: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// The status line after a move: where `name` went, how many other publications it moved, and
-/// the profile whose defaults the moved one's DeviantArt options now follow, if they were reset.
-pub(super) fn summary(name: &str, to: &str, others: usize, reset: Option<&str>) -> String {
-    let mut line = format!("{name} moved to {to}");
+/// The status line after a move or unschedule: what happened to `name` ("moved to Tue 8 Dec",
+/// "unscheduled"), how many other publications it moved, and the profile whose defaults the
+/// moved one's DeviantArt options now follow, if they were reset.
+pub(super) fn summary(name: &str, outcome: &str, others: usize, reset: Option<&str>) -> String {
+    let mut line = format!("{name} {outcome}");
     match others {
         0 => {}
         1 => line.push_str("; 1 other rescheduled"),
@@ -650,8 +671,8 @@ fn moved_from(
 }
 
 /// Ends the last move's markers, and a glide with its own, at a store reload. The reload that
-/// followed a move instead glides every publication it placed differently, which shows its
-/// marker when the glide ends, and sums the move up on the status line.
+/// followed a move instead marks every publication it placed differently and sums the move up
+/// on the status line; after a drop they glide first and show their markers when it ends.
 pub(super) fn mark_moved(state: &mut App) {
     state.calendar_glide = None;
     state.calendar_moved.clear();
@@ -669,14 +690,23 @@ pub(super) fn mark_moved(state: &mut App) {
     let after = placements(rows);
     let moved = moved_from(&pending.before, &after, zone);
     if let Some(row) = rows.iter().find(|row| uuid_of(row) == Some(&pending.uuid)) {
-        let to = (after.get(&pending.uuid).copied().flatten())
-            .and_then(|ts| local_label(ts, zone, "%a %-d %b"))
-            .unwrap_or_else(|| "Unscheduled".into());
+        let outcome = if pending.unschedule {
+            "unscheduled".into()
+        } else {
+            let to = (after.get(&pending.uuid).copied().flatten())
+                .and_then(|ts| local_label(ts, zone, "%a %-d %b"))
+                .unwrap_or_else(|| "Unscheduled".into());
+            format!("moved to {to}")
+        };
         let others = moved.keys().filter(|uuid| **uuid != pending.uuid).count();
         let profile = (pending.reset)
             .then(|| row.get("scheduleProfile").and_then(Value::as_str))
             .flatten();
-        state.result = Some(summary(name(row), &to, others, profile));
+        state.result = Some(summary(name(row), &outcome, others, profile));
+    }
+    if !pending.glide {
+        state.calendar_moved = moved;
+        return;
     }
     let start = Instant::now();
     state.calendar_glide = Some(Glide {
@@ -758,17 +788,29 @@ fn drop_card(state: &mut App) -> Task<Message> {
         state.result = Some(wait.into());
         return Task::none();
     }
-    let Some(target) = dropped(state, &drag, now()) else {
+    let Some(edit) = dropped(state, &drag, now()) else {
         return Task::none();
     };
+    // Batched, not chained: the move never waits on a measurement.
+    Task::batch([
+        send_move(state, drag.uuid, edit, true),
+        drawn().map(|drawn| Message::CalendarDrawn(drawn, true)),
+    ])
+}
+
+/// Sends `edit` of `uuid` off the UI thread as the pending move, which its reply and reload
+/// sum up and mark; a `glide` one's reload glides too.
+fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task<Message> {
     // Like every date save, the move supersedes the card's unsaved panel input.
-    state.custom_dates.remove(&drag.uuid);
+    state.custom_dates.remove(&uuid);
     let before = placements(state.publications.as_deref().unwrap_or_default());
     let thumbnails = (state.calendar_previews.iter())
         .filter_map(|(uuid, preview)| Some((uuid.clone(), preview.clone()?.ok()?)))
         .collect();
     state.calendar_move = Some(Move {
-        uuid: drag.uuid.clone(),
+        uuid: uuid.clone(),
+        unschedule: edit == DateEdit::Unschedule,
+        glide,
         dropped: state.load_generation,
         reload: None,
         reset: false,
@@ -779,18 +821,51 @@ fn drop_card(state: &mut App) -> Task<Message> {
     state.calendar_moved.clear();
     state.busy = true;
     let application = state.application.clone();
-    // Batched, not chained: the move never waits on a measurement.
-    Task::batch([
-        Task::perform(
-            super::schedule::edit_off_thread(application, drag.uuid, DateEdit::Move(target)),
-            Message::CalendarMoved,
-        ),
-        drawn().map(|drawn| Message::CalendarDrawn(drawn, true)),
-    ])
+    Task::perform(
+        super::schedule::edit_off_thread(application, uuid, edit),
+        Message::CalendarMoved,
+    )
 }
 
-/// The move a drop of the dragged card asks for on the board as it shows now.
-fn dropped(state: &App, drag: &Drag, now: i64) -> Option<MoveTarget> {
+/// The panel's Unschedule, and U on the focused card: unschedules `uuid` unless it already is
+/// or a save, generation or publish run is under way; its reload redraws at once, unglided.
+pub(super) fn unschedule(state: &mut App, uuid: String) -> Task<Message> {
+    if state
+        .publication(&uuid)
+        .is_none_or(scheduling::is_unscheduled)
+    {
+        return Task::none();
+    }
+    if let Some(wait) = moves_blocked(state) {
+        state.result = Some(wait.into());
+        return Task::none();
+    }
+    end_glide(state);
+    send_move(state, uuid, DateEdit::Unschedule, false)
+}
+
+/// U unschedules the focused card as its panel's Unschedule does; a sent card has none, so the
+/// status line says why. Without a focused card it does nothing.
+pub(super) fn unschedule_key(state: &mut App) -> Task<Message> {
+    let Some(uuid) = state.calendar_focus.clone() else {
+        return Task::none();
+    };
+    let Some(row) = state.publication(&uuid) else {
+        return Task::none();
+    };
+    if has_delivery_success(row) {
+        let line = format!(
+            "{} cannot be unscheduled: something was sent for it",
+            name(row)
+        );
+        state.result = Some(line);
+        return Task::none();
+    }
+    unschedule(state, uuid)
+}
+
+/// The edit a drop of the dragged card asks for on the board as it shows now.
+fn dropped(state: &App, drag: &Drag, now: i64) -> Option<DateEdit> {
     let rows = state.publications.as_deref()?;
     let events = calendar::timeline(rows).ok()?;
     let held = held(state);
@@ -811,7 +886,12 @@ fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
             let name = state
                 .publication(&pending.uuid)
                 .map_or(&*pending.uuid, name);
-            let line = format!("Could not move {name}: {reason}");
+            let verb = if pending.unschedule {
+                "unschedule"
+            } else {
+                "move"
+            };
+            let line = format!("Could not {verb} {name}: {reason}");
             state.result = Some(line);
             return Task::none();
         }
@@ -2231,7 +2311,7 @@ mod tests {
             "uuid":"time-zone-fixture", "title":"Local day",
             "description":"d", "submissionTimestamp":timestamp,
             "files":[{"basename":"art.png","sha512sum":"a".repeat(128)}],
-            "apparitions":[{"platformName":"deviantart","state":"unpublished"}]
+            "apparitions":[{"platformName":"deviantart","state":"published_or_scheduled"}]
         });
         let event = timeline(&[row]).unwrap().remove(0);
         let cell_date = local_date(event.timestamp, Paris);
@@ -2423,13 +2503,16 @@ mod tests {
     }
 
     /// A drop on a slot card or free place gives that place as the board counts it, in the
-    /// slot's own profile; a day from today on without an upcoming slot gives the day. A past
-    /// day, a card that cannot be displaced, the strip, a slot day's empty part and wherever
-    /// the dragged card already is give nothing.
+    /// slot's own profile; a day from today on without an upcoming slot gives the day; the strip
+    /// unschedules a board card. A past day, a card that cannot be displaced, a strip card, a
+    /// slot day's empty part and wherever the dragged card already is give nothing.
     #[test]
     fn a_drop_resolves_to_the_place_or_day_the_board_shows() {
         use super::{Spot, drop_target, refused};
-        use crate::scheduling::MoveTarget::{Day, Place};
+        use crate::{
+            scheduling::MoveTarget::{Day, Place},
+            workflow::DateEdit::{Move, Unschedule},
+        };
         let config = Config {
             schedule: toml::from_str(
                 "timezone = 'UTC'\n\
@@ -2471,11 +2554,11 @@ mod tests {
             index,
         };
         let place = |profile: &str, slot, place| {
-            Some(Place {
+            Some(Move(Place {
                 profile: profile.into(),
                 slot,
                 place,
-            })
+            }))
         };
         let target = |spot: &Spot| drop_target(&board, "row-5", spot, now, &held);
         assert_eq!(target(&card(1)), place("tue", tuesday(6), 0));
@@ -2489,15 +2572,18 @@ mod tests {
         for day in [5, 7, 9] {
             assert_eq!(
                 target(&Spot::Day(date(day))),
-                Some(Day(date(day))),
+                Some(Move(Day(date(day)))),
                 "Jan {day}"
             );
         }
         assert_eq!(
             target(&card(8)),
-            Some(Day(date(9))),
+            Some(Move(Day(date(9)))),
             "a loose card stands for its day"
         );
+        assert_eq!(target(&Spot::Strip), Some(Unschedule), "a board card");
+        let strip_card = drop_target(&board, "row-9", &Spot::Strip, now, &held);
+        assert_eq!(strip_card, None, "a strip card is already in the strip");
         let nothing = [
             card(3),
             card(4),
@@ -2519,23 +2605,65 @@ mod tests {
             refusals,
             [true, true, true, true, false, true, false, false, false]
         );
+        assert!(!refused(&board, "row-9", &Spot::Strip, now, &held));
+    }
+
+    /// An unsent publication without a planned date has no event and shows in the strip,
+    /// whatever its platforms; one with something sent stays on its submission day.
+    #[test]
+    fn an_unsent_row_without_a_planned_date_is_unscheduled_whatever_its_platforms() {
+        let mut config = Config::default();
+        config.schedule.insert("timezone".into(), "UTC".into());
+        let now = utc(2026, 1, 5, 12, 0);
+        let submitted = utc(2026, 1, 2, 9, 0);
+        let mut unsent = row(1, None, false);
+        unsent["submissionTimestamp"] = submitted.into();
+        unsent["apparitions"] = json!([{"platformName": "deviantart", "state": "unpublished"}]);
+        let mut sent = unsent.clone();
+        sent["uuid"] = "row-2".into();
+        sent["apparitions"][0]["state"] = "published_or_scheduled".into();
+        let rows = [unsent, sent];
+        let events = timeline(&rows).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.uuid.as_str(), e.timestamp))
+                .collect::<Vec<_>>(),
+            [("row-2", submitted)]
+        );
+        let board = board(&rows, &events, &config, &Default::default(), now).unwrap();
+        let strip = board
+            .strip
+            .iter()
+            .map(|row| &row["uuid"])
+            .collect::<Vec<_>>();
+        assert_eq!(strip, ["row-1"]);
     }
 
     #[test]
     fn a_move_summary_counts_the_others_and_names_the_new_profile() {
         use super::summary;
         assert_eq!(
-            summary("Sea", "Tue 8 Dec", 0, None),
+            summary("Sea", "moved to Tue 8 Dec", 0, None),
             "Sea moved to Tue 8 Dec"
         );
         assert_eq!(
-            summary("Sea", "Tue 8 Dec", 1, None),
+            summary("Sea", "moved to Tue 8 Dec", 1, None),
             "Sea moved to Tue 8 Dec; 1 other rescheduled"
         );
         assert_eq!(
-            summary("Sea", "Tue 8 Dec", 4, Some("thu")),
+            summary("Sea", "moved to Tue 8 Dec", 4, Some("thu")),
             "Sea moved to Tue 8 Dec; 4 others rescheduled. Tiers and price now follow thu"
         );
+    }
+
+    #[test]
+    fn an_unschedule_summary_counts_the_others_it_moved_up() {
+        use super::summary;
+        let line = |others| summary("Forest Witch", "unscheduled", others, None);
+        assert_eq!(line(0), "Forest Witch unscheduled");
+        assert_eq!(line(1), "Forest Witch unscheduled; 1 other rescheduled");
+        assert_eq!(line(2), "Forest Witch unscheduled; 2 others rescheduled");
     }
 
     /// A card held in the 40 px band below the list's top scrolls it 12 px up, in the band above

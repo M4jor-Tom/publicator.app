@@ -109,16 +109,24 @@ fn publish_keyboard_event(
     keyboard_message(key)
 }
 
-/// L, in either case and without Ctrl, Alt or Super, toggles the focused Calendar card's lock;
-/// typed in a field, it stays there.
+/// L and U, in either case and without Ctrl, Alt or Super, toggle the focused Calendar card's
+/// lock and unschedule it; typed in a field, they stay there.
 fn letter_message(
     letter: &str,
     status: iced::event::Status,
     modifiers: Modifiers,
 ) -> Option<Message> {
     let plain = !(modifiers.control() || modifiers.alt() || modifiers.logo());
-    (letter.eq_ignore_ascii_case("l") && plain && status == iced::event::Status::Ignored)
-        .then_some(Message::CalendarLockKey)
+    if !plain || status != iced::event::Status::Ignored {
+        return None;
+    }
+    if letter.eq_ignore_ascii_case("l") {
+        Some(Message::CalendarLockKey)
+    } else if letter.eq_ignore_ascii_case("u") {
+        Some(Message::CalendarUnscheduleKey)
+    } else {
+        None
+    }
 }
 
 fn keyboard_message(key: Named) -> Option<Message> {
@@ -317,6 +325,8 @@ pub enum Message {
         uuid: String,
         locked: bool,
     },
+    /// The Calendar panel's Unschedule.
+    Unschedule(String),
     AskDeletePublication(String),
     ConfirmDeletePublication,
     CancelDeletePublication,
@@ -366,6 +376,8 @@ pub enum Message {
     CalendarKey(Box<Message>),
     /// L: toggles the focused Calendar card's lock.
     CalendarLockKey,
+    /// U: unschedules the focused Calendar card.
+    CalendarUnscheduleKey,
     OptionPriceChanged {
         uuid: String,
         value: String,
@@ -922,7 +934,8 @@ impl App {
             | Message::PublishKeyboardExit
             | Message::KeyCaptured
             | Message::CalendarKey(..)
-            | Message::CalendarLockKey => self.update_keyboard(message),
+            | Message::CalendarLockKey
+            | Message::CalendarUnscheduleKey => self.update_keyboard(message),
             Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::ConfirmLocalInstall
@@ -1003,6 +1016,7 @@ impl App {
             | Message::SaveCustomDate(..)
             | Message::PresetDate { .. }
             | Message::SetLock { .. }
+            | Message::Unschedule(..)
             | Message::CalendarGrab(..)
             | Message::CalendarHover(..)
             | Message::CalendarDragMoved(..)
@@ -1037,6 +1051,7 @@ impl App {
             | Message::KeyCaptured
             | Message::CalendarKey(..)
             | Message::CalendarLockKey
+            | Message::CalendarUnscheduleKey
             | Message::SelectSource(..)
             | Message::SelectModel(..)
             | Message::ConfirmLocalInstall
@@ -1178,8 +1193,10 @@ impl App {
                 return self.on_publish_keyboard_next(reverse);
             }
             Message::PublishKeyboardToggleCell => return self.on_publish_keyboard_toggle_cell(),
-            Message::PublishKeyboardEnter | Message::CalendarKey(..) | Message::CalendarLockKey => {
-            }
+            Message::PublishKeyboardEnter
+            | Message::CalendarKey(..)
+            | Message::CalendarLockKey
+            | Message::CalendarUnscheduleKey => {}
             Message::PublishKeyboardExit | Message::KeyCaptured => {
                 self.publish_keyboard_mode = false;
                 self.publish_keyboard_focus = None;
@@ -1191,7 +1208,7 @@ impl App {
 
     /// A key a widget captured, such as one typed in a panel field, does nothing. Tab and Enter
     /// reach the board even from a focused field, so while the panel has fields they first ask
-    /// whether one has the focus. L flips the focused card's lock.
+    /// whether one has the focus. L flips the focused card's lock and U unschedules it.
     fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::KeyCaptured => Task::none(),
@@ -1217,6 +1234,7 @@ impl App {
             }
             Message::CalendarKey(message) => self.calendar_card_key(*message),
             Message::CalendarLockKey => calendar::lock_key(self),
+            Message::CalendarUnscheduleKey => calendar::unschedule_key(self),
             message => self.calendar_card_key(message),
         }
     }
@@ -1679,6 +1697,7 @@ impl App {
                 };
                 return schedule::date_task(self, uuid, edit);
             }
+            Message::Unschedule(uuid) => return calendar::unschedule(self, uuid),
             // Calendar drags edit dates too.
             message @ (Message::CalendarGrab(..)
             | Message::CalendarHover(..)
@@ -4507,7 +4526,7 @@ done
         let rows = (1..=6)
             .map(|n| {
                 let mut row = calendar_row(n, "art.png");
-                row["submissionTimestamp"] = 1_699_012_800.into();
+                row["apparitionTimestampIfDifferentThanSubmission"] = 1_699_012_800.into();
                 row
             })
             .collect::<Vec<_>>();
@@ -4935,9 +4954,13 @@ done
             Some(Message::PublishKeyboardEnter)
         ));
         let (mut app, _root) = app();
-        let mut later = calendar_row(1, "a.png");
-        later["submissionTimestamp"] = 1_700_100_000.into();
-        app.publications = Some(vec![later, calendar_row(2, "b.png")]);
+        let planned = |n, basename, at: i64| {
+            let mut row = calendar_row(n, basename);
+            row["apparitionTimestampIfDifferentThanSubmission"] = at.into();
+            row
+        };
+        let later = planned(1, "a.png", 1_700_100_000);
+        app.publications = Some(vec![later, planned(2, "b.png", 1_700_002_800)]);
         app.active_tab = Tab::Calendar;
         let mut focus = |reverse| {
             let _ = app.update(Message::PublishKeyboardNext { reverse });
@@ -5783,13 +5806,19 @@ done
         (row["scheduleIsManual"].as_bool(), at.as_i64())
     }
 
-    /// L pressed with `modifiers`, as a key repeat or not.
-    fn l_key(text: &str, modifiers: Modifiers, repeat: bool) -> iced::Event {
+    /// The letter L or U, `text` in either case, pressed with `modifiers`, as a key repeat or
+    /// not.
+    fn letter_key(text: &str, modifiers: Modifiers, repeat: bool) -> iced::Event {
         use iced::keyboard::key::{Code, Physical};
+        let code = if text.eq_ignore_ascii_case("u") {
+            Code::KeyU
+        } else {
+            Code::KeyL
+        };
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: Key::Character(text.into()),
             modified_key: Key::Character(text.into()),
-            physical_key: Physical::Code(Code::KeyL),
+            physical_key: Physical::Code(code),
             location: iced::keyboard::Location::Standard,
             modifiers,
             text: Some(text.into()),
@@ -5797,10 +5826,10 @@ done
         })
     }
 
-    /// What pressing L does on the board: the listener's message, sent.
-    async fn press_l(app: &mut App) {
+    /// What pressing `letter` does on the board: the listener's message, sent.
+    async fn press(app: &mut App, letter: &str) {
         let window = iced::window::Id::unique();
-        let event = l_key("l", Modifiers::NONE, false);
+        let event = letter_key(letter, Modifiers::NONE, false);
         let message = publish_keyboard_event(event, iced::event::Status::Ignored, window);
         send(app, message.unwrap()).await;
     }
@@ -5864,40 +5893,42 @@ done
         let rows = [drag_row(1, "First", "tue", Some(tue[0]))];
         let mut app = drag_app(root.path(), &rows).await;
         app.calendar_focus = Some(uuid(1));
-        press_l(&mut app).await;
+        press(&mut app, "l").await;
         assert_eq!(stored_lock(&app, 1), (Some(true), Some(tue[0])));
-        press_l(&mut app).await;
+        press(&mut app, "l").await;
         assert_eq!(stored_lock(&app, 1), (Some(false), Some(tue[0])));
 
         let window = iced::window::Id::unique();
         let ignored = iced::event::Status::Ignored;
         for upper in [
-            l_key("L", Modifiers::SHIFT, false),
-            l_key("L", Modifiers::NONE, false),
+            letter_key("L", Modifiers::SHIFT, false),
+            letter_key("L", Modifiers::NONE, false),
         ] {
             let message = publish_keyboard_event(upper, ignored, window);
             assert!(matches!(message, Some(Message::CalendarLockKey)));
         }
         for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
             assert!(
-                publish_keyboard_event(l_key("l", modifiers, false), ignored, window).is_none()
+                publish_keyboard_event(letter_key("l", modifiers, false), ignored, window)
+                    .is_none()
             );
         }
         assert!(
-            publish_keyboard_event(l_key("l", Modifiers::NONE, true), ignored, window).is_none()
+            publish_keyboard_event(letter_key("l", Modifiers::NONE, true), ignored, window)
+                .is_none()
         );
         let captured = iced::event::Status::Captured;
-        let typed = l_key("l", Modifiers::NONE, false);
+        let typed = letter_key("l", Modifiers::NONE, false);
         assert!(publish_keyboard_event(typed, captured, window).is_none());
 
         let json = app.application.store().paths().json.clone();
         let before = std::fs::read(&json).unwrap();
         send(&mut app, Message::KeyCaptured).await;
         app.calendar_focus = None;
-        press_l(&mut app).await;
+        press(&mut app, "l").await;
         app.calendar_focus = Some(uuid(1));
         app.active_tab = Tab::Publish;
-        press_l(&mut app).await;
+        press(&mut app, "l").await;
         assert_eq!(std::fs::read(&json).unwrap(), before);
         assert_eq!(
             app.status_message(),
@@ -5942,16 +5973,13 @@ done
         journal.begin(&job, &approved).unwrap();
     }
 
-    /// The card lock refusals write nothing and say why in the panel's words: L on a sent card,
-    /// a held card, a save or a publish run under way, and Lock on an undated card. Unlocking a
-    /// locked undated card returns it to its queue.
-    #[tokio::test(flavor = "current_thread")]
-    async fn calendar_card_lock_refusals_leave_the_store_byte_identical_and_say_why() {
-        let root = tempfile::tempdir().unwrap();
+    /// The Calendar over a sent card 1 "Sent", card 2 held by an unresolved attempt, an undated
+    /// unlocked card 3 "Undated" and an undated locked card 4 "Strip", all on `tue`.
+    async fn held_card_app(root: &Path) -> App {
         let [tue, _] = drag_slots();
         let mut sent = drag_row(1, "Sent", "tue", Some(tue[0]));
         sent["apparitions"][0]["state"] = "published_or_scheduled".into();
-        let mut held = art_row(root.path(), 2);
+        let mut held = art_row(root, 2);
         held["scheduleProfile"] = "tue".into();
         held["apparitionTimestampIfDifferentThanSubmission"] = tue[1].into();
         held["apparitions"] = serde_json::json!([{"platformName": "deviantart",
@@ -5961,48 +5989,206 @@ done
         let locked = drag_row(4, "Strip", "tue", None);
         let rows = [sent, held, undated, locked];
         // A publish attempt needs the tags it sends.
-        std::fs::write(root.path().join("tags.txt"), "one\n").unwrap();
+        std::fs::write(root.join("tags.txt"), "one\n").unwrap();
         let config = Config {
             tags: Some("tags.txt".into()),
             ..drag_config()
         };
-        let (mut app, init) = offline_app(root.path(), &rows, config);
+        let (mut app, init) = offline_app(root, &rows, config);
         dispatch(&mut app, init).await;
         app.active_tab = Tab::Calendar;
         hold(&app, 2);
+        app
+    }
+
+    /// `letter` on row `n`'s card: the status line, which starts with `wait`; the store is
+    /// `before`.
+    async fn refused(app: &mut App, n: u64, letter: &str, wait: &str, before: &[u8]) -> String {
+        app.result = None;
+        app.calendar_focus = Some(uuid(n));
+        press(app, letter).await;
+        let status = app.status_message().unwrap_or_default().to_owned();
+        assert!(status.starts_with(wait), "{status}");
+        let json = &app.application.store().paths().json;
+        assert_eq!(std::fs::read(json).unwrap(), before, "{status}");
+        status
+    }
+
+    /// The card lock refusals write nothing and say why in the panel's words: L on a sent card,
+    /// a held card, a save or a publish run under way, and Lock on an undated card. Unlocking a
+    /// locked undated card returns it to its queue.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_card_lock_refusals_leave_the_store_byte_identical_and_say_why() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = held_card_app(root.path()).await;
         let before = std::fs::read(&app.application.store().paths().json).unwrap();
-        /// L on row `n`'s card: the status line, which starts with `wait`; the store is
-        /// `before`.
-        async fn refused(app: &mut App, n: u64, wait: &str, before: &[u8]) -> String {
-            app.result = None;
-            app.calendar_focus = Some(uuid(n));
-            press_l(app).await;
-            let status = app.status_message().unwrap_or_default().to_owned();
-            assert!(status.starts_with(wait), "{status}");
-            let json = &app.application.store().paths().json;
-            assert_eq!(std::fs::read(json).unwrap(), before, "{status}");
-            status
-        }
         let sent = "Sent cannot be unlocked: something was sent for it";
-        refused(&mut app, 1, sent, &before).await;
-        let status = refused(&mut app, 2, "Could not save the date: ", &before).await;
+        refused(&mut app, 1, "l", sent, &before).await;
+        let status = refused(&mut app, 2, "l", "Could not save the date: ", &before).await;
         assert!(status.contains("unresolved publish attempt"), "{status}");
-        let status = refused(&mut app, 3, "Could not save the date: ", &before).await;
+        let status = refused(&mut app, 3, "l", "Could not save the date: ", &before).await;
         assert!(status.contains("cannot be locked"), "{status}");
         let save = "Wait for the current save to finish before moving a card";
         let publish = "Publishing is active; move cards after it finishes";
         for (busy, publish_active, wait) in [(true, false, save), (false, true, publish)] {
             (app.busy, app.publish_active) = (busy, publish_active);
-            refused(&mut app, 4, wait, &before).await;
+            refused(&mut app, 4, "l", wait, &before).await;
         }
         (app.busy, app.publish_active) = (false, false);
         app.calendar_focus = Some(uuid(4));
-        press_l(&mut app).await;
+        press(&mut app, "l").await;
         let (locked, at) = stored_lock(&app, 4);
         assert!(
             locked == Some(false) && at.is_some(),
             "not back in its queue: {at:?}"
         );
+    }
+
+    /// Whether row `n` is stored unscheduled.
+    fn stored_unscheduled(app: &App, n: u64) -> bool {
+        let rows = app.application.store().read().unwrap();
+        let row = rows.iter().find(|row| row["uuid"] == uuid(n)).unwrap();
+        crate::scheduling::is_unscheduled(row)
+    }
+
+    /// U on the focused card unschedules it, its panel open, in either case: the reload marks
+    /// what it placed differently and sums it up at once, nothing glides and the panel stays on
+    /// the card. With Ctrl, Alt or Super, as a repeat or captured by a field it never reaches the
+    /// board; on an unscheduled card, without a focused card or on another tab it changes
+    /// nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn u_unschedules_the_focused_calendar_card_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
+        app.calendar_focus = Some(uuid(1));
+        press(&mut app, "u").await;
+        assert!(stored_unscheduled(&app, 1));
+        assert_eq!(stored_lock(&app, 2), (Some(false), Some(tue[0])));
+        assert!(app.calendar_glide.is_none(), "nothing glides");
+        let from = |at| format!("from {}", day_of(at, "%a %-d"));
+        let marked = HashMap::from([(uuid(1), from(tue[0])), (uuid(2), from(tue[1]))]);
+        assert_eq!(app.calendar_moved, marked);
+        let summary = "First unscheduled; 1 other rescheduled";
+        assert_eq!(app.status_message(), Some(summary));
+        assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
+
+        let window = iced::window::Id::unique();
+        let ignored = iced::event::Status::Ignored;
+        for upper in [
+            letter_key("U", Modifiers::SHIFT, false),
+            letter_key("U", Modifiers::NONE, false),
+        ] {
+            let message = publish_keyboard_event(upper, ignored, window);
+            assert!(matches!(message, Some(Message::CalendarUnscheduleKey)));
+        }
+        for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            let event = letter_key("u", modifiers, false);
+            assert!(publish_keyboard_event(event, ignored, window).is_none());
+        }
+        let repeat = letter_key("u", Modifiers::NONE, true);
+        assert!(publish_keyboard_event(repeat, ignored, window).is_none());
+        let typed = letter_key("u", Modifiers::NONE, false);
+        let captured = iced::event::Status::Captured;
+        assert!(publish_keyboard_event(typed, captured, window).is_none());
+
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        press(&mut app, "u").await;
+        assert_eq!(app.calendar_moved, marked, "an unscheduled card");
+        app.calendar_focus = Some(uuid(2));
+        app.active_tab = Tab::Publish;
+        press(&mut app, "u").await;
+        app.active_tab = Tab::Calendar;
+        app.calendar_focus = None;
+        press(&mut app, "u").await;
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+        assert_eq!(app.status_message(), Some(summary), "no new status");
+    }
+
+    /// A board card dropped on the strip is unscheduled: the reload glides what it placed
+    /// differently, then marks it, and sums it up. A strip card released on the strip writes
+    /// nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_board_card_dropped_on_the_strip_is_unscheduled() {
+        let root = tempfile::tempdir().unwrap();
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+            drag_row(3, "Strip", "tue", None),
+        ];
+        let mut app = drag_app(root.path(), &rows).await;
+        let json = app.application.store().paths().json.clone();
+        let before = std::fs::read(&json).unwrap();
+        let task = drop_on(&mut app, 3, calendar::Spot::Strip);
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.calendar_move.is_none() && app.calendar_moved.is_empty());
+        assert_eq!(std::fs::read(&json).unwrap(), before);
+
+        let task = drop_on(&mut app, 1, calendar::Spot::Strip);
+        dispatch(&mut app, task).await;
+        assert!(stored_unscheduled(&app, 1));
+        let glide = app.calendar_glide.as_ref().expect("a glide");
+        let from = |at| format!("from {}", day_of(at, "%a %-d"));
+        let marked = HashMap::from([(uuid(1), from(tue[0])), (uuid(2), from(tue[1]))]);
+        assert_eq!(glide.markers, marked);
+        let summary = "First unscheduled; 1 other rescheduled";
+        assert_eq!(app.status_message(), Some(summary));
+        end_glide(&mut app).await;
+        assert_eq!(app.calendar_moved, marked);
+    }
+
+    /// Unschedule refusals write nothing and say why: U on a sent card, a held card, a save, a
+    /// generation or a publish run under way, the publisher lock held elsewhere and a publish run
+    /// in the application. Unscheduled, a card's Unschedule does nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_unschedule_refusals_leave_the_store_byte_identical_and_say_why() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = held_card_app(root.path()).await;
+        let before = std::fs::read(&app.application.store().paths().json).unwrap();
+        let sent = "Sent cannot be unscheduled: something was sent for it";
+        refused(&mut app, 1, "u", sent, &before).await;
+        let status = refused(&mut app, 2, "u", "Could not unschedule ", &before).await;
+        assert!(status.contains("unresolved publish attempt"), "{status}");
+        let save = "Wait for the current save to finish before moving a card";
+        let publish = "Publishing is active; move cards after it finishes";
+        for (busy, publish_active, wait) in [(true, false, save), (false, true, publish)] {
+            (app.busy, app.publish_active) = (busy, publish_active);
+            refused(&mut app, 4, "u", wait, &before).await;
+        }
+        (app.busy, app.publish_active) = (true, false);
+        app.generation_states
+            .insert(uuid(3), GenerationState::Generating);
+        let generation = "Wait for generation to finish before moving a card";
+        refused(&mut app, 4, "u", generation, &before).await;
+        (app.busy, app.generation_states) = (false, HashMap::new());
+
+        let data_dir = app.application.store().paths().data_dir.clone();
+        let lock = crate::publish_journal::publisher_lock(&data_dir).unwrap();
+        let status = refused(&mut app, 4, "u", "Could not unschedule Strip: ", &before).await;
+        assert!(status.contains("busy"), "{status}");
+        drop(lock);
+        let application = app.application.clone();
+        let lease = application.begin_publishing().unwrap();
+        let status = refused(&mut app, 4, "u", "Could not unschedule Strip: ", &before).await;
+        assert!(status.contains("being processed"), "{status}");
+        drop(lease);
+
+        send(&mut app, Message::Unschedule(uuid(4))).await;
+        assert!(stored_unscheduled(&app, 4));
+        let unscheduled = std::fs::read(&app.application.store().paths().json).unwrap();
+        let status = app.status_message().map(str::to_owned);
+        let task = app.update(Message::Unschedule(uuid(4)));
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        let json = &app.application.store().paths().json;
+        assert_eq!(std::fs::read(json).unwrap(), unscheduled);
+        assert_eq!(app.status_message().map(str::to_owned), status);
     }
 
     /// While a generation runs, single or batch, a drag and the panel's date controls are

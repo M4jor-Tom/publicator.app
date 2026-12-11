@@ -660,9 +660,13 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
     // Earlier than publication 1's unpinned 1_700_002_800, so a repack would move it there.
     const NOW: i64 = 1_690_000_000;
     let f = publish_fixture();
+    // Each in the default queue, so a repack would date it.
     f.store
         .mutate(|rows| {
             rows.extend([row(2), row(3)]);
+            for row in rows.iter_mut() {
+                row["scheduleProfile"] = json!("default");
+            }
             Ok(())
         })
         .unwrap();
@@ -690,6 +694,7 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
         date(DateEdit::Move(day.clone())),
         date(DateEdit::Lock),
         date(DateEdit::Unlock),
+        date(DateEdit::Unschedule),
         save_generated_pair(&f.store, &id(1), &admitted, &pair),
         merge_generated_blanks(&f.store, &id(1), &admitted, &pair),
     ] {
@@ -725,6 +730,7 @@ async fn unresolved_attempt_blocks_edits_and_holds_its_date_until_reconciled() {
         DateEdit::Move(day.clone()),
         DateEdit::Lock,
         DateEdit::Unlock,
+        DateEdit::Unschedule,
     ] {
         let busy = edit_date(&f.store, &id(3), edit, NOW);
         assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");

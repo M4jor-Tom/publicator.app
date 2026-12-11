@@ -356,7 +356,8 @@ pub fn day(today: bool, fill: Option<Color>) -> impl Fn(&Theme) -> container::St
     }
 }
 
-/// A free slot place's inside: the day's own background, unless a drag fills it.
+/// A free slot place's inside, or the Unscheduled strip: the background behind it, unless a
+/// drag fills it.
 pub fn free_place(fill: Option<Color>) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: fill.map(Background::Color),
