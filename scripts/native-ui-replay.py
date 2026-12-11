@@ -2388,9 +2388,9 @@ def calendar_unschedule_by_drop_on_the_strip(ctx):
 @story
 def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
     """Without an undated publication there is no strip. While a queue card is dragged, an
-    empty drop zone at least 48 px tall takes its place above the months, highlighted under the
-    pointer; Escape takes it away and writes nothing. Dropped on it, the card is unscheduled as
-    on the strip."""
+    empty drop zone at least 48 px tall lies over the months' top, where the strip would be,
+    and nothing on the board moves; Escape takes it away and writes nothing. Dropped on it,
+    highlighted under the pointer, the card is unscheduled as on the strip."""
     app = ctx.launch("calendar-drag-dated", size=(1440, 1500))
     palette = Palette.files(app.fixture.glob("art/drag-*.png"))
     navigate(app, "Calendar")
@@ -2399,25 +2399,45 @@ def calendar_unschedule_by_drop_on_the_empty_zone(ctx):
     before, stored = by_name(app), app.json_path.read_bytes()
     img = into_view(app, palette, QUEUE, "the queue")
     check(strip_height(img) < 30, f"a {strip_height(img)} px strip shows without an undated card")
-    top = list_view(img)[0][1]
+    top, found = list_view(img)[0][1], thumbs(img, palette)
     target = (img.w // 2, top + 24)  # inside the zone, once it shows
 
-    def zone(img):
-        found = img.boxes(DROP_OVER, (0, board(img)[1], img.w, list_view(img)[0][1]), 300, 44)
-        return found and found[0]
-    img = drag(app, center(thumbs(img, palette)[q1]), target, colors[q1], release=False)
+    def zone(img, fill):
+        boxes = img.boxes(fill, (0, top, img.w, top + 48), 300, 44)
+        return boxes and boxes[0]
+
+    # The queue card nearest the list's middle, held just past the threshold, is far from both
+    # edge bands: the list cannot scroll. The other queue cards below the zone and clear of the
+    # held card's copy, drawn 12 px below and right of the pointer, must stay put.
+    middle = sum(list_view(img)[0][1::2]) // 2
+    held = min(QUEUE, key=lambda name: abs(center(found[name])[1] - middle))
+    beside = (center(found[held])[0] + 40, center(found[held])[1])
+    copy = (beside[0], beside[1], beside[0] + 130, beside[1] + 130)
+    kept = {name: box for name, box in found.items() if name in QUEUE and name != held
+            and box[1] > top + 60 and not (box[0] < copy[2] and copy[0] < box[0] + box[2]
+                                           and box[1] < copy[3] and copy[1] < box[1] + box[3])}
+    check(kept, "no other queue card shows below the zone's place, clear of the copy")
+
+    def unmoved(img, what):
+        now = {name: thumbs(img, palette).get(name) for name in kept}
+        check(now == kept, f"{what}: the queue cards are at {now}, not {kept}")
+
+    drag(app, center(found[held]), beside, colors[held], onto=False, release=False)
     try:
-        img = app.look(lambda img: zone(img) and img, "the empty drop zone above the months")
+        img = app.look(lambda img: zone(img, DROP_FILL) and img, "the empty drop zone over the months' top")
+        unmoved(img, "the drag's start")
         img.save(ctx.root / "zone.png")
         app.key("Escape")
-        app.look(lambda img: not zone(img) and strip_height(img) < 30, "Escape to take the zone away")
-        app.last.save(ctx.root / "zone-gone.png")
+        img = app.look(lambda img: not zone(img, DROP_FILL) and img, "Escape to take the zone away")
+        unmoved(img, "the drag's end")
+        img.save(ctx.root / "zone-gone.png")
     finally:
         app.x("mouseup", 1)
     stays(lambda: app.json_path.read_bytes() == stored, "publications.json after Escape")
 
     img = into_view(app, palette, QUEUE, "the queue")
-    drag(app, center(thumbs(img, palette)[q1]), target, colors[q1])
+    img = drag(app, center(thumbs(img, palette)[q1]), target, colors[q1])
+    check(zone(img, DROP_OVER), "the zone is not highlighted under the pointer")
     unscheduled_queue_1(app, before)
     img = unscheduled_outlines(app, palette, "the unscheduled and moved cards outlined")
     img.save(ctx.root / "zone-drop.png")

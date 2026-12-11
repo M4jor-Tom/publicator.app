@@ -316,9 +316,10 @@ Feature: Publication calendar, scheduled by dragging cards
   Scenario: Drop on an empty drop zone
     Given no publication is in the Unscheduled strip
     When the user drags any card
-    Then an empty drop zone headed "Unscheduled", at least 48 pixels tall and as wide as the strip, shows in the strip's place above the months for the length of the drag
-    And it is highlighted like the strip, and a drop on it unschedules the card as a drop on the strip does
-    And the months keep their scroll position when the zone shows and when it goes
+    Then an empty drop zone headed "Unscheduled", at least 48 pixels tall and as wide as the strip, lies over the top of the months, where the strip would be, for the length of the drag
+    And it is highlighted like the strip, its heading in the page's text colour, and a drop on it unschedules the card as a drop on the strip does
+    And nothing on the board moves and the months keep their scroll position when the zone shows and when it goes
+    And the list's top edge band, which scrolls it during a drag, starts below the zone
 
   Scenario: Release a strip card on the strip
     Given a card in the Unscheduled strip is being dragged

@@ -94,17 +94,20 @@ pub fn view(state: &App) -> Element<'_, Message> {
         Err(error) => content = content.push(text(error.to_string())),
     }
     // The board keeps its tree slot whether or not the panel follows it, and the list keeps its
-    // own whether or not the strip shows, so no scroll resets.
+    // own whether or not the strip or the drop zone shows, so no scroll resets.
     let panel = state
         .calendar_selected
         .as_deref()
         .and_then(|uuid| panel_view(state, uuid));
-    let strip = (!board.strip.is_empty() || dragging.is_some())
-        .then(|| strip_view(state, &board.strip, look(dragging.as_ref(), &Spot::Strip)));
+    let strip_look = look(dragging.as_ref(), &Spot::Strip);
+    let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip, strip_look));
+    // With no strip, a drag lays the empty drop zone over the months' top: nothing moves.
+    let zone = (board.strip.is_empty() && dragging.is_some())
+        .then(|| strip_view(state, &board.strip, strip_look));
     let page = row![column![
         super::describe::toolbar(state),
         column![].push(strip),
-        super::tab_scrollable(super::Tab::Calendar, content)
+        stack![super::tab_scrollable(super::Tab::Calendar, content)].push(zone)
     ]]
     .push(panel)
     .spacing(PANEL_GAP);
@@ -113,7 +116,8 @@ pub fn view(state: &App) -> Element<'_, Message> {
 
 /// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
 /// scrolling months and scrolls sideways when its cards do not fit. While a card is dragged
-/// (`look`), all of it is a drop spot; without cards it is then an empty drop zone.
+/// (`look`), all of it is a drop spot, its heading in the page's text colour on a drop fill;
+/// without cards it is then an empty drop zone.
 fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Element<'a, Message> {
     let cards = rows.iter().filter_map(|publication| {
         let uuid = publication.get("uuid")?.as_str()?;
@@ -125,7 +129,9 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Ele
     });
     let strip = container(
         column![
-            text("Unscheduled").size(12).color(style::MUTED),
+            text("Unscheduled")
+                .size(12)
+                .color_maybe(fill(look).is_none().then_some(style::MUTED)),
             scrollable(row(cards).spacing(CARD_GAP))
                 .horizontal()
                 .width(Length::Fill),
@@ -138,7 +144,8 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Ele
     } else {
         Length::Shrink
     })
-    .style(style::free_place(fill(look)));
+    .style(style::free_place(fill(look)))
+    .id(STRIP);
     container(spotted(strip, Spot::Strip, look))
         .padding(Padding {
             bottom: 8.0,
@@ -161,6 +168,8 @@ const THUMB_HEIGHT: f32 = 120.0;
 const STRIP_CARD_WIDTH: f32 = 100.0;
 /// The empty Unscheduled drop zone's height, heading included.
 const DROP_ZONE_HEIGHT: f32 = 48.0;
+/// The id of the Unscheduled strip's fill, which `list_metrics` asks for.
+const STRIP: &str = "calendar-unscheduled-strip";
 
 /// A dated publication's card: its first event, which carries its shared date, and its row.
 pub(super) type Card<'e, 'r> = (&'e Event, &'r Value);
@@ -1002,13 +1011,22 @@ fn autoscroll_step(state: &App) -> Task<Message> {
     })
 }
 
-/// The Calendar list's laid-out bounds, its offset and how far it can scroll.
+/// The Calendar list's laid-out bounds, its offset and how far it can scroll. The bounds start
+/// below the empty drop zone while it lies over the list's top, so the edge band stays usable.
 fn list_metrics() -> Task<(Rectangle, f32, f32)> {
     #[derive(Default)]
-    struct Find(Option<(Rectangle, f32, f32)>);
+    struct Find {
+        list: Option<(Rectangle, f32, f32)>,
+        strip: Option<Rectangle>,
+    }
     impl Operation<(Rectangle, f32, f32)> for Find {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<(Rectangle, f32, f32)>)) {
             operate(self);
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if id == Some(&Id::new(STRIP)) {
+                self.strip = Some(bounds);
+            }
         }
         fn scrollable(
             &mut self,
@@ -1020,15 +1038,27 @@ fn list_metrics() -> Task<(Rectangle, f32, f32)> {
         ) {
             if id == Some(&Id::new(super::Tab::Calendar.scroll_id())) {
                 let end = (content_bounds.height - bounds.height).max(0.0);
-                self.0 = Some((bounds, translation.y, end));
+                self.list = Some((bounds, translation.y, end));
             }
         }
         fn finish(&self) -> operation::Outcome<(Rectangle, f32, f32)> {
-            self.0
+            self.list
+                .map(|(list, offset, end)| (uncovered(list, self.strip), offset, end))
                 .map_or(operation::Outcome::None, operation::Outcome::Some)
         }
     }
     iced::advanced::widget::operate(Find::default())
+}
+
+/// `list` below the part of its top that `strip` lies over: all of it when the strip is above it.
+pub(super) fn uncovered(list: Rectangle, strip: Option<Rectangle>) -> Rectangle {
+    let covered = strip.map_or(0.0, |strip| strip.y + strip.height - list.y);
+    let covered = covered.clamp(0.0, list.height);
+    Rectangle {
+        y: list.y + covered,
+        height: list.height - covered,
+        ..list
+    }
 }
 
 /// The dragged card's copy: its thumbnail, or its name until that loads, below and right of
@@ -2687,6 +2717,28 @@ mod tests {
         assert_eq!(at(120.0, 0.0), None, "at the first week");
         assert_eq!(at(680.0, 1995.0), Some(2000.0));
         assert_eq!(at(680.0, 2000.0), None, "at the last week");
+    }
+
+    /// The list's edge band starts below the drop zone lying over its top, and at the list's own
+    /// top when the strip is above it or there is none.
+    #[test]
+    fn the_list_starts_below_the_drop_zone_over_its_top() {
+        use super::uncovered;
+        use iced::Rectangle;
+        let rect = |y, height| Rectangle {
+            x: 20.0,
+            y,
+            width: 800.0,
+            height,
+        };
+        let list = rect(100.0, 600.0);
+        assert_eq!(uncovered(list, None), list);
+        assert_eq!(
+            uncovered(list, Some(rect(40.0, 52.0))),
+            list,
+            "the strip above"
+        );
+        assert_eq!(uncovered(list, Some(rect(100.0, 48.0))), rect(148.0, 552.0));
     }
 
     /// A gliding card is drawn at its start, halfway at 150 ms (EaseInOut is symmetric) and at
