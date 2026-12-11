@@ -1553,7 +1553,7 @@ impl App {
                         thumbnails,
                         iced::widget::operation::scroll_to(
                             calendar::PANEL_SCROLL,
-                            iced::widget::scrollable::AbsoluteOffset::default(),
+                            iced::widget::scrollable::AbsoluteOffset::<f32>::default(),
                         ),
                     ])
                 } else {
