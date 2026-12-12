@@ -109,7 +109,8 @@ Feature: Schedule and publish artwork from Calendar
     When the user presses Delete…, the panel's last control
     Then a confirmation floats over the Calendar however far the board is scrolled
     And Cancel writes nothing, and on an image whose generation is queued or running Delete… says "Wait for this image's generation to finish"
-    And confirming removes only the entry, its draft and its unsaved date input: the artwork returns to Pick and the panel closes
+    And the confirmation warns that unsaved edits will be discarded
+    And successful confirmed deletion removes only that entry and its unsaved metadata, date and publishing options: the artwork returns to Pick and the panel closes
     And no save of the discarded draft follows
 
   Scenario: The panel of a sent publication
@@ -429,6 +430,8 @@ Feature: Schedule and publish artwork from Calendar
     Scenario: Edit the options on a selected pending DeviantArt target
       Given the selected card has an owed pending DeviantArt entry
       Then its price, tiers and galleries use the existing draft and save rules
+      And the price label and blank-clears guidance stay visible when the field contains a value
+      And clearing DeviantArt selection, from the panel or toolbar, is refused if it would strand unsaved options; Save options or Discard option edits resolves the draft first
       And another operation, an active run or an unresolved attempt on the card locks the options
       And navigation, close and explicit publish flush drafts first; an invalid draft does not dispatch
 

@@ -228,6 +228,87 @@ fn options_app() -> (App, Arc<Store>, tempfile::TempDir) {
     (app, store, f.root)
 }
 
+#[tokio::test]
+async fn clearing_deviantart_requires_resolving_affected_option_edits() {
+    let (mut app, store, _root) = options_app();
+    let uuid = common::id(9);
+    let mut other = common::dated(common::row(10));
+    other["apparitions"] = serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
+    store
+        .mutate(|rows| {
+            rows.push(other);
+            Ok(())
+        })
+        .unwrap();
+    common::ui::send(&mut app, Message::Refresh).await;
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "6.25".into(),
+    });
+    let clear_one = Message::SelectCell {
+        key: format!("{uuid}:deviantart"),
+        selected: false,
+    };
+    let clear_all = Message::SelectColumn {
+        platform: "deviantart",
+        selected: false,
+    };
+    let before = std::fs::read(&store.paths().json).unwrap();
+    for message in [clear_one.clone(), clear_all.clone()] {
+        common::ui::send(&mut app, message).await;
+        assert!(app.status_message().unwrap().contains("Save or discard"));
+        assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+    }
+    common::ui::send(&mut app, Message::SaveOptions(uuid.clone())).await;
+    assert_eq!(
+        store.read().unwrap()[0]["apparitions"][0]["priceIfNotFree"],
+        6.25
+    );
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "invalid".into(),
+    });
+    common::ui::send(&mut app, Message::DiscardOptions(uuid)).await;
+    assert_eq!(
+        store.read().unwrap()[0]["apparitions"][0]["priceIfNotFree"],
+        6.25
+    );
+    common::ui::send(&mut app, clear_one).await;
+    let rows = store.read().unwrap();
+    assert_eq!(rows[0]["apparitions"], serde_json::json!([]));
+    assert_eq!(rows[1]["apparitions"].as_array().unwrap().len(), 1);
+    common::ui::send(&mut app, clear_all).await;
+    assert_eq!(
+        store.read().unwrap()[1]["apparitions"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn confirmed_publication_delete_discards_only_its_option_draft() {
+    let (mut app, store, _root) = options_app();
+    let uuid = common::id(9);
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "invalid".into(),
+    });
+    let before = std::fs::read(&store.paths().json).unwrap();
+    let _ = app.update(Message::AskDeletePublication(uuid.clone()));
+    let _ = app.update(Message::CancelDeletePublication);
+    let refused = common::ui::send(&mut app, Message::CloseRequested).await;
+    assert!(refused.any(|msg| matches!(msg, Message::OptionsSaved { result: Err(_), .. })));
+    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+    let _ = app.update(Message::AskDeletePublication(uuid));
+    let deleted = common::ui::send(&mut app, Message::ConfirmDeletePublication).await;
+    assert!(deleted.any(|msg| matches!(msg, Message::PublicationDeleted { result: Ok(()), .. })));
+    assert!(store.read().unwrap().is_empty());
+    let close = common::ui::send(&mut app, Message::CloseRequested).await;
+    assert_eq!(
+        close.exits, 1,
+        "no orphan option save can block close: {close:?}"
+    );
+}
+
 /// Holds the first submit in a recorded same-group child until `release` exists or the test
 /// process is gone: a killed test runner runs no destructor, so the hold bounds itself.
 fn held_publisher_worker(

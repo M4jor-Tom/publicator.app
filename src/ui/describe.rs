@@ -43,17 +43,6 @@ fn model_choices<'a>(state: &App) -> Vec<Element<'a, Message>> {
         .collect()
 }
 
-/// A labelled row of choices.
-fn group<'a>(
-    label: &'static str,
-    choices: Vec<Element<'a, Message>>,
-) -> iced::widget::Row<'a, Message> {
-    row![text(label)]
-        .extend(choices)
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-}
-
 /// The local install confirmation, while it waits, in the Calendar toolbar.
 pub fn consent_row(state: &App) -> Option<Element<'_, Message>> {
     state.local_install_consent_pending().then(|| {
@@ -83,14 +72,15 @@ pub(super) fn toolbar(state: &App) -> Element<'_, Message> {
         .padding([5, 10])
         .on_press(Message::GenerateMarked);
     column![
-        row![
-            group("AI provider", provider_choices(state)),
-            group("Model", model_choices(state)),
-            generate,
-        ]
-        .spacing(16)
-        .wrap()
-        .vertical_spacing(6)
+        row![text("AI provider")]
+            .extend(provider_choices(state))
+            .push(text("Model"))
+            .extend(model_choices(state))
+            .push(generate)
+            .align_y(iced::Alignment::Center)
+            .spacing(8)
+            .wrap()
+            .vertical_spacing(6)
     ]
     .push(batch_summary(state).map(text))
     .push((state.source == Source::Local).then(|| local_fit_view(state)))

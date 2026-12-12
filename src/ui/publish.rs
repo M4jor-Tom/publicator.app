@@ -620,8 +620,12 @@ fn options_view<'a>(state: &'a App, uuid: &'a str, apparition: &'a Value) -> Ele
         })
         .unwrap_or_default();
     let locked = state.options_locked(uuid);
-    let mut panel = column![text("DeviantArt options")].spacing(4);
-    let price_input = text_input("Price (blank clears/free)", &price).style(style::input);
+    let mut panel = column![
+        text("DeviantArt options"),
+        text("Price (blank clears; free)").size(13)
+    ]
+    .spacing(4);
+    let price_input = text_input("", &price).style(style::input);
     panel = panel.push(if locked {
         price_input
     } else {
@@ -671,10 +675,20 @@ fn options_view<'a>(state: &'a App, uuid: &'a str, apparition: &'a Value) -> Ele
         panel = panel.push(text(error));
     }
     if draft.is_some_and(|options| options.dirty) {
-        panel = panel.push(focus::button(
-            "Save options",
-            (!locked).then(|| Message::SaveOptions(uuid.to_owned())),
-        ));
+        panel = panel.push(
+            row![
+                focus::button(
+                    "Save options",
+                    (!locked).then(|| Message::SaveOptions(uuid.into()))
+                ),
+                focus::button(
+                    "Discard option edits",
+                    (!locked).then(|| Message::DiscardOptions(uuid.into())),
+                ),
+            ]
+            .spacing(8)
+            .wrap(),
+        );
         if state.publish_locks.is_none() {
             panel = panel.push(text("Checking unresolved attempts; options are locked."));
         }

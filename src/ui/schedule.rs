@@ -72,6 +72,10 @@ pub(super) fn custom_task(app: &mut App, uuid: String) -> Task<Message> {
 }
 
 pub(super) fn delete_task(app: &mut App) -> Task<Message> {
+    if app.busy {
+        app.result = Some("Wait for the current save to finish before deleting".into());
+        return Task::none();
+    }
     let Some(uuid) = app.pending_publication_delete.take() else {
         return Task::none();
     };
@@ -108,7 +112,9 @@ pub(super) fn delete_banner(state: &App) -> Option<Element<'_, Message>> {
         .filter(|title| !title.is_empty())
         .unwrap_or("Untitled");
     Some(style::confirmation(
-        format!("Delete publication {title} ({uuid})? Its artwork returns to Pick."),
+        format!(
+            "Delete publication {title} ({uuid})? Its artwork returns to Pick. Unsaved edits for this publication will be discarded."
+        ),
         Message::ConfirmDeletePublication,
         Message::CancelDeletePublication,
     ))

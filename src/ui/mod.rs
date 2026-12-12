@@ -378,6 +378,7 @@ pub enum Message {
         selected: bool,
     },
     SaveOptions(String),
+    DiscardOptions(String),
     OptionsSaved {
         uuid: String,
         result: Result<(), String>,
@@ -958,6 +959,7 @@ impl App {
             | Message::OptionTierChanged { .. }
             | Message::OptionGalleryChanged { .. }
             | Message::SaveOptions(..)
+            | Message::DiscardOptions(..)
             | Message::OptionsSaved { .. } => self.update_options(message),
             Message::ReconcileUrlChanged { .. }
             | Message::ReconcileAttempt { .. }
@@ -1344,6 +1346,12 @@ impl App {
                 selected,
             } => self.on_option_gallery_changed(uuid, value, selected),
             Message::SaveOptions(uuid) => self.save_options_task(uuid),
+            Message::DiscardOptions(uuid) => {
+                if !self.options_locked(&uuid) && self.publish_options.remove(&uuid).is_some() {
+                    self.result = Some("Discarded unsaved DeviantArt options".into());
+                }
+                Task::none()
+            }
             Message::OptionsSaved { uuid, result } => self.on_options_saved(uuid, result),
             _ => unreachable!("message routed to options handler"),
         }
@@ -1693,6 +1701,7 @@ impl App {
                     self.drafts.remove(&uuid);
                     self.description_editors.remove(&uuid);
                     self.custom_dates.remove(&uuid);
+                    self.publish_options.remove(&uuid);
                 }
                 return self.on_workflow_finished("Deleted publication".into(), result);
             }
@@ -2455,6 +2464,11 @@ impl App {
             self.publish_result = Some("Platform selection is locked by an active operation, unavailable publish status, or an unresolved attempt".into());
             return Task::none();
         }
+        if platform == "deviantart" && !selected && self.options_need_resolution(uuid.as_deref()) {
+            self.result =
+                Some("Save or discard unsaved DeviantArt options before clearing selection".into());
+            return Task::none();
+        }
         let application = self.application.clone();
         self.busy = true;
         Task::perform(
@@ -2473,6 +2487,14 @@ impl App {
                 result,
             },
         )
+    }
+
+    // A clear removes the options editor as well as the selection. Refuse it before writing
+    // if it could remove a draft; a column clear skips rows protected by a receipt.
+    fn options_need_resolution(&self, uuid: Option<&str>) -> bool {
+        self.publish_options.iter().any(|(key, options)| {
+            options.dirty && uuid.map_or_else(|| !self.selection_locked(Some(key)), |id| id == key)
+        })
     }
 
     fn selection_locked(&self, uuid: Option<&str>) -> bool {

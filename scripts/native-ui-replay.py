@@ -1061,6 +1061,13 @@ def publish_area(img):
     return (area_[0], top, area_[2], area_[1])
 
 
+def field_focused(img, box):
+    x, _ = center(box)
+    top = box[1]
+    # The 1px accent border may be antialiased at a fractional y position.
+    return any(b - r >= 35 for r, _, b in (img.px(x, dy) for dy in (top - 2, top - 1)))
+
+
 def publishing_panel_checks(img, side):
     # Only the checkbox column, not grey letter strokes from its labels.
     x, y, _, h = side
@@ -1105,28 +1112,43 @@ def publish_platform_selection_is_not_submission(ctx):
     wait_until(lambda: da(app.row(first)), "bulk selection from keyboard")
     wait_until(lambda: all(da(row) for row in app.rows()), "bulk selection includes offscreen cards")
 
-    def panel_cell(index, checked, *, options):
-        def ready(img):
-            visible = preview_in_panel(img, palette, "20.png")
-            if not visible or not publish_button(img):
-                return None
-            boxes = publishing_panel_checks(img, visible[1])
-            # Lock, DeviantArt, four option checks if selected, then SubscribeStar.
-            # Require the saved layout and the full preview in the click's own capture;
-            # during reload the placeholder moves the entire checkbox column up.
-            if len(boxes) == (7 if options else 3) and boxes[index][1] == checked:
-                return boxes[index][0]
-        return app.look(ready, f"panel checkbox {index}, checked={checked}, options={options}")
+    def panel_cell(img, index, checked, *, options):
+        visible = preview_in_panel(img, palette, "20.png")
+        if not visible or not publish_button(img):
+            return None
+        boxes = publishing_panel_checks(img, visible[1])
+        # Lock, DeviantArt, four option checks if selected, then SubscribeStar. Wait for
+        # the saved layout and the full preview; during reload the placeholder shifts them.
+        if len(boxes) == (7 if options else 3) and boxes[index][1] == checked:
+            return boxes[index][0]
 
-    app.click(center(panel_cell(1, True, options=True)))
-    wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target")
-    app.click(center(panel_cell(1, False, options=False)))
-    wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target")
-    app.click(center(panel_cell(-1, True, options=True)))
-    wait_until(lambda: not selected_platform(app.row(first), "subscribestar"), "clear SubscribeStar")
-    panel_cell(-1, False, options=True)
+    def activate_cell(locate, reverse=False):
+        side = app.look(panel, "an open panel")
+        # Start without a focused widget; its outline can cover an unchecked box's border.
+        app.click((side[0] + 30, side[1] + 22))
+        box = app.look(locate, "the intended panel checkbox in its saved state")
+        if not reverse:
+            # The time input precedes the first delivery checkbox in normal focus order.
+            time_box = date_inputs(app.last, panel(app.last))[1]
+            app.click(center(time_box))
+            app.look(lambda img: field_focused(img, time_box), "focus on the preceding time input")
+        app.key("shift+Tab" if reverse else "Tab")
+        x, y = center(box)
+        app.look(lambda img: img.boxes(ACCENT, (x - 12, y - 23, img.w - 24, y + 23), 60, 1),
+                 "visible focus on the intended platform checkbox")
+        app.key("space")
+
+    activate_cell(lambda img: panel_cell(img, 1, True, options=True))
+    wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target by keyboard")
+    activate_cell(lambda img: panel_cell(img, 1, False, options=False))
+    wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target by keyboard")
+    for checked in (True, False, True):
+        activate_cell(lambda img: panel_cell(img, -1, checked, options=True), reverse=True)
+        wait_until(lambda: selected_platform(app.row(first), "subscribestar") != checked,
+                   f"toggle SubscribeStar from {checked} by keyboard")
+    clear_ss = lambda img: panel_cell(img, -1, False, options=True)
     press_footer(app, 0)
-    panel_cell(-1, False, options=True)
+    app.look(clear_ss, "SubscribeStar visibly clear after Refresh")
     check(not selected_platform(app.row(first), "subscribestar"), "Refresh restored a cleared selection")
     app.key("Escape")
     app.look(lambda img: not panel(img), "close panel")
@@ -1146,6 +1168,18 @@ def publish_platform_selection_is_not_submission(ctx):
     app.look(lambda img: publish_button(img, enabled=False), "selection-only targets do not enable Publish")
     bulk(1, True)
     wait_until(lambda: not any(selected_platform(row, "subscribestar") for row in app.rows()), "clear SubscribeStar")
+    published_card(app, palette, "23.png")
+    sent = before[-1]["uuid"]
+    for checked in (False, True):
+        def after_delivery(img):
+            visible = preview_in_panel(img, palette, "23.png")
+            boxes = visible and publishing_panel_checks(img, visible[1])
+            return boxes and boxes[-1][1] == checked and boxes[-1][0]
+
+        activate_cell(after_delivery, reverse=True)
+        wait_until(lambda: selected_platform(app.row(sent), "subscribestar") != checked,
+                   f"toggle SubscribeStar from {checked} on a sent card")
+        check(da(app.row(sent)) == da(before[-1]), "keyboard edited a sent delivery")
     check(not app.lines("worker-calls.jsonl"), "selection or Refresh reached the fake worker")
     close_and_wait(app)
 
@@ -1160,23 +1194,41 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.park()
     app.look(publish_button, "Publish ready (2)")
     two_ready = publish_label(app.last)
-    _, side, _ = published_card(app, palette, "20.png")
+    published_card(app, palette, "20.png")
+    app.resize(600, 650)
+    choices = app.look(lambda img: panel(img) and len(found := toolbar(img)) == 5 and found,
+                       "all five AI controls beside the narrow panel")
+    check(all(box[2] >= width for box, width in zip(choices, (95, 95, 130, 110, 150))),
+          f"a narrow toolbar control is clipped: {choices}")
+    for index in (1, 3, 0):  # Local, second model, then restore OpenRouter
+        box = app.look(lambda img: len(found := toolbar(img)) == 5 and found[index], "AI choice")
+        app.click(center(box))
+        app.look(lambda img: pressed(img, box), "the narrow AI choice to activate")
+    app.shot().save(ctx.root / "narrow-toolbar.png")
+    app.resize(1440, 1350)
+    app.look(lambda img: preview_in_panel(img, palette, "20.png"), "the restored panel")
+    side = panel(app.last)
     price = app.look(lambda img: len(boxes := inputs(img, area(side))) == 5 and boxes[-1], "price field")
     before = app.digest()
     app.click(center(price))
-    app.look(lambda img: img.boxes(ACCENT, (price[0] - 3, price[1] - 3, price[0] + price[2] + 3,
-                                           price[1] + price[3] + 3), 100, 1), "focus on price")
+    app.look(lambda img: field_focused(img, price), "focus on price")
     app.type("lu")
     check(app.digest() == before and panel(app.shot()), "typing in price moved a card or closed its panel")
     app.key("ctrl+a")
     app.type("0")
-    app.look(lambda img: len(panel_buttons(img, side)) >= 6, "dirty options show Save options")
+    app.look(lambda img: len(panel_buttons(img, side)) >= 7, "dirty options show Save and Discard")
     boxes = publishing_panel_checks(app.last, side)
     app.click(center(boxes[3][0]))  # second fixture tier, after Lock and DA
     app.look(lambda img: len(boxes := publishing_panel_checks(img, side)) >= 4 and boxes[3][1], "tier draft ticked")
-    app.click(center(panel_buttons(app.last, side)[-2]))
+    app.click(center(panel_buttons(app.last, side)[-3]))  # Save, Discard, Delete
     wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
     check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
+    def labelled_price(img):
+        if preview_in_panel(img, palette, "20.png") and len(fields := inputs(img, area(side))) == 5:
+            x, y, w, _ = fields[-1]
+            return img.stems(INK, (x, y - 22, x + w, y)) and img
+
+    app.look(labelled_price, "persistent price label above the populated field").save(ctx.root / "price-label.png")
     # An editor may still own Escape after a checkbox captures its mouse press.
     close = app.look(lambda img: (side := panel(img)) and buttons(img, area(side), 40)[0],
                      "panel Close")
@@ -1291,8 +1343,9 @@ def gated_publish_survives_every_close_route(ctx):
     check((app.fixture / "worker-cleaned").exists(), "worker cleanup not recorded before exit")
     check(not Path(f"/proc/{worker}").exists(), "worker outlived the app")
     sent = [c["uuid"] for c in app.lines("worker-calls.jsonl")]
-    check(len(sent) >= 1 and da(app.row(sent[0]))["state"] == "published_or_scheduled",
-          "durable outcome missing after close")
+    check(len(sent) == 2 and len(set(sent)) == 2 and
+          all(da(app.row(uuid))["state"] == "published_or_scheduled" for uuid in sent),
+          "the Wait route did not finish both targets exactly once")
     # Cancel after current: the gated delivery finishes, later cells are not sent.
     app = ctx.launch("publish", fixture="cancel", settings=settings)
     navigate(app, "Calendar")
@@ -1305,6 +1358,65 @@ def gated_publish_survives_every_close_route(ctx):
     (app.fixture / "worker-1-release").touch()
     check(app.wait_exit(60) == 0, "cancelled close did not exit")
     check(len(app.lines("worker-calls.jsonl")) == 1, "cancel after current still sent later cells")
+
+    # Exercise the Calendar toolbar rather than the close dialog. Keep an unrelated pending
+    # card gripped while the worker is held: the board must refuse to start dragging it.
+    app = ctx.launch("publish", fixture="toolbar-cancel", settings=settings, size=(1440, 1000))
+    navigate(app, "Calendar")
+    press_publish(app)
+    wait_until((app.fixture / "worker-1-started").exists, "the toolbar's gated worker to start")
+    pgid = int((app.fixture / "worker-1-pgid").read_text())
+    sent = app.lines("worker-calls.jsonl")[0]
+    later = next(row for row in app.rows() if da(row)["state"] == "unpublished" and row["uuid"] != sent["uuid"])
+    store = app.digest()
+    img = app.shot()
+    check(not publish_button(img) and len(buttons(img, (0, content(img)[3], img.w, img.h))) == 3,
+          "the held Calendar must disable Publish and Refresh")
+    app.click(center(publish_button(img, enabled=False)))
+    press_footer(app, 0)  # attempt to activate the disabled Refresh control
+    palette = Palette.files(app.fixture.glob("art/*.png"))
+    color = next(rgb for rgb, name in palette.name.items() if name == later["files"][0]["basename"])
+    img, thumb = aim_drag(app, color)
+    status = header_status(img)
+    start = center(thumb)
+    end = (start[0] + 45, start[1] + 5)
+    app.x("mousedown", 1)
+    try:
+        app.look(lambda img: not card_hovered(img, thumb), "the pending card to receive the press")
+        app.x("mousemove", "--window", app.wid, *end)
+        img = app.look(lambda img: header_status(img) != status and img, "the active run to refuse the drag")
+        check(not follows(img, end, color) and not img.boxes(DROP_FILL, board(img), 6, 6),
+              "drag started during the held worker")
+    finally:
+        app.x("mouseup", 1)
+    check(app.digest() == store and len(app.lines("worker-calls.jsonl")) == 1,
+          "Refresh, dragging or duplicate Publish changed the held run")
+
+    def cancel_control(img):
+        action = publish_button(img, enabled=False)
+        return action and next((box for box in buttons(img, publish_area(img))
+                                if abs(box[1] - action[1]) <= 1 and box[0] > action[0]), None)
+
+    cancel = app.look(cancel_control, "Cancel after current in Calendar's toolbar")
+    app.x("mousemove", "--window", app.wid, *center(cancel))
+    app.look(lambda img: img.boxes(HOVER, area(cancel), 100, 20), "the toolbar cancel control hovered")
+    app.x("click", 1)
+    stays(app.alive, "app after toolbar cancellation", 1)
+    check(not (app.fixture / "worker-cleaned").exists(), "cancel ended the current worker before its result")
+    (app.fixture / "worker-1-release").touch()
+    wait_until(lambda: (app.fixture / "worker-cleaned").exists()
+               and not Path(f"/proc/{pgid}").exists(), "the current delivery and worker cleanup")
+    app.look(lambda img: not cancel_control(img), "the completed toolbar cancellation")
+    check(da(app.row(sent["uuid"]))["state"] == "published_or_scheduled", "current delivery was not durable")
+    receipts = list((app.fixture / ".publicator/publish").glob("*/receipt.json"))
+    check(len(receipts) == 1, f"unexpected receipts after cancellation: {receipts}")
+    receipt = json.loads(receipts[0].read_text())
+    check(receipt["applied"] and receipt["terminal"]["type"] == "scheduled"
+          and receipt["terminal"]["uuid"] == sent["uuid"], "the completed delivery's receipt was not applied")
+    check(app.row(later["uuid"]) == later, "toolbar cancellation changed a later delivery")
+    check([call["uuid"] for call in app.lines("worker-calls.jsonl")] == [sent["uuid"]],
+          "toolbar cancellation allowed an extra submit")
+    close_and_wait(app)
 
 
 def on_today(img):
