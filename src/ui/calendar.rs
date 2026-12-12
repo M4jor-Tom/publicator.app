@@ -100,14 +100,15 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .and_then(|uuid| panel_view(state, uuid));
     let strip_look = look(dragging.as_ref(), &Spot::Strip);
     let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip, strip_look));
-    // With no strip, a drag lays the empty drop zone over the months' top, clear of the list's
-    // scrollbar: nothing moves.
-    let zone = (board.strip.is_empty() && dragging.is_some()).then(|| {
-        container(strip_view(state, &board.strip, strip_look)).padding(Padding {
-            right: SCROLLBAR_WIDTH,
-            ..Padding::ZERO
-        })
-    });
+    // The scrollbar overlays the list, so leave a gutter to keep Sunday's cards visible.
+    let gutter = Padding {
+        right: SCROLLBAR_WIDTH,
+        ..Padding::ZERO
+    };
+    let content = container(content).padding(gutter);
+    // With no strip, the empty drop zone overlays the months and leaves the gutter clear.
+    let zone = (board.strip.is_empty() && dragging.is_some())
+        .then(|| container(strip_view(state, &board.strip, strip_look)).padding(gutter));
     let page = row![column![
         super::describe::toolbar(state),
         publish::toolbar(state),
@@ -1311,7 +1312,7 @@ fn paired(window_width: f32, panel_open: bool) -> bool {
     } else {
         (0.0, 88.0)
     };
-    let day = (window_width - 2.0 * PAGE_PADDING - panel) / 7.0;
+    let day = (window_width - 2.0 * PAGE_PADDING - panel - SCROLLBAR_WIDTH) / 7.0;
     (day - 2.0 * DAY_PADDING - CARD_GAP) / 2.0 - 2.0 * CARD_PADDING >= minimum
 }
 
