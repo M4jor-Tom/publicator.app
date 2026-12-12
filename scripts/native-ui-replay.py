@@ -791,6 +791,7 @@ def choose(app, pick_list, index, count):
 def type_into(app, box, text, lines=None):
     """Focus an input, select all, then type (lines joined by Return in an editor)."""
     app.click((box[0] + 8, box[1] + box[3] // 2))
+    app.look(lambda img: field_focused(img, box), "focus on the field before typing")
     app.key("ctrl+a")
     for index, line in enumerate(lines or [text]):
         if index:
@@ -2192,8 +2193,9 @@ def by_name(app):
 def moved(img, palette):
     """The images whose card shows the moved outline along its top edge."""
     edges = img.boxes(MOVED, board(img), 50, 1)
-    return {name for name, box in thumbs(img, palette).items()
-            if any(e[0] <= box[0] and e[0] + e[2] >= box[0] + box[2] and 0 < box[1] - e[1] < 40 for e in edges)}
+    # The rounded stroke may lose an exact-colour pixel or two at the corners.
+    return {name for name, (x, y, w, _) in thumbs(img, palette).items()
+            if any(e[0] <= x + 2 and e[0] + e[2] >= x + w - 2 and 0 < y - e[1] < 40 for e in edges)}
 
 
 def into_view(app, palette, names, what):
