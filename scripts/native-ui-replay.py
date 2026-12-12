@@ -1503,14 +1503,16 @@ def card_hovered(img, thumb):
     return img.boxes(CARD_HOVER, (x, y + h, x + w, y + h + 18), 8, 2)
 
 
-def aim_at_thumb(app, locate, what):
-    """Move first, then confirm the wanted card's hover in the rendered frame before input."""
+def aim_at_thumb(app, locate, what, *, target=None):
+    """Aim at a thumbnail or one of its controls; confirm the target is still there after moving."""
     aimed = None
 
     def ready(img):
         nonlocal aimed
         if box := locate(img):
-            point = center(box)
+            point = center(box) if target is None else target(img, box)
+            if point is None:
+                return None
             if point != aimed:
                 app.x("mousemove", "--window", app.wid, *point)
                 aimed = point
@@ -2714,6 +2716,17 @@ def reads(app, palette, name, lock, what):
     return app.look(steady, what)
 
 
+def click_lock_toggle(app, palette, name, locked):
+    def target(img, thumb):
+        if not loading(img) and (toggle := lock_toggle(img, thumb)) and toggle[1] == locked:
+            return center(toggle[0])
+
+    # A wheel step or preview can shift the badge when the pointer leaves the list gutter.
+    # Recheck the badge under the pointer before sending the single click.
+    aim_at_thumb(app, lambda img: thumbs(img, palette).get(name), f"{name}'s lock toggle", target=target)
+    app.x("click", 1)
+
+
 @story
 def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
     """Queue-1's lock toggle reads unlocked: a click locks it at its date without opening the
@@ -2730,7 +2743,7 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
 
     into_view(app, palette, [q1], "queue-1's card")
     for lock in (True, False):
-        app.click(center(reads(app, palette, q1, not lock, f"queue-1's toggle to read {not lock}")))
+        click_lock_toggle(app, palette, q1, not lock)
         stored(lock, f"queue-1's lock set to {lock} by its toggle")
         reads(app, palette, q1, lock, f"queue-1's toggle to read {lock}")
         check(not panel(app.last), "the toggle opened the panel")
@@ -2738,7 +2751,7 @@ def calendar_card_lock_toggle_mouse_and_keyboard(ctx):
 
     _, side, _ = select_card(app, palette, q1)
     for lock in (True, False):
-        app.click(center(reads(app, palette, q1, not lock, "queue-1's toggle beside the panel")))
+        click_lock_toggle(app, palette, q1, not lock)
         stored(lock, f"queue-1's lock set to {lock} beside the panel")
 
         def agree(img, lock=lock):
