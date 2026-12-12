@@ -450,6 +450,12 @@ struct PublishOptionsDraft {
     error: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Navigation {
+    Tab(Tab),
+    Panel(Option<String>),
+}
+
 struct LocalInstallConsent {
     request_id: u64,
     model: ModelOption,
@@ -467,7 +473,7 @@ pub struct App {
     drafts: HashMap<String, Draft>,
     busy: bool,
     result: Option<String>,
-    pending_navigation: Option<Tab>,
+    pending_navigation: Option<Navigation>,
     pending_close: bool,
     started: Instant,
     load_generation: u64,
@@ -1582,6 +1588,22 @@ impl App {
     }
 
     fn select_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
+        if self.calendar_selected != uuid
+            && let Some(current) = self.calendar_selected.clone()
+            && self.options_need_resolution(Some(&current))
+        {
+            if self.busy {
+                self.result =
+                    Some("Wait for the current operation before leaving this card".into());
+                return Task::none();
+            }
+            self.pending_navigation = Some(Navigation::Panel(uuid));
+            return self.save_options_task(current);
+        }
+        self.show_calendar_card(uuid)
+    }
+
+    fn show_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
         let changed = self.calendar_selected != uuid;
         self.calendar_selected = uuid;
         let thumbnails = calendar::preview_tasks(self);
@@ -2012,12 +2034,12 @@ impl App {
     }
 
     fn continue_after_options(&mut self) -> Task<Message> {
-        if let Some(tab) = self.pending_navigation.take() {
+        if let Some(destination) = self.pending_navigation.take() {
             if self.any_dirty() {
-                self.pending_navigation = Some(tab);
+                self.pending_navigation = Some(destination);
                 return self.save_next_dirty();
             }
-            return self.activate_tab(tab);
+            return self.finish_navigation(destination);
         }
         if self.pending_publish && !self.any_dirty() {
             self.pending_publish = false;
@@ -2268,8 +2290,8 @@ impl App {
             self.pending_publish = false;
             return self.publish_selected_task();
         }
-        if let Some(tab) = self.pending_navigation.take() {
-            return self.activate_tab(tab);
+        if let Some(destination) = self.pending_navigation.take() {
+            return self.finish_navigation(destination);
         }
         if self.pending_close {
             return self.close_now();
@@ -2421,14 +2443,24 @@ impl App {
             return Task::none();
         }
         if self.any_dirty() {
-            self.pending_navigation = Some(tab);
+            self.pending_navigation = Some(Navigation::Tab(tab));
             return self.save_next_dirty();
         }
         if self.publish_options.values().any(|options| options.dirty) {
-            self.pending_navigation = Some(tab);
+            self.pending_navigation = Some(Navigation::Tab(tab));
             return self.save_next_options();
         }
         self.activate_tab(tab)
+    }
+
+    fn finish_navigation(&mut self, destination: Navigation) -> Task<Message> {
+        match destination {
+            Navigation::Tab(tab) => self.activate_tab(tab),
+            // Reload the saved options so reopening the old card cannot use its stale values.
+            Navigation::Panel(uuid) => {
+                Task::batch([self.show_calendar_card(uuid), self.reload_task()])
+            }
+        }
     }
 
     fn activate_tab(&mut self, tab: Tab) -> Task<Message> {
@@ -2718,8 +2750,8 @@ impl App {
         }) {
             return self.save_task(uuid, sent);
         }
-        if let Some(tab) = self.pending_navigation.take() {
-            return self.activate_tab(tab);
+        if let Some(destination) = self.pending_navigation.take() {
+            return self.finish_navigation(destination);
         }
         Task::none()
     }
@@ -4516,6 +4548,64 @@ done
             result: Err("finished".into()),
         });
         assert_eq!(in_flight(&app), 3, "the unshown card never loads");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_a_calendar_panel_flushes_its_options_before_navigation() {
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let id = uuid(1);
+        for (requested, expected) in [
+            (Message::SelectCalendarCard(Some(uuid(2))), Some(uuid(2))),
+            (Message::SelectCalendarCard(None), None),
+            (
+                Message::CalendarKey(Box::new(Message::CalendarEscapeKey)),
+                None,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = drag_app(root.path(), &rows).await;
+            let json = app.application.store().paths().json.clone();
+            let before = std::fs::read(&json).unwrap();
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            let price = |value: &str| Message::OptionPriceChanged {
+                uuid: id.clone(),
+                value: value.into(),
+            };
+            send(&mut app, price("not a price")).await;
+            let messages = send(&mut app, requested.clone()).await;
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::OptionsSaved { result: Err(_), .. }))
+            );
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert_eq!(app.publish_options[&id].price, "not a price");
+            assert!(app.publish_options[&id].error.is_some());
+            assert!(app.pending_navigation.is_none());
+            assert_eq!(std::fs::read(&json).unwrap(), before);
+
+            send(&mut app, price("7.5")).await;
+            let save = app.update(requested);
+            assert_eq!(
+                app.calendar_selected,
+                Some(id.clone()),
+                "wait for durable save"
+            );
+            dispatch(&mut app, save).await;
+            assert_eq!(app.calendar_selected, expected);
+            assert!(!app.publish_options.contains_key(&id));
+            assert_eq!(
+                app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+                7.5
+            );
+            let persisted = app.application.store().read().unwrap();
+            assert_eq!(persisted[0]["apparitions"][0]["priceIfNotFree"], 7.5);
+            assert_eq!(persisted[1], rows[1], "only the old panel's row was edited");
+        }
     }
 
     /// Escape closes the viewer opened from the panel, then the panel; Close closes it too.

@@ -1236,9 +1236,15 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.look(lambda img: field_focused(img, price), "focus on price")
     app.type("lu")
     check(app.digest() == before and panel(app.shot()), "typing in price moved a card or closed its panel")
-    app.key("ctrl+a")
-    app.type("0")
-    app.look(lambda img: len(panel_buttons(img, side)) >= 7, "dirty options show Save and Discard")
+    img = app.look(lambda img: len(panel_buttons(img, side)) >= 7 and img,
+                   "dirty options show Save and Discard")
+    status = header_status(img)
+    app.click(center(panel_buttons(img, side)[0]))
+    app.look(lambda img: header_status(img) != status and preview_in_panel(img, palette, "20.png"),
+             "invalid price to refuse Close and retain the original panel")
+    check(app.digest() == before, "refused Close wrote invalid options")
+    app.last.save(ctx.root / "invalid-price-close.png")
+    type_into(app, price, "0")
     boxes = publishing_panel_checks(app.last, side)
     app.click(center(boxes[3][0]))  # second fixture tier, after Lock and DA
     app.look(lambda img: len(boxes := publishing_panel_checks(img, side)) >= 4 and boxes[3][1], "tier draft ticked")
@@ -1246,11 +1252,16 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     wait_until(lambda: da(app.row(first)).get("tiers") == ["Fixture Premium"], "options saved")
     check(da(app.row(first)).get("priceIfNotFree") == 0, "zero price was not saved")
     def labelled_price(img):
-        if preview_in_panel(img, palette, "20.png") and len(fields := inputs(img, area(side))) == 5:
+        if (preview_in_panel(img, palette, "20.png") and len(fields := inputs(img, area(side))) == 5
+                and len(panel_buttons(img, side)) < 7):
             x, y, w, _ = fields[-1]
             return img.stems(INK, (x, y - 22, x + w, y)) and img
 
     app.look(labelled_price, "persistent price label above the populated field").save(ctx.root / "price-label.png")
+    type_into(app, inputs(app.last, area(side))[-1], "7.5")
+    app.look(lambda img: len(panel_buttons(img, side)) >= 7, "the next price edit to be dirty")
+    select_card(app, palette, "21.png")
+    check(da(app.row(first)).get("priceIfNotFree") == 7.5, "switching cards did not save the price")
     # An editor may still own Escape after a checkbox captures its mouse press.
     close = app.look(lambda img: (side := panel(img)) and buttons(img, area(side), 40)[0],
                      "panel Close")

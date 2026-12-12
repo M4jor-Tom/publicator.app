@@ -434,7 +434,8 @@ Feature: Schedule and publish artwork from Calendar
       And clearing DeviantArt selection, from the panel or toolbar, is refused if it would strand unsaved options; Save options or Discard option edits resolves the draft first
       And before choosing or dropping onto a different profile, the user must save or discard that card's unsaved options so they cannot overwrite the new defaults
       And another operation, an active run or an unresolved attempt on the card locks the options
-      And navigation, close and explicit publish flush drafts first; an invalid draft does not dispatch
+      And switching cards or closing the panel saves that card's options first; a failed save keeps the panel, the draft and its error visible
+      And changing tabs, closing the window and explicitly publishing flush drafts first; an invalid draft does not dispatch
 
   Rule: Only an explicit publish can send to DeviantArt
 
