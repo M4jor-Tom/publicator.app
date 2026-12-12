@@ -813,7 +813,7 @@ async fn pick_previews_load_exactly_the_shown_placeholders_anywhere_in_the_list(
 }
 
 #[tokio::test]
-async fn row_previews_load_the_shown_rows_of_the_active_tab() {
+async fn only_shown_calendar_cards_load_after_navigation() {
     let f = Fixture::new();
     let mut rows = Vec::new();
     let mut digests = Vec::new();
@@ -827,79 +827,18 @@ async fn row_previews_load_the_shown_rows_of_the_active_tab() {
     }
     f.write(json!(rows));
     let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Publish));
+    let task = app.update(Message::Navigate(Tab::Calendar));
     common::ui::settle(&mut app, task).await;
     assert!(thumbs(&f).is_empty(), "nothing is on screen yet");
-    let task = app.update(shown(id(10), true));
+    let task = app.update(shown(format!("calendar:{}", id(10)), true));
     common::ui::settle(&mut app, task).await;
     assert_eq!(thumbs(&f), [digests[9].clone()]);
     assert!(
-        common::ui::run(app.update(shown(id(10), true)))
+        common::ui::run(app.update(shown(format!("calendar:{}", id(10)), true)))
             .await
             .messages
             .is_empty()
     );
-}
-
-#[tokio::test]
-async fn row_preview_loads_for_a_hash_recorded_as_file_sha512sum() {
-    let f = Fixture::new();
-    let image = f.image("1.png", 4, 3);
-    let digest = publicator::images::file_sha512(&image).unwrap();
-    let mut publication = row(1);
-    publication["files"][0] = json!({"basename": "1.png", "fileSha512sum": digest});
-    f.write(json!([publication]));
-    let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Publish));
-    common::ui::settle(&mut app, task).await;
-    let task = app.update(shown(id(1), true));
-    common::ui::settle(&mut app, task).await;
-    assert_eq!(
-        thumbs(&f),
-        [publicator::images::thumb_name(&image, &digest).unwrap()]
-    );
-}
-
-#[tokio::test]
-async fn row_without_recorded_hash_reports_an_error_not_an_unverified_preview() {
-    let f = Fixture::new();
-    f.image("1.png", 4, 3);
-    let mut publication = row(1);
-    publication["files"][0] = json!({"basename": "1.png"});
-    f.write(json!([publication]));
-    let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Publish));
-    common::ui::settle(&mut app, task).await;
-    let effects = common::ui::send(&mut app, shown(id(1), true)).await;
-    assert!(
-        effects.any(|message| matches!(message,
-            Message::RowPreviewFinished { uuid, result: Err(error) }
-                if *uuid == id(1) && error.contains("artwork hash is missing"))),
-        "{:?}",
-        effects.messages
-    );
-    assert!(thumbs(&f).is_empty(), "no preview of unverified bytes");
-}
-
-#[tokio::test]
-async fn rows_sharing_a_basename_each_preview_their_recorded_file() {
-    let f = Fixture::new();
-    let (rows, _, mut expected) = f.namesake_rows();
-    expected.sort();
-    f.write(json!(rows));
-    let (mut app, _) = fixture_app(&f, "http://127.0.0.1:1".into());
-    let task = app.update(Message::Navigate(Tab::Publish));
-    common::ui::settle(&mut app, task).await;
-    for n in [1, 2] {
-        let effects = common::ui::send(&mut app, shown(id(n), true)).await;
-        assert!(
-            effects.any(|message| matches!(message,
-                Message::RowPreviewFinished { uuid, result: Ok(_) } if *uuid == id(n))),
-            "{:?}",
-            effects.messages
-        );
-    }
-    assert_eq!(thumbs(&f), expected);
 }
 
 #[tokio::test]

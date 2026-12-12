@@ -303,14 +303,6 @@ pub(super) fn art_viewer<'a>(path: &Path, description: Option<&'a str>) -> Eleme
     iced::widget::stack![content, Element::new(ViewerKeys)].into()
 }
 
-/// A bordered table cell (Publish).
-pub fn cell(_: &Theme) -> container::Style {
-    container::Style {
-        border: Border::default().width(1).color(color!(0x555555)),
-        ..container::Style::default()
-    }
-}
-
 /// The active generation's label: the only accent-filled box in the Calendar panel.
 pub fn active(_: &Theme) -> container::Style {
     container::Style {

@@ -4,9 +4,7 @@ use publicator::{
     config::Config,
     error::Error,
     scheduling::MoveTarget,
-    workflow::{
-        DateEdit, PlatformOptions, edit_date, listed_in_publish, owed, save_options, select,
-    },
+    workflow::{DateEdit, PlatformOptions, edit_date, owed, save_options, select},
 };
 use serde_json::json;
 
@@ -406,7 +404,6 @@ fn a_platform_is_owed_rows_dated_from_its_start_instant_or_undated() {
             "{publication}"
         );
         assert!(owed(&config, &publication, "pixiv"), "{publication}");
-        assert!(listed_in_publish(&config, &publication));
     }
     let both = Config {
         subscribestar: Some(publicator::config::SubscribeStarConfig {
@@ -419,8 +416,7 @@ fn a_platform_is_owed_rows_dated_from_its_start_instant_or_undated() {
         ..deviantart_from(START)
     };
     assert!(!owed(&both, &planned(1, START - 1), "subscribestar"));
-    assert!(!listed_in_publish(&both, &planned(1, START - 1)));
-    assert!(listed_in_publish(&both, &planned(1, START)));
+    assert!(owed(&both, &planned(1, START), "subscribestar"));
 }
 
 #[test]
