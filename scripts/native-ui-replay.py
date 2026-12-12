@@ -1049,11 +1049,32 @@ def publish_button(img, enabled=True):
     return next((box for color in colors for box in img.boxes(color, region, 95, 20)), None)
 
 
-def publish_label(img):
-    """The ready-count lettering, independent of hover changing the button's fill."""
-    if box := publish_button(img):
-        return bytes(pixel == 255 for pixel in crop(img, box))
-    return None
+# ponytail: match only (1) and (2) in the replay font; use OCR if stories need arbitrary labels.
+# Each integer is one row of a glyph's bright-pixel mask, from top to bottom.
+READY_DIGITS = {
+    1: (28, 44, 12, 12, 12, 12, 12, 12, 12, 12, 12, 63),
+    2: (60, 99, 1, 1, 3, 3, 6, 12, 24, 48, 96, 127),
+}
+
+
+def publish_count_is(img, count):
+    """Read the final parenthesized digit, not the button width or a change in ink."""
+    if not (box := publish_button(img)):
+        return False
+    x, y, w, h = box
+    ink = [[img.px(col, row)[0] >= 160 for col in range(x, x + w)] for row in range(y, y + h)]
+    columns = "".join("#" if any(col) else "." for col in zip(*ink))
+    glyphs = []
+    for match in list(re.finditer(r"#+", columns))[-3:]:
+        start, end = match.span()
+        rows = [sum(on << index for index, on in enumerate(reversed(row[start:end]))) for row in ink]
+        glyphs.append(tuple(row for row in rows if row))
+    suffix = ((1, 3, 2, 2, 6, 4, 4, 4, 4, 6, 2, 2, 3, 1), READY_DIGITS[count],
+              (4, 4, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2, 4, 4))
+    # Allow a few antialiased edge pixels, including when the pointer hovers the button.
+    return len(glyphs) == 3 and all(len(glyph) == len(expected)
+                                  and sum((a ^ b).bit_count() for a, b in zip(glyph, expected)) <= 6
+                                  for glyph, expected in zip(glyphs, suffix))
 
 
 def publish_area(img):
@@ -1193,8 +1214,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     first, second = (f"00000000-0000-4000-8000-{n:012}" for n in (20, 21))
     navigate(app, "Calendar")
     app.park()
-    app.look(publish_button, "Publish ready (2)")
-    two_ready = publish_label(app.last)
+    app.look(lambda img: publish_count_is(img, 2), "displayed Publish ready (2)")
+    app.last.save(ctx.root / "publish-ready-2.png")
     published_card(app, palette, "20.png")
     app.resize(600, 650)
     choices = app.look(lambda img: panel(img) and len(found := toolbar(img)) == 5 and found,
@@ -1237,12 +1258,12 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.look(lambda img: not panel(img), "close options panel")
 
     # The toolbar's saved count is not dispatch authority: disk drift must fail before worker start.
-    app.look(lambda img: "20.png" in thumbs(img, palette) and publish_label(img) == two_ready,
-             "the options reload and the original ready count")
+    app.look(lambda img: "20.png" in thumbs(img, palette) and publish_count_is(img, 2),
+             "the options reload and displayed Publish ready (2)")
     app.edit_rows(lambda saved: deselect(saved, second))
     press_publish(app)
-    app.look(lambda img: (label := publish_label(img)) and label != two_ready,
-             "the toolbar count changes to one after drift reload")
+    app.look(lambda img: publish_count_is(img, 1), "displayed Publish ready (1) after drift reload")
+    app.last.save(ctx.root / "publish-ready-1.png")
     check(not app.lines("worker-calls.jsonl"), "a drifted run reached the worker")
     press_publish(app)
     wait_until(lambda: len(app.lines("worker-calls.jsonl")) == 1 and not publishing(app), "safe failure")
