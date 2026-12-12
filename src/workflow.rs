@@ -84,7 +84,7 @@ fn find_mut<'a>(rows: &'a mut [Value], uuid: &str) -> Result<&'a mut Value> {
     Ok(&mut rows[index])
 }
 
-/// Runs `f` with the uuids that unresolved publish attempts name. The publisher lock, a
+/// Runs `f` with the uuids that this database's unresolved publish attempts name. The publisher lock, a
 /// non-reentrant try-lock, is taken once here and held through `f`, so no batch or
 /// reconciliation starts meanwhile; while one runs, this fails with `Busy`.
 pub(crate) fn with_held<R>(
@@ -96,6 +96,7 @@ pub(crate) fn with_held<R>(
     let held = PublishJournal::new(data_dir)?
         .blocked_attempts_locked(store)?
         .into_iter()
+        .filter(|attempt| attempt.approved.database_path == store.paths().json)
         .map(|attempt| attempt.uuid)
         .collect();
     f(&held)
@@ -515,18 +516,25 @@ pub fn save_options(store: &Store, uuid: &str, options: PlatformOptions) -> Resu
             "price must be a finite nonnegative number".into(),
         ));
     }
-    store.mutate(|rows| {
-        let pub_ = find_mut(rows, uuid)?;
-        let apps = apparitions_mut(pub_)?;
-        let app = apps
-            .iter_mut()
-            .find(|app| app.get("platformName").and_then(Value::as_str) == Some("deviantart"))
-            .ok_or_else(|| Error::InvalidState("undelivered selection required".into()))?;
-        if app.get("state").and_then(Value::as_str) != Some("unpublished") {
-            return Err(Error::InvalidState("undelivered selection required".into()));
+    with_held(store, |held| {
+        if held.contains(uuid) {
+            return Err(Error::ReconciliationRequired(
+                "unresolved publish attempt blocks option edits".into(),
+            ));
         }
-        apply_options(app, options);
-        Ok(())
+        store.mutate(|rows| {
+            let pub_ = find_mut(rows, uuid)?;
+            let apps = apparitions_mut(pub_)?;
+            let app = apps
+                .iter_mut()
+                .find(|app| app.get("platformName").and_then(Value::as_str) == Some("deviantart"))
+                .ok_or_else(|| Error::InvalidState("undelivered selection required".into()))?;
+            if app.get("state").and_then(Value::as_str) != Some("unpublished") {
+                return Err(Error::InvalidState("undelivered selection required".into()));
+            }
+            apply_options(app, options);
+            Ok(())
+        })
     })
 }
 

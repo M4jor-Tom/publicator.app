@@ -768,7 +768,9 @@ impl App {
     fn pending_cell_outcome(&self, cell: PublishCell) -> PublishCellOutcome {
         let uuid = cell.uuid.as_str();
         if let Some(attempt) = self.publish_attempts.iter().find(|attempt| {
-            attempt.uuid == uuid && matches!(&attempt.state, AttemptState::SafeFailed { .. })
+            attempt.database_matches
+                && attempt.uuid == uuid
+                && matches!(&attempt.state, AttemptState::SafeFailed { .. })
         }) {
             let detail = match &attempt.state {
                 AttemptState::SafeFailed { error } => error.clone(),
@@ -1798,7 +1800,7 @@ impl App {
         self.publish_locks = Some(
             attempts
                 .iter()
-                .filter(|attempt| attempt.blocks_retry())
+                .filter(|attempt| attempt.database_matches && attempt.blocks_retry())
                 .map(|attempt| attempt.uuid.clone())
                 .collect(),
         );
@@ -2113,10 +2115,11 @@ impl App {
                     .as_deref()
                     .unwrap_or("Checking unresolved publish attempts"),
             )
-        } else if self
-            .publish_locks
-            .as_ref()
-            .is_some_and(|locks| !locks.is_empty())
+        } else if self.unresolved_publish_attempts().next().is_some()
+            || self
+                .publish_locks
+                .as_ref()
+                .is_some_and(|locks| !locks.is_empty())
         {
             Some("Reconcile unresolved attempts before retrying")
         } else if !self
@@ -2636,18 +2639,6 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let data_dir = application.store().paths().data_dir.clone();
-                    let _lock = crate::publish_journal::publisher_lock(&data_dir)?;
-                    let journal = crate::publish_journal::PublishJournal::new(&data_dir)?;
-                    if journal
-                        .blocked_attempts_locked(application.store())?
-                        .iter()
-                        .any(|attempt| attempt.uuid == save_uuid)
-                    {
-                        return Err(crate::error::Error::ReconciliationRequired(
-                            "unresolved publish attempt blocks option edits".into(),
-                        ));
-                    }
                     application.mutate(Some(&save_uuid), |store| {
                         crate::workflow::save_options(store, &save_uuid, options)
                     })
@@ -5628,16 +5619,18 @@ done
         );
     }
 
-    /// Begins a publish attempt for row `n` that nothing resolves: the store then refuses to
-    /// edit the row.
-    fn hold(app: &App, n: u64) {
+    /// Seeds an unresolved receipt for row `n`, optionally belonging to another database.
+    fn hold(app: &App, n: u64, database: Option<std::path::PathBuf>) -> String {
         use crate::{
             publish_journal::{PublishJournal, pending_approval},
             publish_protocol::{PublishJob, ScheduleParts},
         };
         use chrono::{Datelike, Timelike};
         let store = app.application.store();
-        let (approved, artwork) = pending_approval(store, &uuid(n)).unwrap().unwrap();
+        let (mut approved, artwork) = pending_approval(store, &uuid(n)).unwrap().unwrap();
+        if let Some(database) = database {
+            approved.database_path = database;
+        }
         let at = chrono::DateTime::from_timestamp(approved.schedule_epoch, 0).unwrap();
         let job = PublishJob {
             protocol: 1,
@@ -5662,6 +5655,94 @@ done
         };
         let journal = PublishJournal::new(&store.paths().data_dir).unwrap();
         journal.begin(&job, &approved).unwrap();
+        job.attempt_id
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_foreign_receipt_blocks_publish_but_not_its_local_uuid_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            tags: Some("tags.txt".into()),
+            ..drag_config()
+        };
+        std::fs::write(root.path().join("tags.txt"), "one\n").unwrap();
+        let id = uuid(1);
+        let mut row = art_row(root.path(), 1);
+        row["apparitionTimestampIfDifferentThanSubmission"] = drag_slots()[0][0].into();
+        row["apparitions"] =
+            serde_json::json!([{"platformName": "deviantart", "state": "unpublished"}]);
+        let (mut app, init) = offline_app(root.path(), &[row], config);
+        dispatch(&mut app, init).await;
+        let foreign = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("foreign.json");
+        std::fs::write(&foreign, "[]").unwrap();
+        let attempt_id = hold(&app, 1, Some(foreign));
+        let receipt = root
+            .path()
+            .join(format!(".publicator/publish/{attempt_id}/receipt.json"));
+        let receipt_before = std::fs::read(&receipt).unwrap();
+        send(&mut app, Message::Refresh).await;
+        assert_eq!(app.unresolved_publish_attempts().count(), 1);
+        assert!(!app.publish_attempts()[0].database_matches);
+        assert!(!app.selection_locked(Some(&id)));
+        assert_eq!(app.publish_ready_count(), 1);
+        assert_eq!(
+            app.publish_admission_error(),
+            Some("Reconcile unresolved attempts before retrying")
+        );
+        assert_ne!(
+            app.publish_cell_outcome(&id).unwrap().state,
+            PublishCellState::Unknown
+        );
+        assert!(send(&mut app, Message::PublishSelected).await.is_empty());
+
+        send(
+            &mut app,
+            Message::OptionPriceChanged {
+                uuid: id.clone(),
+                value: "3".into(),
+            },
+        )
+        .await;
+        send(&mut app, Message::SaveOptions(id.clone())).await;
+        assert_eq!(
+            app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+            3.0
+        );
+        send(
+            &mut app,
+            Message::SelectCell {
+                key: format!("{id}:deviantart"),
+                selected: false,
+            },
+        )
+        .await;
+        assert_eq!(app.publish_ready_count(), 0);
+        send(
+            &mut app,
+            Message::SelectColumn {
+                platform: "deviantart",
+                selected: true,
+            },
+        )
+        .await;
+        assert_eq!(app.publish_ready_count(), 1);
+        assert!(app.publish_disabled());
+
+        let store = app.application.store().clone();
+        let before = std::fs::read(&store.paths().json).unwrap();
+        let result = send(
+            &mut app,
+            Message::ReconcileAttempt {
+                attempt_id,
+                outcome: ReconcileOutcome::NotSubmitted,
+            },
+        )
+        .await;
+        assert!(result.iter().any(|message| matches!(message, Message::ReconcileFinished { result: Err(error), .. } if error.contains("different publication database"))));
+        assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+        assert_eq!(std::fs::read(&receipt).unwrap(), receipt_before);
     }
 
     /// The Calendar over a sent card 1 "Sent", card 2 held by an unresolved attempt, an undated
@@ -5688,7 +5769,7 @@ done
         let (mut app, init) = offline_app(root, &rows, config);
         dispatch(&mut app, init).await;
         app.active_tab = Tab::Calendar;
-        hold(&app, 2);
+        hold(&app, 2, None);
         app
     }
 

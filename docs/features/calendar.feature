@@ -457,7 +457,7 @@ Feature: Schedule and publish artwork from Calendar
       Then the toolbar prevents publishing and offers a warning that opens the affected card
       And the panel shows the attempt and any comparison or verification errors, with explicit recovery actions as permitted
       And a missing or foreign card does not hide the warning or attach it to the wrong publication
-      And only the affected card's selections are locked after receipt status is known
+      And only a matching local card's selections and options are locked after receipt status is known; a foreign receipt blocks publishing but does not lock a card with the same UUID
       When the user reconciles, refreshes or restarts
       Then nothing is automatically sent; a verified delivery is locked, and confirming non-submission permits a later explicit retry
 
