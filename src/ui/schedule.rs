@@ -1,7 +1,6 @@
 use super::{App, Message, style};
 use crate::{
     application::Application,
-    error::Result,
     model::{effective_schedule, has_delivery_success},
     scheduling::{is_unscheduled, profiles, timezone},
     workflow::{self, DateEdit},
@@ -17,24 +16,22 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Returns whether a profile change reset the row's unsent DeviantArt options.
-pub fn edit_date(application: &Application, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
-    application.mutate(Some(uuid), |store| {
-        workflow::edit_date(store, uuid, edit, now)
-    })
-}
-
-/// `edit_date` off the UI thread, at the time it runs; the error is its message.
+/// Saves a date off the UI thread. Returns whether it reset unsent DeviantArt options.
 pub(super) async fn edit_off_thread(
     application: Arc<Application>,
     uuid: String,
     edit: DateEdit,
+    dirty_options: bool,
 ) -> std::result::Result<bool, String> {
     let now = super::calendar::now();
-    tokio::task::spawn_blocking(move || edit_date(&application, &uuid, edit, now))
-        .await
-        .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-        .map_err(|error| error.to_string())
+    tokio::task::spawn_blocking(move || {
+        application.mutate(Some(&uuid), |store| {
+            workflow::edit_date_guarded(store, &uuid, edit, now, dirty_options)
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
+    .map_err(|error| error.to_string())
 }
 
 /// The single path for the panel's profile, custom date, lock and unlock saves: any of them
@@ -50,18 +47,20 @@ pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Mes
         DateEdit::Preset(name) => name.clone(),
         _ => String::new(),
     };
+    let dirty_options = app.options_need_resolution(Some(&uuid));
     let application = app.application.clone();
     app.busy = true;
-    Task::perform(edit_off_thread(application, uuid, edit), move |result| {
-        Message::WorkflowFinished {
+    Task::perform(
+        edit_off_thread(application, uuid, edit, dirty_options),
+        move |result| Message::WorkflowFinished {
             message: match result {
                 Ok(true) => format!("Tiers and price now follow {profile}"),
                 Ok(false) => "Saved schedule date".into(),
                 Err(_) => "Could not save the date".into(),
             },
             result: result.map(|_reset| ()),
-        }
-    })
+        },
+    )
 }
 
 pub(super) fn custom_task(app: &mut App, uuid: String) -> Task<Message> {

@@ -272,6 +272,17 @@ pub fn merge_generated_blanks(
 /// Returns whether a profile change, by a move or a preset, reset unsent DeviantArt options.
 /// Unscheduling an unscheduled publication writes nothing.
 pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
+    edit_date_guarded(store, uuid, edit, now, false)
+}
+
+/// Refuse to reset publishing defaults while the editor holds an unsaved options draft.
+pub(crate) fn edit_date_guarded(
+    store: &Store,
+    uuid: &str,
+    edit: DateEdit,
+    now: i64,
+    dirty_options: bool,
+) -> Result<bool> {
     with_held(store, |held| {
         // Every date writer holds the publisher lock, as this does: the row stays unscheduled.
         if edit == DateEdit::Unschedule {
@@ -285,10 +296,16 @@ pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<
             let before = editable(rows, uuid, held)?.get("scheduleProfile").cloned();
             let follows_profile = matches!(edit, DateEdit::Move(_) | DateEdit::Preset(_));
             apply_to_queue(rows, uuid, edit, config, now, held)?;
+            let changed_profile =
+                follows_profile && find_mut(rows, uuid)?.get("scheduleProfile") != before.as_ref();
+            if changed_profile && dirty_options {
+                return Err(Error::InvalidState(
+                    "Save or discard unsaved DeviantArt options before changing profile".into(),
+                ));
+            }
             repack(rows, config, now, held)?;
-            let row = find_mut(rows, uuid)?;
-            if follows_profile && row.get("scheduleProfile") != before.as_ref() {
-                reset_options(row, config)
+            if changed_profile {
+                reset_options(find_mut(rows, uuid)?, config)
             } else {
                 Ok(false)
             }

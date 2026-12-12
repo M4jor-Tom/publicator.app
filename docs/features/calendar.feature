@@ -432,6 +432,7 @@ Feature: Schedule and publish artwork from Calendar
       Then its price, tiers and galleries use the existing draft and save rules
       And the price label and blank-clears guidance stay visible when the field contains a value
       And clearing DeviantArt selection, from the panel or toolbar, is refused if it would strand unsaved options; Save options or Discard option edits resolves the draft first
+      And before choosing or dropping onto a different profile, the user must save or discard that card's unsaved options so they cannot overwrite the new defaults
       And another operation, an active run or an unresolved attempt on the card locks the options
       And navigation, close and explicit publish flush drafts first; an invalid draft does not dispatch
 

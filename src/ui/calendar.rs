@@ -843,10 +843,11 @@ fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task
         thumbnails,
     });
     state.calendar_moved.clear();
+    let dirty_options = state.options_need_resolution(Some(&uuid));
     state.busy = true;
     let application = state.application.clone();
     Task::perform(
-        super::schedule::edit_off_thread(application, uuid, edit),
+        super::schedule::edit_off_thread(application, uuid, edit, dirty_options),
         Message::CalendarMoved,
     )
 }

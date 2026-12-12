@@ -2510,7 +2510,9 @@ impl App {
     }
 
     fn options_locked(&self, uuid: &str) -> bool {
-        self.selection_locked(Some(uuid))
+        // A date save can reset profile defaults. Do not start a draft from its old rows.
+        self.rows_generation != self.load_generation
+            || self.selection_locked(Some(uuid))
             || !self.publication(uuid).is_some_and(|row| {
                 matches!(
                     publish::delivery(self.application.store().config(), row, "deviantart"),
@@ -2610,7 +2612,6 @@ impl App {
         if self.publish_active {
             return self.options_save_error(uuid, "Publishing options are busy".into());
         }
-        self.ensure_publish_options(&uuid);
         let Some(options) = self.publish_options.get(&uuid) else {
             return Task::none();
         };
@@ -4645,16 +4646,17 @@ done
         row
     }
 
-    /// In UTC: `tue`, one place, Basic tier; `thu`, one place, Premium tier and a price.
+    /// In UTC: `tue` and `thu`, one place each, with different DeviantArt defaults.
     fn drag_config() -> Config {
         Config {
             tiers: vec!["Basic".into(), "Premium".into()],
+            galleries: vec!["Source".into(), "Destination".into()],
             schedule: toml::from_str(
                 "timezone = 'UTC'\n\
                  [[profiles]]\nname = 'tue'\nday = 'tuesday'\nhour = 20\nper_slot = 1\n\
-                 default_tiers = ['Basic']\n\
+                 default_tiers = ['Basic']\ndefault_galleries = ['Source']\n\
                  [[profiles]]\nname = 'thu'\nday = 'thursday'\nhour = 18\nper_slot = 1\n\
-                 default_tiers = ['Premium']\ndefault_price = 5",
+                 default_tiers = ['Premium']\ndefault_galleries = ['Destination']\ndefault_price = 5",
             )
             .unwrap(),
             ..Config::default()
@@ -4694,6 +4696,73 @@ done
             at,
             profile: profile.into(),
             index: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_profile_change_requires_resolving_its_own_unsaved_options() {
+        let [tue, thu] = drag_slots();
+        for drag in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut row = drag_row(1, "First", "tue", Some(tue[0]));
+            row["apparitions"][0]["priceIfNotFree"] = 2.5.into();
+            row["apparitions"][0]["galleries"] = serde_json::json!(["Source"]);
+            let mut app = drag_app(root.path(), &[row]).await;
+            let id = uuid(1);
+            let change_profile = |app: &mut App| {
+                if drag {
+                    drop_on(app, 1, free(thu[0], "thu"))
+                } else {
+                    app.update(Message::PresetDate {
+                        uuid: id.clone(),
+                        profile: "thu".into(),
+                    })
+                }
+            };
+            let store = app.application.store().clone();
+            let before = std::fs::read(&store.paths().json).unwrap();
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            send(
+                &mut app,
+                Message::OptionPriceChanged {
+                    uuid: id.clone(),
+                    value: "7.5".into(),
+                },
+            )
+            .await;
+            let blocked = change_profile(&mut app);
+            dispatch(&mut app, blocked).await;
+            assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+            assert!(
+                app.status_message()
+                    .unwrap()
+                    .contains("Save or discard unsaved DeviantArt options")
+            );
+            assert_eq!(app.publish_options[&id].price, "7.5");
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+
+            let resolve = if drag {
+                Message::DiscardOptions(id.clone())
+            } else {
+                Message::SaveOptions(id.clone())
+            };
+            send(&mut app, resolve).await;
+            let moved = change_profile(&mut app);
+            dispatch(&mut app, moved).await;
+            let bytes = std::fs::read(&store.paths().json).unwrap();
+            send(&mut app, Message::SaveOptions(id.clone())).await;
+            assert_eq!(std::fs::read(&store.paths().json).unwrap(), bytes);
+            let row = app.publication(&id).unwrap();
+            assert_eq!(row["scheduleProfile"], "thu");
+            assert_eq!(row["apparitions"][0]["priceIfNotFree"], 5.0);
+            assert_eq!(
+                row["apparitions"][0]["tiers"],
+                serde_json::json!(["Premium"])
+            );
+            assert_eq!(
+                row["apparitions"][0]["galleries"],
+                serde_json::json!(["Destination"])
+            );
         }
     }
 
