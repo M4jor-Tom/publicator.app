@@ -109,7 +109,8 @@ pub fn view(state: &App) -> Element<'_, Message> {
     // With no strip, the empty drop zone overlays the months and leaves the gutter clear.
     let zone = (board.strip.is_empty() && dragging.is_some())
         .then(|| container(strip_view(state, &board.strip, strip_look)).padding(gutter));
-    let page = row![column![
+    let stacked = panel.is_some() && !panel_beside(state);
+    let board_column = column![
         super::describe::toolbar(state),
         publish::toolbar(state),
         iced::widget::rule::horizontal(1).style(|_| iced::widget::rule::Style {
@@ -120,9 +121,20 @@ pub fn view(state: &App) -> Element<'_, Message> {
         }),
         column![].push(strip),
         stack![super::tab_scrollable(super::Tab::Calendar, content)].push(zone)
-    ]]
-    .push(panel)
-    .spacing(PANEL_GAP);
+    ]
+    .width(Length::Fill)
+    // The top pane also contains the toolbar and must leave room for a card below it.
+    .height(if stacked {
+        Length::FillPortion(8)
+    } else {
+        Length::Fill
+    });
+    // Row and Column keep the board and panel in the same child order on resize.
+    let page: Element<'_, Message> = if panel_beside(state) {
+        row![board_column].push(panel).spacing(PANEL_GAP).into()
+    } else {
+        column![board_column].push(panel).spacing(PANEL_GAP).into()
+    };
     super::floating(page, super::schedule::delete_banner(state))
 }
 
@@ -175,6 +187,13 @@ const PAGE_PADDING: f32 = 20.0;
 const DAY_PADDING: f32 = 2.0;
 const CARD_PADDING: f32 = 2.0;
 const CARD_GAP: f32 = 4.0;
+
+fn panel_beside(state: &App) -> bool {
+    // Leave room for one readable thumbnail per day, after padding and the scrollbar.
+    let min_day = 64.0 + 2.0 * (DAY_PADDING + CARD_PADDING);
+    state.window_width
+        >= 2.0 * PAGE_PADDING + PANEL_WIDTH + PANEL_GAP + SCROLLBAR_WIDTH + 7.0 * min_day
+}
 /// The tallest card thumbnail; it is as wide as its card.
 const THUMB_HEIGHT: f32 = 120.0;
 /// An Unscheduled strip card: its thumbnail is at least 88 px wide.
@@ -1339,7 +1358,10 @@ pub(super) fn month_view<'a>(
     };
     let length = days_in_month(month);
     let first_weekday = month.weekday().num_days_from_monday() as usize;
-    let pairs = paired(state.window_width, state.calendar_selected.is_some());
+    let pairs = paired(
+        state.window_width,
+        state.calendar_selected.is_some() && panel_beside(state),
+    );
     // A grid cell is its background and, laid out apart, its content (see the week stack below).
     let background = || container(space()).width(Length::Fill).height(Length::Fill);
     let blank = || -> (Element<'a, Message>, Element<'a, Message>) {
@@ -1860,8 +1882,16 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
                 .id(PANEL_SCROLL)
                 .height(Length::Fill),
         )
-        .width(PANEL_WIDTH)
-        .height(Length::Fill)
+        .width(if panel_beside(state) {
+            Length::Fixed(PANEL_WIDTH)
+        } else {
+            Length::Fill
+        })
+        .height(if panel_beside(state) {
+            Length::Fill
+        } else {
+            Length::FillPortion(5)
+        })
         .style(style::panel)
         .into(),
     )

@@ -70,7 +70,8 @@ Feature: Schedule and publish artwork from Calendar
 
   Scenario: Fit the board to the window
     When Calendar shows the board
-    Then it spans the window width, or the width left of an open panel
+    Then it spans the window width, or the width left of an open panel when there is room for readable day columns
+    And when there is not enough room beside the panel, the panel stacks below the board and both scroll independently
     And a day pairs its cards when each thumbnail can be at least 88 pixels wide, or 64 beside the panel, and otherwise stacks them
     And a slot's places pair or stack by the same rule, a third place starting a new row and a lone last place keeping its half
     And an Unscheduled strip card keeps a fixed width with a thumbnail at least 88 pixels wide
@@ -78,7 +79,7 @@ Feature: Schedule and publish artwork from Calendar
 
   Scenario: Inspect a publication in the panel
     When the user clicks a card, thumbnail included
-    Then a panel opens right of the still scrollable board with the large preview, file name, title, description, date and one status line per badged platform
+    Then a panel opens beside the board, or below it in a narrow window, with the large preview, file name, title, description, date and one status line per badged platform
     And with nothing sent the title and description are fields, with Generate and Save draft, above the date
     And a sent platform whose stored URL is a valid HTTP(S) URL offers Open actual URL for exactly that URL
     And the prompt match is shown, never as exact unless it is
@@ -127,7 +128,7 @@ Feature: Schedule and publish artwork from Calendar
     Then the draft rules apply: a pause in typing saves, at most one save is in flight per draft, the newer revision lands last, changing tab, closing the window and generating save drafts first
     And Enter in Title or Save draft saves at once
     And a failed save keeps the text and says so on the status line, and Retry save lands it
-    And selecting another card or closing the panel keeps the draft with its image
+    And selecting another card or closing the panel saves the draft first; a failed save keeps the panel and draft open
 
   Scenario: A landed save updates the board in place
     Given the panel's title or description was saved
@@ -434,7 +435,7 @@ Feature: Schedule and publish artwork from Calendar
       And clearing DeviantArt selection, from the panel or toolbar, is refused if it would strand unsaved options; Save options or Discard option edits resolves the draft first
       And before choosing or dropping onto a different profile, the user must save or discard that card's unsaved options so they cannot overwrite the new defaults
       And another operation, an active run or an unresolved attempt on the card locks the options
-      And switching cards or closing a panel with unsaved options saves both options and metadata before leaving; a failed save keeps the panel, draft and error visible
+      And switching cards or closing a panel saves both drafts before leaving, even when only one is dirty; a failed save keeps the panel, draft and error visible
       And changing tabs, closing the window and explicitly publishing flush drafts first, including metadata typed while options are saving; an invalid draft does not dispatch
 
   Rule: Only an explicit publish can send to DeviantArt

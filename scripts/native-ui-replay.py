@@ -1218,8 +1218,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     app.last.save(ctx.root / "publish-ready-2.png")
     published_card(app, palette, "20.png")
     app.resize(600, 650)
-    choices = app.look(lambda img: panel(img) and len(found := toolbar(img)) == 5 and found,
-                       "all five AI controls beside the narrow panel")
+    choices = app.look(lambda img: below_board(img) and len(found := toolbar(img)) == 5 and found,
+                       "all five AI controls with the panel below the narrow board")
     check(all(box[2] >= width for box, width in zip(choices, (95, 95, 130, 110, 150))),
           f"a narrow toolbar control is clipped: {choices}")
     for index in (1, 3, 0):  # Local, second model, then restore OpenRouter
@@ -1228,7 +1228,8 @@ def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
         app.look(lambda img: pressed(img, box), "the narrow AI choice to activate")
     app.shot().save(ctx.root / "narrow-toolbar.png")
     app.resize(1440, 1350)
-    app.look(lambda img: preview_in_panel(img, palette, "20.png"), "the restored panel")
+    app.look(lambda img: not below_board(img) and preview_in_panel(img, palette, "20.png"),
+             "the restored wide sidebar")
     side = panel(app.last)
     price = app.look(lambda img: len(boxes := inputs(img, area(side))) == 5 and boxes[-1], "price field")
     before = app.digest()
@@ -1460,26 +1461,34 @@ def on_today(img):
 
 
 def panel(img):
-    """The Calendar's side panel, or None while it is closed."""
+    """The Calendar's publication panel, or None while it is closed."""
     if "panel" not in img.cards:
         _, top, right, bottom = content(img)
-        found = img.boxes(PANEL, (max(0, right - 360), top, right, bottom), 250, 200)
+        if right < 890:
+            found = img.boxes(PANEL, content(img), 250, 140)
+        else:
+            found = img.boxes(PANEL, (right - 360, top, right, bottom), 250, 200)
+            if found and found[0][0] == right - 360:
+                # During resize the stacked layout may still be drawn for a frame.
+                found = img.boxes(PANEL, content(img), 250, 200)
         img.cards["panel"] = found[0] if found else None
     return img.cards["panel"]
 
 
+def below_board(img):
+    return (found := panel(img)) and found[2] > 320
+
+
 def toolbar(img):
-    """The Calendar toolbar's buttons atop the board column, in reading order: the provider and
-    model choices, Generate missing (N), and an install confirmation's while it shows. No other
-    button shows left of the panel, so its top 200 px hold all of them."""
+    """The Calendar toolbar's buttons above the publishing controls, in reading order."""
     region, side = content(img), panel(img)
     action = publish_button(img) or publish_button(img, enabled=False)
     top = action[1] if action else region[1] + 200
-    return buttons(img, (region[0], region[1], side[0] if side else region[2], top))
+    return buttons(img, (region[0], region[1], side[0] if side and not below_board(img) else region[2], top))
 
 
 def board(img):
-    """The Calendar board: the content area below the toolbar and left of the panel, when open.
+    """The Calendar board: below the toolbar, beside or above any open panel.
     A pressed choice's 2 px accent border lies outside its fill: the board starts below it.
     Probes ask for it many times per capture, and finding the panel scans the whole content
     area, so each capture keeps it: probes slower than the app miss a short-lived state."""
@@ -1488,7 +1497,13 @@ def board(img):
         side = panel(img)
         rules = img.boxes(BOARD_RULE, region, 100, 1)
         top = rules[0][1] + 1 if rules else region[1]
-        img.cards["board"] = (region[0], top, side[0] if side else region[2], region[3])
+        right, bottom = region[2:]
+        if side:
+            if below_board(img):
+                bottom = side[1]
+            else:
+                right = side[0]
+        img.cards["board"] = (region[0], top, right, bottom)
     return img.cards["board"]
 
 
@@ -1761,6 +1776,31 @@ def calendar_board_layout_and_badges(ctx):
     img = app.look(lambda img: preview_in_panel(img, palette, BOARD[1]) and paired(img, palette, 64) and img,
                    "the panel's preview, with the day's thumbnails still paired ≥ 64 px beside it")
     img.save(ctx.root / "panel-1440x900.png")
+    app.resize(600, 650)
+
+    def compact_board(img):
+        if not (below_board(img) and preview_in_panel(img, palette, BOARD[1])):
+            return None
+        cells = img.boxes(DAY, board(img), 65, 12) + img.boxes(TODAY, board(img), 65, 12)
+        thumbnails = thumbs(img, palette).values()
+        return (len({x for x, _, _, _ in cells}) >= 7
+                and any(w >= 64 and h >= 38 for _, _, w, h in thumbnails) and img)
+
+    img = app.look(compact_board, "a readable seven-day board and card above the open 600 px panel")
+    img.save(ctx.root / "stacked-panel-600x650.png")
+    side = panel(img)
+    board_before = (img.boxes(DAY, board(img), 65, 12), thumbs(img, palette))
+    app.x("mousemove", "--window", app.wid, *center(side), "click", "--repeat", 4, "--delay", 100, 5)
+    img = app.look(lambda img: below_board(img) and inputs(img, area(side)) and img,
+                   "the stacked panel to scroll to its editing fields")
+    check((img.boxes(DAY, board(img), 65, 12), thumbs(img, palette)) == board_before,
+          "scrolling the stacked panel moved the Calendar board")
+    img.save(ctx.root / "stacked-panel-scrolled-600x650.png")
+    app.x("mousemove", "--window", app.wid, *center(side), "click", "--repeat", 8, "--delay", 100, 4)
+    app.look(lambda img: preview_in_panel(img, palette, BOARD[1]), "return to the top of the panel")
+    app.resize(1440, 900)
+    app.look(lambda img: not below_board(img) and preview_in_panel(img, palette, BOARD[1])
+             and paired(img, palette, 64), "the original side panel and paired cards after resizing back")
     app.park()
     app.key("Escape")
     app.look(lambda img: not panel(img), "Escape to close the panel")
