@@ -450,6 +450,16 @@ struct PublishOptionsDraft {
     error: Option<String>,
 }
 
+impl PublishOptionsDraft {
+    fn validated(&self) -> Result<workflow::PlatformOptions, String> {
+        Ok(workflow::PlatformOptions {
+            price: Some(parse_option_price(&self.price)?),
+            tiers: Some(self.tiers.clone()),
+            galleries: Some(self.galleries.clone()),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Navigation {
     Tab(Tab),
@@ -1804,13 +1814,7 @@ impl App {
 
     fn close_after_status_refresh(&mut self) -> Task<Message> {
         if self.pending_close {
-            if self.any_dirty() {
-                return self.save_next_dirty();
-            }
-            if self.publish_options.values().any(|options| options.dirty) {
-                return self.save_next_options();
-            }
-            return self.close_now();
+            return self.continue_after_drafts();
         }
         Task::none()
     }
@@ -2033,34 +2037,34 @@ impl App {
         Task::none()
     }
 
-    fn continue_after_options(&mut self) -> Task<Message> {
-        if let Some(destination) = self.pending_navigation.take() {
-            if self.any_dirty() {
-                self.pending_navigation = Some(destination);
-                return self.save_next_dirty();
-            }
-            return self.finish_navigation(destination);
-        }
-        if self.pending_publish && !self.any_dirty() {
-            self.pending_publish = false;
-            return self.publish_selected_task();
-        }
-        if self.pending_close && !self.any_dirty() {
-            return self.close_now();
+    fn draft_action_pending(&self) -> bool {
+        self.pending_navigation.is_some() || self.pending_publish || self.pending_close
+    }
+
+    fn continue_after_drafts(&mut self) -> Task<Message> {
+        // Metadata can become dirty while options are saving. Check both draft types again
+        // after each completion before resuming the requested action.
+        if self.busy {
+            return Task::none();
         }
         if self.any_dirty() {
             return self.save_next_dirty();
         }
-        Task::none()
-    }
-
-    fn continue_after_drafts(&mut self) -> Task<Message> {
-        if (self.pending_navigation.is_some() || self.pending_publish || self.pending_close)
-            && self.publish_options.values().any(|options| options.dirty)
+        if self.draft_action_pending() && self.publish_options.values().any(|options| options.dirty)
         {
             return self.save_next_options();
         }
-        self.continue_after_options()
+        if let Some(destination) = self.pending_navigation.take() {
+            return self.finish_navigation(destination);
+        }
+        if self.pending_publish {
+            self.pending_publish = false;
+            return self.publish_selected_task();
+        }
+        if self.pending_close {
+            return self.close_now();
+        }
+        Task::none()
     }
 
     fn on_save_finished(
@@ -2270,7 +2274,11 @@ impl App {
         if let Some(options) = self.publish_options.get_mut(&uuid) {
             match result {
                 Ok(()) => {
+                    let saved = options.validated();
                     self.publish_options.remove(&uuid);
+                    if let Ok(saved) = saved {
+                        self.remember_saved_options(&uuid, saved);
+                    }
                     self.result = Some(format!("Saved publishing options for {uuid}"));
                 }
                 Err(error) => {
@@ -2283,20 +2291,31 @@ impl App {
                 }
             }
         }
+        if self.draft_action_pending() {
+            return self.continue_after_drafts();
+        }
         if self.publish_options.values().any(|options| options.dirty) {
             return self.save_next_options();
         }
-        if self.pending_publish {
-            self.pending_publish = false;
-            return self.publish_selected_task();
-        }
-        if let Some(destination) = self.pending_navigation.take() {
-            return self.finish_navigation(destination);
-        }
-        if self.pending_close {
-            return self.close_now();
-        }
         self.reload_task()
+    }
+
+    // Keep options current even if a subsequent metadata save fails before the reload.
+    fn remember_saved_options(&mut self, uuid: &str, saved: workflow::PlatformOptions) {
+        let pending = self
+            .publications
+            .iter_mut()
+            .flatten()
+            .find(|row| row["uuid"].as_str() == Some(uuid))
+            .and_then(|row| row.get_mut("apparitions")?.as_array_mut())
+            .and_then(|entries| {
+                entries.iter_mut().find(|entry| {
+                    entry["platformName"] == "deviantart" && entry["state"] == "unpublished"
+                })
+            });
+        if let Some(entry) = pending {
+            workflow::apply_options(entry, saved);
+        }
     }
 
     fn on_reconcile_attempt(
@@ -2370,11 +2389,11 @@ impl App {
         if self.any_dirty() {
             self.pending_close = true;
             self.result = Some("Saving drafts before close…".into());
-            return self.save_next_dirty();
+            return self.continue_after_drafts();
         }
         if self.publish_options.values().any(|options| options.dirty) {
             self.pending_close = true;
-            return self.save_next_options();
+            return self.continue_after_drafts();
         }
         self.close_now()
     }
@@ -2653,14 +2672,9 @@ impl App {
         if !options.dirty {
             return Task::none();
         }
-        let price = match parse_option_price(&options.price) {
-            Ok(price) => Some(price),
+        let options = match options.validated() {
+            Ok(options) => options,
             Err(error) => return self.options_save_error(uuid, error),
-        };
-        let options = crate::workflow::PlatformOptions {
-            price,
-            tiers: Some(options.tiers.clone()),
-            galleries: Some(options.galleries.clone()),
         };
         if let Some(error) = self.options_lock_error(&uuid) {
             return self.options_save_error(uuid, error);
@@ -2749,9 +2763,6 @@ impl App {
             (draft.is_dirty() && !draft.is_saving()).then(|| (uuid.clone(), draft.begin_save()))
         }) {
             return self.save_task(uuid, sent);
-        }
-        if let Some(destination) = self.pending_navigation.take() {
-            return self.finish_navigation(destination);
         }
         Task::none()
     }
@@ -4588,7 +4599,22 @@ done
             assert!(app.pending_navigation.is_none());
             assert_eq!(std::fs::read(&json).unwrap(), before);
 
+            // Valid options do not allow leaving a failed metadata save. The committed
+            // options remain visible even though the panel's reload never ran.
+            send(&mut app, price("5")).await;
+            edit(&mut app, &id, Field::Title, &"x".repeat(51));
+            send(&mut app, requested.clone()).await;
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert!(app.status_message().unwrap().starts_with("Save failed"));
+            assert_eq!(app.drafts[&id].title(), "x".repeat(51));
+            assert_eq!(
+                app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+                5.0
+            );
+            assert_eq!(stored(&app, &id).0, "First");
+
             send(&mut app, price("7.5")).await;
+            edit(&mut app, &id, Field::Title, "Revised before leaving");
             let save = app.update(requested);
             assert_eq!(
                 app.calendar_selected,
@@ -4604,6 +4630,7 @@ done
             );
             let persisted = app.application.store().read().unwrap();
             assert_eq!(persisted[0]["apparitions"][0]["priceIfNotFree"], 7.5);
+            assert_eq!(persisted[0]["title"], "Revised before leaving");
             assert_eq!(persisted[1], rows[1], "only the old panel's row was edited");
         }
     }

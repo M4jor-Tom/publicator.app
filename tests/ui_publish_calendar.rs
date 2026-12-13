@@ -761,6 +761,92 @@ async fn publish_flushes_valid_option_edits_before_admission() {
 }
 
 #[tokio::test]
+async fn publish_flushes_metadata_edited_while_options_are_saving() {
+    let f = publishing_fixture();
+    f.write(serde_json::json!([pending_publication(&f, 1)]));
+    let calls = f.path("calls.log");
+    let worker = recording_publisher_worker(&f, &calls);
+    let (mut app, store, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    let uuid = common::id(1);
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "6.25".into(),
+    });
+    let saving_options = app.update(Message::PublishSelected);
+    let _ = app.update(Message::Edited {
+        uuid,
+        field: Field::Title,
+        text: "Revised during options save".into(),
+    });
+    let options = common::ui::run(saving_options).await;
+    let [finished @ Message::OptionsSaved { result: Ok(()), .. }] = &options.messages[..] else {
+        panic!("expected one successful option save: {options:?}");
+    };
+    let metadata = common::ui::run(app.update(finished.clone())).await;
+    let [finished @ Message::SaveFinished { result: Ok(()), .. }] = &metadata.messages[..] else {
+        panic!("metadata must save before dispatch: {metadata:?}");
+    };
+    assert!(
+        !calls.exists(),
+        "options completion must not start the worker"
+    );
+    assert_eq!(
+        store.read().unwrap()[0]["title"],
+        "Revised during options save"
+    );
+    common::ui::send(&mut app, finished.clone()).await;
+    let line = std::fs::read_to_string(calls).unwrap();
+    let job: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(job["title"], "Revised during options save");
+    assert_eq!(job["price"], 6.25);
+}
+
+#[tokio::test]
+async fn close_flushes_late_metadata_even_if_an_option_save_is_already_in_flight() {
+    for (title, valid) in [
+        ("x".repeat(51), false),
+        ("Late edit before exit".into(), true),
+    ] {
+        let (mut app, store, _root) = options_app();
+        let uuid = common::id(9);
+        let original_title = store.read().unwrap()[0]["title"].clone();
+        let _ = app.update(Message::OptionPriceChanged {
+            uuid: uuid.clone(),
+            value: "6.25".into(),
+        });
+        let saving_options = app.update(Message::SaveOptions(uuid.clone()));
+        let _ = app.update(Message::Edited {
+            uuid,
+            field: Field::Title,
+            text: title.clone(),
+        });
+        let close = common::ui::send(&mut app, Message::CloseRequested).await;
+        assert_eq!(close.exits, 0);
+        assert!(close.messages.is_empty());
+        let options = common::ui::run(saving_options).await;
+        let [finished @ Message::OptionsSaved { result: Ok(()), .. }] = &options.messages[..]
+        else {
+            panic!("expected one successful option save: {options:?}");
+        };
+        let metadata = common::ui::run(app.update(finished.clone())).await;
+        assert_eq!(metadata.exits, 0, "option commit cannot exit");
+        let [finished @ Message::SaveFinished { result, .. }] = &metadata.messages[..] else {
+            panic!("close must wait for metadata: {metadata:?}");
+        };
+        assert_eq!(result.is_ok(), valid);
+        let after = common::ui::send(&mut app, finished.clone()).await;
+        assert_eq!(after.exits, usize::from(valid));
+        let row = &store.read().unwrap()[0];
+        assert_eq!(
+            row["title"],
+            if valid { title.into() } else { original_title }
+        );
+        assert_eq!(row["apparitions"][0]["priceIfNotFree"], 6.25);
+    }
+}
+
+#[tokio::test]
 async fn option_edits_flush_before_navigation() {
     let (mut app, store, _root) = options_app();
     let uuid = "00000000-0000-4000-8000-000000000009".to_owned();

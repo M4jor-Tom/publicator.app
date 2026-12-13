@@ -538,7 +538,7 @@ pub fn save_options(store: &Store, uuid: &str, options: PlatformOptions) -> Resu
     })
 }
 
-fn apply_options(app: &mut Value, options: PlatformOptions) {
+pub(crate) fn apply_options(app: &mut Value, options: PlatformOptions) {
     if let Some(price) = options.price {
         if let Some(price) = price {
             app["priceIfNotFree"] = json!(price);
