@@ -109,7 +109,6 @@ pub fn view(state: &App) -> Element<'_, Message> {
     // With no strip, the empty drop zone overlays the months and leaves the gutter clear.
     let zone = (board.strip.is_empty() && dragging.is_some())
         .then(|| container(strip_view(state, &board.strip, strip_look)).padding(gutter));
-    let stacked = panel.is_some() && !panel_beside(state);
     let board_column = column![
         super::describe::toolbar(state),
         publish::toolbar(state),
@@ -121,21 +120,29 @@ pub fn view(state: &App) -> Element<'_, Message> {
         }),
         column![].push(strip),
         stack![super::tab_scrollable(super::Tab::Calendar, content)].push(zone)
-    ]
-    .width(Length::Fill)
+    ];
+    let page = arrange_panes(board_column, panel, panel_beside(state));
+    super::floating(page, super::schedule::delete_banner(state))
+}
+
+/// The board and panel keep their child order in both layouts so resize retains scroll state.
+fn arrange_panes<'a>(
+    board: Column<'a, Message>,
+    panel: Option<Element<'a, Message>>,
+    beside: bool,
+) -> Element<'a, Message> {
     // The top pane also contains the toolbar and must leave room for a card below it.
-    .height(if stacked {
+    let board_height = if panel.is_some() && !beside {
         Length::FillPortion(8)
     } else {
         Length::Fill
-    });
-    // Row and Column keep the board and panel in the same child order on resize.
-    let page: Element<'_, Message> = if panel_beside(state) {
-        row![board_column].push(panel).spacing(PANEL_GAP).into()
-    } else {
-        column![board_column].push(panel).spacing(PANEL_GAP).into()
     };
-    super::floating(page, super::schedule::delete_banner(state))
+    let board = board.width(Length::Fill).height(board_height);
+    if beside {
+        row![board].push(panel).spacing(PANEL_GAP).into()
+    } else {
+        column![board].push(panel).spacing(PANEL_GAP).into()
+    }
 }
 
 /// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
