@@ -1599,16 +1599,23 @@ impl App {
 
     fn select_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
         if self.calendar_selected != uuid
-            && let Some(current) = self.calendar_selected.clone()
-            && self.options_need_resolution(Some(&current))
+            && let Some(current) = self.calendar_selected.as_deref()
         {
-            if self.busy {
-                self.result =
-                    Some("Wait for the current operation before leaving this card".into());
-                return Task::none();
+            let options_dirty = self.options_need_resolution(Some(current));
+            if options_dirty || self.drafts.get(current).is_some_and(Draft::is_dirty) {
+                let metadata_saving = self.drafts.values().any(Draft::is_saving);
+                if self.busy && !metadata_saving {
+                    self.result =
+                        Some("Wait for the current operation before leaving this card".into());
+                    return Task::none();
+                }
+                let current = current.to_owned();
+                self.pending_navigation = Some(Navigation::Panel(uuid));
+                if options_dirty && !self.busy {
+                    return self.save_options_task(current);
+                }
+                return self.continue_after_drafts();
             }
-            self.pending_navigation = Some(Navigation::Panel(uuid));
-            return self.save_options_task(current);
         }
         self.show_calendar_card(uuid)
     }
@@ -2475,10 +2482,7 @@ impl App {
     fn finish_navigation(&mut self, destination: Navigation) -> Task<Message> {
         match destination {
             Navigation::Tab(tab) => self.activate_tab(tab),
-            // Reload the saved options so reopening the old card cannot use its stale values.
-            Navigation::Panel(uuid) => {
-                Task::batch([self.show_calendar_card(uuid), self.reload_task()])
-            }
+            Navigation::Panel(uuid) => self.show_calendar_card(uuid),
         }
     }
 
@@ -4632,6 +4636,55 @@ done
             assert_eq!(persisted[0]["apparitions"][0]["priceIfNotFree"], 7.5);
             assert_eq!(persisted[0]["title"], "Revised before leaving");
             assert_eq!(persisted[1], rows[1], "only the old panel's row was edited");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_a_calendar_panel_flushes_metadata_without_an_options_draft() {
+        let id = uuid(1);
+        for (request, destination) in [
+            (Message::SelectCalendarCard(Some(uuid(2))), Some(uuid(2))),
+            (Message::SelectCalendarCard(None), None),
+            (
+                Message::CalendarKey(Box::new(Message::CalendarEscapeKey)),
+                None,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rows = [calendar_row(1, "a.png"), calendar_row(2, "b.png")];
+            let mut app = loaded_offline_app(root.path(), &rows).await;
+            app.active_tab = Tab::Calendar;
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            let path = app.application.store().paths().json.clone();
+            let before = std::fs::read(&path).unwrap();
+            let invalid = "x".repeat(51);
+            edit(&mut app, &id, Field::Title, &invalid);
+            send(&mut app, request.clone()).await;
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert_eq!(app.drafts[&id].title(), invalid);
+            assert!(
+                app.status_message()
+                    .unwrap()
+                    .contains("title exceeds 50 characters")
+            );
+            assert!(app.pending_navigation.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(app.publish_options.is_empty());
+
+            edit(&mut app, &id, Field::Title, "Saved before leaving");
+            // Escape must also work if the metadata save has already started.
+            let saving = if matches!(request, Message::CalendarKey(_)) {
+                let saving = app.update(Message::SaveDraft(id.clone()));
+                assert!(run_task(app.update(request)).await.is_empty());
+                saving
+            } else {
+                app.update(request)
+            };
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            dispatch(&mut app, saving).await;
+            assert_eq!(stored(&app, &id).0, "Saved before leaving");
+            assert_eq!(app.calendar_selected, destination);
+            assert!(!app.any_dirty());
         }
     }
 
