@@ -4,7 +4,7 @@ DeviantArt does not accept `.webp` publications.
 
 ## What this is
 
-Publicator is a local Rust application for reviewing, scheduling and publishing artwork to DeviantArt. The code repository contains the application; publication data, `publicator.toml`, images, prompt archive and browser profiles live in a separate data directory (usually `../Art`). Run from that directory or pass `--data-dir`. No Art data or profiles belong in this repository.
+Publicator is a local Rust application for reviewing, scheduling and publishing artwork to DeviantArt. The code repository contains the application; publication data, `publicator.toml`, images, prompt archive and browser profiles live in a separate data directory (usually `../Art`). Run from that directory or pass `--data-dir`. The only database is its `publications.json`; alternate paths and database-file symlinks are refused. No Art data or profiles belong in this repository.
 
 Rust owns configuration, validation, publication state, scheduling, metadata providers, publishing intent/recovery, CLI and the native Iced UI. Python is retained only for the Playwright browser worker and explicit DOM prober. The static `.claude/skills/publish-deviantart/SKILL.md` is the browser step/recovery contract, not a Claude CLI dependency.
 

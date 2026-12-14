@@ -31,14 +31,10 @@ enum Command {
     Validate {
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: Option<PathBuf>,
     },
     EchoFirst {
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: Option<PathBuf>,
     },
     GenerateMeta(GenerateMetaArgs),
     VisionModels,
@@ -53,8 +49,6 @@ enum Command {
         uuid: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: Option<PathBuf>,
     },
 }
 #[derive(Args)]
@@ -71,8 +65,6 @@ struct GenerateMetaArgs {
     verbose: bool,
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    #[arg(long)]
-    json: Option<PathBuf>,
 }
 #[derive(Args)]
 struct DaPublishArgs {
@@ -90,8 +82,6 @@ struct DaPublishArgs {
     headless: bool,
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    #[arg(long)]
-    json: Option<PathBuf>,
     #[arg(long, short)]
     verbose: bool,
 }
@@ -114,8 +104,8 @@ impl From<SourceArg> for Source {
     }
 }
 
-fn paths(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<(Paths, Config, Arc<Store>)> {
-    let paths = Paths::resolve(data_dir.as_deref(), json.as_deref())?;
+fn paths(data_dir: Option<PathBuf>) -> Result<(Paths, Config, Arc<Store>)> {
+    let paths = Paths::resolve(data_dir.as_deref())?;
     let config = Config::load(&paths.data_dir)?;
     let store = Arc::new(Store::new(paths.clone(), config.clone())?);
     Ok((paths, config, store))
@@ -154,27 +144,23 @@ fn choose_model(source: Source, requested: Option<&str>) -> Result<ModelOption> 
 }
 async fn run() -> Result<()> {
     match Cli::parse().command {
-        Command::Validate { data_dir, json } => validate(data_dir, json),
-        Command::EchoFirst { data_dir, json } => echo_first(data_dir, json),
+        Command::Validate { data_dir } => validate(data_dir),
+        Command::EchoFirst { data_dir } => echo_first(data_dir),
         Command::GenerateMeta(args) => generate_meta(args).await,
         Command::VisionModels => vision_models().await,
         Command::PromptAudit { data_dir } => prompt_audit(data_dir),
         Command::DaPublish(args) => da_publish(args).await,
-        Command::DeletePublication {
-            uuid,
-            data_dir,
-            json,
-        } => delete_publication(&uuid, data_dir, json),
+        Command::DeletePublication { uuid, data_dir } => delete_publication(&uuid, data_dir),
     }
 }
-fn validate(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
-    let (_, _, store) = paths(data_dir, json)?;
+fn validate(data_dir: Option<PathBuf>) -> Result<()> {
+    let (_, _, store) = paths(data_dir)?;
     store.read()?;
     println!("Valid");
     Ok(())
 }
-fn echo_first(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
-    let (paths, config, store) = paths(data_dir, json)?;
+fn echo_first(data_dir: Option<PathBuf>) -> Result<()> {
+    let (paths, config, store) = paths(data_dir)?;
     let zone = publicator::scheduling::timezone(&config)?;
     let rows = store.read()?;
     let first = first_pending_uuid(&config, &rows)?;
@@ -200,8 +186,8 @@ fn echo_first(data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
-fn delete_publication(uuid: &str, data_dir: Option<PathBuf>, json: Option<PathBuf>) -> Result<()> {
-    let (_, _, store) = paths(data_dir, json)?;
+fn delete_publication(uuid: &str, data_dir: Option<PathBuf>) -> Result<()> {
+    let (_, _, store) = paths(data_dir)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -218,9 +204,8 @@ async fn generate_meta(args: GenerateMetaArgs) -> Result<()> {
         yes,
         verbose,
         data_dir,
-        json,
     } = args;
-    let (paths, _, store) = paths(data_dir, json)?;
+    let (paths, _, store) = paths(data_dir)?;
     let source: Source = source.into();
     let model = choose_model(source, model.as_deref())?;
     if timeout == 0 {
@@ -321,7 +306,7 @@ async fn vision_models() -> Result<()> {
     Ok(())
 }
 fn prompt_audit(data_dir: Option<PathBuf>) -> Result<()> {
-    let (paths, config, _) = paths(data_dir, None)?;
+    let (paths, config, _) = paths(data_dir)?;
     let archive = config
         .prompts
         .as_ref()
@@ -350,10 +335,9 @@ async fn da_publish(args: DaPublishArgs) -> Result<()> {
         url,
         headless,
         data_dir,
-        json,
         verbose,
     } = args;
-    let (paths, _, store) = paths(data_dir, json)?;
+    let (paths, _, store) = paths(data_dir)?;
     let publisher = Publisher::from_env();
     if let Some(attempt) = reconcile_attempt {
         return reconcile(&paths, &store, &attempt, outcome, url);

@@ -44,7 +44,7 @@ impl Fixture {
     }
     pub fn with_config(config: Config) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let paths = Paths::resolve(Some(root.path()), None).unwrap();
+        let paths = Paths::resolve(Some(root.path())).unwrap();
         let store = Store::new(paths, config).unwrap();
         Self { root, store }
     }

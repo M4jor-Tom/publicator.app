@@ -51,7 +51,7 @@ fn client(endpoint: String) -> MetadataClient {
 }
 
 #[tokio::test]
-async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
+async fn marked_batch_uses_configuration_for_the_data_directory_database() {
     let f = Fixture::new();
     f.image("art.png", 4, 4);
     std::fs::write(
@@ -60,8 +60,7 @@ async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
     )
     .unwrap();
     let config = Config::load(f.root.path()).unwrap();
-    let external = tempfile::tempdir().unwrap();
-    let json_path = external.path().join("rows.json");
+    let json_path = f.path("publications.json");
 
     let make_row = |gallery: &str| {
         let mut publication = with_blank_metadata(row(1));
@@ -74,7 +73,7 @@ async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
         publication
     };
 
-    let allowed_paths = Paths::resolve(Some(f.root.path()), Some(&json_path)).unwrap();
+    let allowed_paths = Paths::resolve(Some(f.root.path())).unwrap();
     let allowed_store = Store::new(allowed_paths, config.clone()).unwrap();
     std::fs::write(&json_path, json!([make_row("Allowed")]).to_string()).unwrap();
     let server = Server::start(vec![completion("Allowed title")]);
@@ -92,7 +91,7 @@ async fn marked_batch_uses_configuration_from_data_dir_for_external_json() {
     assert_eq!(server.requests().len(), 1);
 
     std::fs::write(&json_path, json!([make_row("Not allowed")]).to_string()).unwrap();
-    let invalid_paths = Paths::resolve(Some(f.root.path()), Some(&json_path)).unwrap();
+    let invalid_paths = Paths::resolve(Some(f.root.path())).unwrap();
     let invalid_store = Store::new(invalid_paths, config).unwrap();
     let invalid_app =
         Application::new(Arc::new(invalid_store), client("http://127.0.0.1:1".into()));

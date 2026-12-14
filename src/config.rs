@@ -12,45 +12,43 @@ pub struct Paths {
     pub json: PathBuf,
 }
 impl Paths {
-    pub fn resolve(data_dir: Option<&Path>, json: Option<&Path>) -> Result<Self> {
+    pub(crate) const DATABASE_NAME: &str = "publications.json";
+
+    pub fn resolve(data_dir: Option<&Path>) -> Result<Self> {
         let data_dir = match data_dir {
-            Some(p) => p.to_path_buf(),
+            Some(p) if p.is_absolute() => p.to_path_buf(),
+            Some(p) => std::env::current_dir()?.join(p),
             None => std::env::current_dir()?,
         };
-        let data_dir = if data_dir.is_absolute() {
-            data_dir
-        } else {
-            std::env::current_dir()?.join(data_dir)
+        let data_dir = canonical_data_dir(data_dir)?;
+        let paths = Self {
+            json: data_dir.join(Self::DATABASE_NAME),
+            data_dir,
         };
-        let json = json.unwrap_or(Path::new("publications.json"));
-        let json = if json.is_absolute() {
-            json.to_path_buf()
-        } else {
-            data_dir.join(json)
-        };
-        let json = resolve_database_path(json)?;
-        Ok(Self { data_dir, json })
+        paths.check_database_file()?;
+        Ok(paths)
+    }
+
+    pub(crate) fn check_database_file(&self) -> Result<()> {
+        match std::fs::symlink_metadata(&self.json) {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(Error::Config(format!(
+                "{} must be a regular file, not a symlink or special file",
+                self.json.display()
+            ))),
+        }
+    }
+}
+fn canonical_data_dir(path: PathBuf) -> Result<PathBuf> {
+    match std::fs::canonicalize(&path) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn resolve_database_path(json: PathBuf) -> Result<PathBuf> {
-    Ok(match std::fs::canonicalize(&json) {
-        Ok(target) => target,
-        Err(error) => {
-            if std::fs::symlink_metadata(&json).is_ok() {
-                return Err(error.into());
-            }
-            let parent = json.parent().unwrap_or_else(|| Path::new("."));
-            match std::fs::canonicalize(parent) {
-                Ok(parent) => parent.join(json.file_name().ok_or_else(|| {
-                    Error::Config("publication database path has no filename".into())
-                })?),
-                Err(parent_error) if parent_error.kind() == std::io::ErrorKind::NotFound => json,
-                Err(parent_error) => return Err(parent_error.into()),
-            }
-        }
-    })
-}
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub tiers: Vec<String>,

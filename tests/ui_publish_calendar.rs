@@ -79,7 +79,7 @@ async fn publish_checkbox_persists_registered_target_through_ui_task() {
 #[tokio::test]
 async fn publish_dispatch_rejects_a_stale_saved_cell_set_before_worker_start() {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let paths = Paths::resolve(Some(root.path())).unwrap();
     let store = Arc::new(Store::new(paths, Config::default()).unwrap());
     let mut row = serde_json::json!({
         "uuid":"00000000-0000-4000-8000-000000000001",

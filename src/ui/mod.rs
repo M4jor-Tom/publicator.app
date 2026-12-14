@@ -3923,7 +3923,7 @@ done
     /// An App over `rows` and `config` in `root` with its unpolled startup task; providers sit on
     /// a closed port.
     fn offline_app(root: &Path, rows: &[Value], config: Config) -> (App, Task<Message>) {
-        let paths = Paths::resolve(Some(root), None).unwrap();
+        let paths = Paths::resolve(Some(root)).unwrap();
         let store = Arc::new(Store::new(paths, config).unwrap());
         std::fs::write(&store.paths().json, serde_json::to_vec(rows).unwrap()).unwrap();
         let closed = || "http://127.0.0.1:1".to_owned();

@@ -378,12 +378,15 @@ fn publication_validation_retains_extensions_zero_price_and_rejects_bad_url_or_t
 }
 
 #[test]
-fn paths_resolve_relative_json_under_data_dir_and_default_to_cwd() {
+fn paths_use_the_fixed_database_under_data_dir_and_default_to_cwd() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(dir.path()), Some(std::path::Path::new("other.json"))).unwrap();
-    assert_eq!(paths.json, dir.path().join("other.json"));
+    let paths = Paths::resolve(Some(dir.path())).unwrap();
     assert_eq!(
-        Paths::resolve(None, None).unwrap().json,
+        paths.json,
+        dir.path().canonicalize().unwrap().join("publications.json")
+    );
+    assert_eq!(
+        Paths::resolve(None).unwrap().json,
         std::env::current_dir().unwrap().join("publications.json")
     );
 }

@@ -25,6 +25,12 @@ pub struct Store {
 }
 impl Store {
     pub fn new(paths: Paths, config: Config) -> Result<Self> {
+        if paths.json != paths.data_dir.join(Paths::DATABASE_NAME) {
+            return Err(Error::Config(
+                "the database must be publications.json in the data directory".into(),
+            ));
+        }
+        paths.check_database_file()?;
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../assets/publicationsSchema.json"))?;
         let validator =
@@ -62,13 +68,21 @@ impl Store {
     }
 
     fn lock(&self, how: fn(&File) -> std::io::Result<()>) -> Result<Flock> {
+        self.paths.check_database_file()?;
         let file = self.lock_file()?;
         how(&file)?;
         Ok(Flock(file))
     }
 
     fn read_unlocked(&self) -> Result<Publications> {
-        let file = match File::open(&self.paths.json) {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&self.paths.json) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
@@ -87,6 +101,7 @@ impl Store {
         let indent = serde_json::ser::PrettyFormatter::with_indent(b"    ");
         let mut json = serde_json::Serializer::with_formatter(Vec::new(), indent);
         rows.serialize(&mut json)?;
+        self.paths.check_database_file()?;
         write_atomic(&self.paths.json, &json.into_inner())?;
         Ok(output)
     }
@@ -236,7 +251,7 @@ mod commit_tests {
 
     fn store_with_one_row() -> (tempfile::TempDir, Store, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        let paths = Paths::resolve(Some(dir.path())).unwrap();
         let store = Store::new(paths, Config::default()).unwrap();
         push_row(&store, 1).unwrap();
         let before = fs::read(&store.paths.json).unwrap();

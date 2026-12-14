@@ -1435,7 +1435,7 @@ mod tests {
         fs::write(dir.path().join("tags.txt"), "fixture-tag\n").unwrap();
         let (rows, mut config) = calendar_board_fixture(&art);
         config.tags = Some("tags.txt".into());
-        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        let paths = Paths::resolve(Some(dir.path())).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
         let store = Store::new(paths, config).unwrap();
         assert_eq!(store.read().unwrap().len(), 7);
@@ -1462,7 +1462,7 @@ mod tests {
         let art = dir.path().join("art");
         fs::create_dir_all(&art).unwrap();
         let (rows, config) = fixture(&art);
-        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        let paths = Paths::resolve(Some(dir.path())).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
         let store = Store::new(paths, config.clone()).unwrap();
         assert_eq!(store.read().unwrap(), rows);
@@ -1665,11 +1665,7 @@ mod tests {
     fn calendar_fixture_is_schema_valid_and_shares_exact_nearest_unknown_prompts_with_pick() {
         let dir = tempfile::tempdir().unwrap();
         let (rows, config) = calendar_fixture(dir.path());
-        let store = Store::new(
-            Paths::resolve(Some(dir.path()), None).unwrap(),
-            config.clone(),
-        )
-        .unwrap();
+        let store = Store::new(Paths::resolve(Some(dir.path())).unwrap(), config.clone()).unwrap();
         store
             .mutate(|saved| {
                 *saved = rows.clone();
@@ -1768,11 +1764,7 @@ mod tests {
         // main() takes plural options from the fixture settings.
         let settings = FixtureSettings::default();
         (config.tiers, config.galleries) = (settings.tiers, settings.galleries);
-        let store = Store::new(
-            Paths::resolve(Some(dir.path()), None).unwrap(),
-            config.clone(),
-        )
-        .unwrap();
+        let store = Store::new(Paths::resolve(Some(dir.path())).unwrap(), config.clone()).unwrap();
         store
             .mutate(|saved| {
                 *saved = rows.clone();
@@ -2198,7 +2190,7 @@ fn main() -> iced::Result {
     config.tags = Some("tags.txt".into());
     config.tiers = settings.tiers.clone();
     config.galleries = settings.galleries.clone();
-    let paths = Paths::resolve(Some(&dir), None).unwrap();
+    let paths = Paths::resolve(Some(&dir)).unwrap();
     let store = fixture_store(paths, config, &rows, &scenario);
     let ai_timeout = Duration::from_millis(settings.ai_timeout_ms);
     let (endpoint, stop_http, http_thread) = http_fixture(&dir, settings);

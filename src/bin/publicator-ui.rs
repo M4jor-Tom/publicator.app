@@ -14,8 +14,6 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 struct Args {
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    #[arg(long)]
-    json: Option<PathBuf>,
     /// Initial OpenRouter vision model; unsupported names fail before any provider work.
     #[arg(long, value_parser = publicator::metadata::openrouter_model)]
     openrouter_model: Option<ModelOption>,
@@ -29,7 +27,7 @@ fn gui_metadata_endpoints() -> Endpoints {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let paths = Paths::resolve(args.data_dir.as_deref(), args.json.as_deref())?;
+    let paths = Paths::resolve(args.data_dir.as_deref())?;
     let config = Config::load(&paths.data_dir)?;
     let openrouter_key = publicator::config::openrouter_key(&paths.data_dir)?;
     let store = Arc::new(Store::new(paths, config)?);

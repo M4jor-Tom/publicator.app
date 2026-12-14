@@ -41,7 +41,7 @@ fn app_with_timezone(f: &Fixture, timezone: Option<&str>) -> Application {
             .schedule
             .insert("timezone".into(), toml::Value::String(timezone.into()));
     }
-    let paths = publicator::config::Paths::resolve(Some(f.root.path()), None).unwrap();
+    let paths = publicator::config::Paths::resolve(Some(f.root.path())).unwrap();
     common::offline_app(Arc::new(
         publicator::store::Store::new(paths, config).unwrap(),
     ))
@@ -401,7 +401,7 @@ done"#,
             headless,
             ..publicator::config::Config::default()
         };
-        let paths = publicator::config::Paths::resolve(Some(f.root.path()), None).unwrap();
+        let paths = publicator::config::Paths::resolve(Some(f.root.path())).unwrap();
         let app = common::offline_app(Arc::new(
             publicator::store::Store::new(paths, config).unwrap(),
         ))

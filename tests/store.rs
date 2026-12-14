@@ -232,78 +232,42 @@ fn separate_store_instances_merge_fresh_thread_edits_and_keep_lock() {
 }
 
 #[test]
-fn external_json_path_uses_data_directory_allow_lists() {
+fn the_store_refuses_an_alternate_database_path() {
     let f = Fixture::new();
-    let json_path = f.path("elsewhere.json");
-    let paths = Paths::resolve(Some(f.root.path()), Some(&json_path)).unwrap();
-    let config = Config {
-        tiers: vec!["allowed".into()],
-        ..Config::default()
-    };
-    let store = publicator::store::Store::new(paths, config).unwrap();
-    let mut publication = row(1);
-    publication["apparitions"] =
-        json!([{"platformName":"deviantart", "state":"unpublished", "tiers":["allowed"]}]);
-    store
-        .mutate(|rows| {
-            rows.push(publication.clone());
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        store.read().unwrap()[0]["apparitions"][0]["tiers"][0],
-        "allowed"
-    );
-    publication["apparitions"][0]["tiers"] = json!(["forbidden"]);
-    assert!(
-        store
-            .mutate(|rows| {
-                *rows = vec![publication];
-                Ok(())
-            })
-            .is_err()
-    );
+    let mut paths = f.store.paths().clone();
+    paths.json = f.path("elsewhere.json");
+    std::fs::write(&paths.json, b"[]").unwrap();
+    assert!(publicator::store::Store::new(paths, Config::default()).is_err());
+    assert_eq!(std::fs::read(f.path("elsewhere.json")).unwrap(), b"[]");
+    assert!(!f.path("publications.json").exists());
+    assert!(!f.path("elsewhere.json.lock").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn json_symlink_aliases_share_the_target_and_persistent_lock() {
+fn a_database_symlink_is_rejected_at_startup_and_after_store_creation() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
+    let database = &f.store.paths().json;
     let target = f.path("target.json");
-    std::fs::write(&target, serde_json::to_vec(&json!([row(1)])).unwrap()).unwrap();
-    let alias = f.path("alias.json");
-    symlink(&target, &alias).unwrap();
-    let target_store = publicator::store::Store::new(
-        Paths::resolve(Some(f.root.path()), Some(&target)).unwrap(),
-        Config::default(),
-    )
-    .unwrap();
-    let alias_store = publicator::store::Store::new(
-        Paths::resolve(Some(f.root.path()), Some(&alias)).unwrap(),
-        Config::default(),
-    )
-    .unwrap();
-    assert_eq!(target_store.paths().json, alias_store.paths().json);
-    alias_store
-        .mutate(|rows| {
-            rows[0]["future"] = json!(true);
-            Ok(())
-        })
-        .unwrap();
-    assert!(alias.is_symlink());
-    assert_eq!(target_store.read().unwrap()[0]["future"], true);
-    assert!(target.with_extension("json.lock").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn dangling_json_symlink_is_rejected_instead_of_becoming_an_empty_database() {
-    use std::os::unix::fs::symlink;
-    let f = Fixture::new();
-    let alias = f.path("dangling.json");
-    symlink(f.path("missing-target.json"), &alias).unwrap();
-    assert!(Paths::resolve(Some(f.root.path()), Some(&alias)).is_err());
+    if database.exists() {
+        std::fs::remove_file(database).unwrap();
+    }
+    symlink(&target, database).unwrap();
+    for present in [false, true] {
+        if present {
+            std::fs::write(&target, b"[]").unwrap();
+        }
+        assert!(Paths::resolve(Some(f.root.path())).is_err());
+        assert!(f.store.read().is_err());
+        assert!(
+            f.store
+                .mutate::<()>(|_| panic!("symlink must not admit writes"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_link(database).unwrap(), target);
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), b"[]");
 }
 
 #[cfg(target_os = "linux")]
@@ -322,11 +286,7 @@ mod process_lock {
     const HOLD: &str = "PUBLICATOR_STORE_LOCK_HOLD";
 
     fn store_at(path: &Path) -> Store {
-        Store::new(
-            Paths::resolve(path.parent(), Some(path)).unwrap(),
-            Config::default(),
-        )
-        .unwrap()
+        Store::new(Paths::resolve(Some(path)).unwrap(), Config::default()).unwrap()
     }
 
     /// In a child, append row 2 through the Store; with HOLD, park inside the
@@ -359,13 +319,13 @@ mod process_lock {
         Reaped(command.spawn().unwrap())
     }
 
-    /// One persisted row reachable through a symlink alias, plus its lock inode.
+    /// One persisted row reachable through a directory alias, plus its lock inode.
     fn aliased_store() -> (Fixture, PathBuf, PathBuf, u64) {
         let f = Fixture::new();
         f.write(json!([row(1)]));
         f.store.read().unwrap(); // Creates the persistent lock file.
-        let alias = f.path("alias.json");
-        symlink(&f.store.paths().json, &alias).unwrap();
+        let alias = f.path("alias");
+        symlink(f.root.path(), &alias).unwrap();
         let lock = f.store.paths().json.with_extension("json.lock");
         let inode = std::fs::metadata(&lock).unwrap().ino();
         (f, alias, lock, inode)

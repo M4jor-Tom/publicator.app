@@ -16,7 +16,7 @@ fn publish_fixture() -> Fixture {
     item["files"][0]["sha512sum"] = json!(publicator::images::file_sha512(&image).unwrap());
     f.write(json!([item]));
     std::fs::write(f.path("tags.txt"), "one\ntwo\n").unwrap();
-    let paths = publicator::config::Paths::resolve(Some(f.root.path()), None).unwrap();
+    let paths = publicator::config::Paths::resolve(Some(f.root.path())).unwrap();
     let config = publicator::config::Config {
         tags: Some("tags.txt".into()),
         ..publicator::config::Config::default()
@@ -77,14 +77,13 @@ fn fresh_read_refuses_a_pending_target_deviantart_is_not_owed() {
 }
 
 #[test]
-fn snapshot_resolves_tag_file_under_data_dir_for_external_json() {
+fn snapshot_resolves_tag_file_under_the_selected_data_dir() {
     let f = Fixture::new();
     std::fs::create_dir(f.path("sub")).unwrap();
     std::fs::write(f.path("sub/tags.txt"), " first \n\nsecond\n").unwrap();
     std::fs::write(f.path("publicator.toml"), "tags='sub/tags.txt'\n").unwrap();
     let config = publicator::config::Config::load(f.root.path()).unwrap();
-    let external = tempfile::tempdir().unwrap();
-    let json_path = external.path().join("rows.json");
+    let json_path = f.path("publications.json");
     let image = f.image("art.png", 4, 4);
     let mut publication = row(1);
     publication["files"][0]["basename"] = json!("art.png");
@@ -94,7 +93,7 @@ fn snapshot_resolves_tag_file_under_data_dir_for_external_json() {
         "platformName":"deviantart", "state":"unpublished", "tiers":[], "galleries":[]
     }]);
     std::fs::write(&json_path, json!([publication]).to_string()).unwrap();
-    let paths = publicator::config::Paths::resolve(Some(f.root.path()), Some(&json_path)).unwrap();
+    let paths = publicator::config::Paths::resolve(Some(f.root.path())).unwrap();
     let store = publicator::store::Store::new(paths, config).unwrap();
     let (approved, _) = pending_approval(&store, &id(1)).unwrap().unwrap();
     assert_eq!(approved.tags, ["first", "second"]);
@@ -323,25 +322,46 @@ fn recorded_store_success_is_replayed_once_even_with_historical_pending_platform
 }
 
 #[test]
-fn receipt_for_external_database_never_replays_into_another_json_file() {
+fn mismatched_receipt_is_preserved_and_blocks_unsafe_recovery_and_mutations() {
+    use publicator::{
+        error::Error,
+        workflow::{self, Metadata},
+    };
     let f = publish_fixture();
-    let (job, snap) = job_for(&f);
+    let (job, mut snapshot) = job_for(&f);
+    let legacy = f.path("old.json");
+    let original = std::fs::read(&f.store.paths().json).unwrap();
+    std::fs::write(&legacy, &original).unwrap();
+    snapshot.database_path = legacy.clone();
     let journal = PublishJournal::new(f.root.path()).unwrap();
-    journal.begin(&job, &snap).unwrap();
+    journal.begin(&job, &snapshot).unwrap();
     journal.terminal(&scheduled(&job)).unwrap();
-    let other_path = f.path("other.json");
-    let paths = publicator::config::Paths::resolve(Some(f.root.path()), Some(&other_path)).unwrap();
-    let other = publicator::store::Store::new(
-        paths,
-        publicator::config::Config {
-            tags: Some("tags.txt".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(journal.recover(&other).unwrap().blocked.len(), 1);
-    assert!(other.read().unwrap().is_empty());
-    assert!(journal.apply_scheduled(&other, &job.attempt_id).is_err());
+    let receipt_path = f.path(&format!(
+        ".publicator/publish/{}/receipt.json",
+        job.attempt_id
+    ));
+    let receipt = std::fs::read(&receipt_path).unwrap();
+
+    let report = journal.recover(&f.store).unwrap();
+    assert!(report.replayed.is_empty());
+    assert_eq!(report.blocked.len(), 1);
+    assert!(journal.apply_scheduled(&f.store, &job.attempt_id).is_err());
+    assert!(matches!(
+        workflow::delete_publication(&f.store, &job.uuid, 0),
+        Err(Error::ReconciliationRequired(_))
+    ));
+    let metadata = Metadata {
+        title: "Changed title".into(),
+        description: "Changed description".into(),
+    };
+    let admitted = Metadata::of(&f.store.read().unwrap()[0]);
+    assert!(matches!(
+        workflow::save_generated_pair(&f.store, &job.uuid, &admitted, &metadata),
+        Err(Error::ReconciliationRequired(_))
+    ));
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
+    assert_eq!(std::fs::read(&f.store.paths().json).unwrap(), original);
+    assert_eq!(std::fs::read(&legacy).unwrap(), original);
 }
 
 #[test]

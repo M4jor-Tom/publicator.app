@@ -3,7 +3,7 @@ use crate::{
     error::{Error, Result},
     images::{Candidate, file_sha512, published_file_fields},
     model::{RECORDED_SHA512_KEYS, effective_schedule, has_delivery_success, validate_metadata},
-    publish_journal::{PublishJournal, publisher_lock},
+    publish_journal::{PublishJournal, UnresolvedAttempt, publisher_lock},
     scheduling::{
         MoveTarget, is_unscheduled, move_publication, position_of, profiles, repack,
         resolve_wall_clock, to_queue_end, unlock, unschedule,
@@ -84,11 +84,27 @@ fn find_mut<'a>(rows: &'a mut [Value], uuid: &str) -> Result<&'a mut Value> {
     Ok(&mut rows[index])
 }
 
-/// Runs `f` with the uuids that this database's unresolved publish attempts name. The publisher lock, a
-/// non-reentrant try-lock, is taken once here and held through `f`, so no batch or
-/// reconciliation starts meanwhile; while one runs, this fails with `Busy`.
+/// Shared mutations conservatively hold UUIDs named by any unresolved receipt.
 pub(crate) fn with_held<R>(
     store: &Store,
+    f: impl FnOnce(&HashSet<String>) -> Result<R>,
+) -> Result<R> {
+    with_held_where(store, |_| true, f)
+}
+
+/// Only selection and option controls distinguish a mismatched receipt from a local card lock.
+fn with_local_held<R>(store: &Store, f: impl FnOnce(&HashSet<String>) -> Result<R>) -> Result<R> {
+    with_held_where(
+        store,
+        |attempt| attempt.approved.database_path == store.paths().json,
+        f,
+    )
+}
+
+// The non-reentrant publisher lock covers the receipt read and mutation together.
+fn with_held_where<R>(
+    store: &Store,
+    include: impl FnMut(&UnresolvedAttempt) -> bool,
     f: impl FnOnce(&HashSet<String>) -> Result<R>,
 ) -> Result<R> {
     let data_dir = &store.paths().data_dir;
@@ -96,7 +112,7 @@ pub(crate) fn with_held<R>(
     let held = PublishJournal::new(data_dir)?
         .blocked_attempts_locked(store)?
         .into_iter()
-        .filter(|attempt| attempt.approved.database_path == store.paths().json)
+        .filter(include)
         .map(|attempt| attempt.uuid)
         .collect();
     f(&held)
@@ -461,7 +477,7 @@ pub(crate) fn select_guarded(
             "unknown selection platform: {platform}"
         )));
     }
-    with_held(store, |blocked| {
+    with_local_held(store, |blocked| {
         if uuid.is_some_and(|uuid| blocked.contains(uuid)) {
             return Err(Error::ReconciliationRequired(
                 "unresolved publish attempt blocks platform selection".into(),
@@ -585,7 +601,7 @@ pub fn save_options(store: &Store, uuid: &str, options: PlatformOptions) -> Resu
             "price must be a finite nonnegative number".into(),
         ));
     }
-    with_held(store, |held| {
+    with_local_held(store, |held| {
         if held.contains(uuid) {
             return Err(Error::ReconciliationRequired(
                 "unresolved publish attempt blocks option edits".into(),
@@ -670,7 +686,7 @@ mod pick_delete_race_tests {
         // Arbitrary bytes: this race test exercises hashing and locking, never decoding.
         fs::write(&path, b"disposable candidate").unwrap();
         let store = Store::new(
-            Paths::resolve(Some(root.path()), None).unwrap(),
+            Paths::resolve(Some(root.path())).unwrap(),
             Config {
                 publicable: vec!["art".into()],
                 ..Config::default()
