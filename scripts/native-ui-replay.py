@@ -1830,6 +1830,104 @@ def board_loaded(app, palette):
                     "every board card's thumbnail, without a click")
 
 
+# ponytail: read just the seeded receipt's monospace glyphs, not arbitrary text (see READY_DIGITS).
+RECOVERY_GLYPHS = {
+    "0": ((28, 50, 35, 35, 43, 35, 35, 50, 28), (14, 19, 17, 49, 53, 49, 17, 19, 14),
+          (14, 19, 49, 33, 37, 33, 49, 19, 14), (30, 50, 35, 33, 45, 33, 35, 50, 30)),
+    "4": ((4, 12, 20, 20, 36, 68, 127, 4, 4),),
+    "6": ((14, 16, 32, 46, 51, 33, 33, 51, 30),),
+    "8": ((28, 50, 34, 34, 28, 34, 35, 35, 30),),
+    "9": ((30, 51, 33, 33, 51, 29, 1, 2, 28),),
+    "-": ((7,), (15,)),
+}
+
+
+def recovery_identifiers(img, box):
+    """Read the 36 painted characters on each ID line, including the differing suffixes."""
+    x, y, w, h = box
+    ink = [[img.px(col, row)[0] < 190 for col in range(x + 4, x + w - 4)]
+           for row in range(y + 4, y + min(h - 4, 120))]
+    lines = list(re.finditer(r"#+", "".join("#" if any(row) else "." for row in ink)))
+    found = []
+    for line in lines[2:5:2]:  # heading, label, ID, label, UUID
+        band = ink[line.start():line.end()]
+        spans = list(re.finditer(r"#+", "".join("#" if any(col) else "." for col in zip(*band))))
+        if len(spans) != 36:
+            return []
+        chars = []
+        for span in spans:
+            glyph = [sum(on << i for i, on in enumerate(reversed(row[span.start():span.end()])))
+                     for row in band]
+            mask = tuple(row for row in glyph if row)
+            scores = [(sum((a ^ b).bit_count() for a, b in zip(mask, variant)), char)
+                      for char, variants in RECOVERY_GLYPHS.items() for variant in variants
+                      if len(mask) == len(variant)]
+            cost, char = min(scores, default=(99, "?"))
+            chars.append(char if cost <= 12 else "?")
+        found.append("".join(chars))
+    return found
+
+
+def recovery_banner(img):
+    side = panel(img)
+    return side and notice(img, area(side))
+
+
+def reveal_identifier_rows(app, img):
+    side = panel(img)
+    if below_board(img):
+        # At the bottom the stacked panel shows the buttons. Drag its own thumb to expose
+        # the heading and both ID rows without relying on a whole-wheel-step landing point.
+        _, top, _, bottom = area(side)
+        rail = (img.w - 30, top, img.w - 20, bottom)
+        thumb = img.boxes(THUMB, rail, 5, 10)[0]
+        x, y = center(thumb)
+        dy = round(155 * thumb[3] / side[3])
+        app.x("mousemove", "--window", app.wid, x, y, "mousedown", 1)
+        app.x("mousemove", "--window", app.wid, x, y - dy, "mouseup", 1)
+    return app.look(lambda img: (n := recovery_banner(img)) and n[0][1] > panel(img)[1] + 4
+                    and n[0][3] >= 120 and img, "the recovery heading and both ID rows")
+
+
+@story
+def calendar_recovery_identifiers_fit_the_panel(ctx):
+    for w, h in ((1440, 900), (600, 650)):
+        size = f"{w}x{h}"
+        app = ctx.launch("calendar-board", fixture=size, size=(w, h))
+        before = app.json_path.read_bytes()
+        receipt = app.fixture / ".publicator/publish/00000000-0000-4000-8000-000000000906/receipt.json"
+        saved = receipt.read_bytes()
+        job = json.loads(saved)["job"]
+        ids = [job["attempt_id"], job["uuid"]]
+        check([value[-3:] for value in ids] == ["906", "006"], "fixture needs distinct ID endings")
+        navigate(app, "Calendar")
+        warning = app.look(lambda img: buttons(img, publish_area(img), 240), "the recovery warning")[-1]
+        app.click(center(warning))
+        side = app.look(panel, "the publication panel")
+        # Wheel in the padding, not the description editor (which handles its own scrolling).
+        app.x("mousemove", "--window", app.wid, side[0] + 4, center(side)[1],
+              "click", "--repeat", 20, "--delay", 70, 5)
+
+        def controls(img):
+            found = recovery_banner(img)
+            return found and len(found[1]) == 2 and len(inputs(img, area(found[0]))) == 1 and img
+
+        img = app.look(controls, "URL input and both recovery buttons inside the panel")
+        img.save(ctx.root / f"{size}-controls.png")
+        img = reveal_identifier_rows(app, img)
+        img.save(ctx.root / f"{size}-identifiers.png")
+        x, y, width, height = panel(img)
+        check((img.w, img.h) == (w, h) and 20 <= x and x + width <= w - 20
+              and y + height < h, f"panel spills outside {size}: {panel(img)}")
+        check(bool(below_board(img)) == (w == 600) and (w == 600 or width <= 320),
+              f"unexpected panel width for {size}: {width}")
+        observed = recovery_identifiers(img, recovery_banner(img)[0])
+        check(observed == ids, f"{size}: expected both complete identifiers, saw {observed}")
+        check(app.json_path.read_bytes() == before and receipt.read_bytes() == saved
+              and not app.lines("worker-calls.jsonl"), "inspection wrote or sent anything")
+        close_and_wait(app)
+
+
 @story
 def calendar_board_layout_and_badges(ctx):
     """The board spans the window and shows each card's thumbnail and badges unclicked; a day

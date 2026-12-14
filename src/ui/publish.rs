@@ -492,10 +492,11 @@ fn attempt_notice<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a,
 
 fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, Message> {
     let mut panel = column![
-        text(format!(
-            "Unresolved attempt {} — {}",
-            attempt.attempt_id, attempt.uuid
-        )),
+        text("Unresolved attempt"),
+        text("Attempt ID"),
+        recovery_identifier(&attempt.attempt_id),
+        text("Publication UUID"),
+        recovery_identifier(&attempt.uuid),
         text(attempt.reason()),
     ]
     .spacing(4);
@@ -559,6 +560,13 @@ fn attempt_view<'a>(state: &'a App, attempt: &'a AttemptStatus) -> Element<'a, M
     }
     panel = panel.push(actions.wrap().vertical_spacing(4));
     panel.into()
+}
+
+fn recovery_identifier(value: &str) -> iced::widget::Text<'_> {
+    text(value)
+        .size(13)
+        .font(iced::Font::MONOSPACE)
+        .wrapping(text::Wrapping::WordOrGlyph)
 }
 
 fn approved_summary(attempt: &AttemptStatus) -> String {

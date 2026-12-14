@@ -462,7 +462,8 @@ Feature: Schedule and publish artwork from Calendar
     Scenario: Recover without submitting
       Given a publish attempt is unresolved
       Then the toolbar prevents publishing and offers a warning that opens the affected card
-      And the panel shows the attempt and any comparison or verification errors, with explicit recovery actions as permitted
+      And the panel shows the complete, separately labelled attempt ID and publication UUID without widening the panel
+      And it shows any comparison or verification errors, with explicit recovery actions as permitted
       And a missing or foreign card does not hide the warning or attach it to the wrong publication
       And only a matching local card's selections and options are locked after receipt status is known; a foreign receipt blocks publishing but does not lock a card with the same UUID
       When the user reconciles, refreshes or restarts
