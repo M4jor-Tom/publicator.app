@@ -1243,6 +1243,43 @@ def calendar_retry_custom_date_after_resolving_options(ctx):
 
 
 @story
+def calendar_refused_unschedule_preserves_custom_date(ctx):
+    app = ctx.launch("calendar-board", size=(1440, 1500))
+    name = BOARD[-1]  # Holds an unknown-outcome receipt seeded by the fixture.
+    row = by_name(app)[name]
+    uuid = row["uuid"]
+    wanted = datetime.datetime.fromtimestamp(schedule_of(row), KIRITIMATI).replace(hour=13, minute=34)
+    palette = Palette.files(app.fixture.glob("art/board-*.png"))
+    navigate(app, "Calendar")
+    img, side, _ = published_card(app, palette, name)
+    date, time_ = date_inputs(img, side)
+    tomorrow = wanted + datetime.timedelta(days=1)
+    type_into(app, date, tomorrow.strftime("%Y-%m-%d"))
+    type_into(app, time_, tomorrow.strftime("%H:%M"))
+    before = app.digest()
+    img = app.shot()
+    status = header_status(img)
+    app.click(center(panel_buttons(img, side)[3]))  # Unschedule
+    refused = app.look(lambda img: header_status(img) != status and img, "the refused Unschedule")
+    refused.save(ctx.root / "unschedule-refused.png")
+    check(app.digest() == before, "refused Unschedule changed publications.json")
+
+    def confirmation(img):
+        side = panel(img)
+        found = side and notice(img, area(side))
+        return found and len(found[1]) == 2 and found[1][1]
+
+    app.click(center(app.look(confirmation, "Confirm not submitted on the held card")))
+    check(app.digest() == before, "confirming non-submission rewrote the plan")
+    clean = app.look(lambda img: preview_in_panel(img, palette, name) and publish_button(img) and img,
+                     "the reconciled card's settled panel")
+    app.click(center(panel_buttons(clean, panel(clean))[2]))  # Save custom without typing again
+    saved(app, uuid, "the original custom date and time saved", lambda row: schedule_of(row) == int(tomorrow.timestamp()))
+    check(not app.lines("worker-calls.jsonl"), "reconciliation or date saves called the fake worker")
+    close_and_wait(app)
+
+
+@story
 def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     settings = {"worker_outcomes": ["failed", "scheduled", "unknown", "scheduled"]}
     app = ctx.launch("publish", settings=settings, size=(1440, 1350))

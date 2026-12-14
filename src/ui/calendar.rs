@@ -447,6 +447,8 @@ impl Drag {
 /// A move or unschedule sent from the board, until the reload that follows it.
 pub(super) struct Move {
     pub uuid: String,
+    /// The panel input this move supersedes only on success, if still unchanged.
+    date_input: Option<(String, String)>,
     /// The edit unschedules the card rather than moving it.
     pub unschedule: bool,
     /// It was dropped: its reload glides what it placed differently, which otherwise redraws at
@@ -851,14 +853,13 @@ fn drop_card(state: &mut App) -> Task<Message> {
 /// Sends `edit` of `uuid` off the UI thread as the pending move, which its reply and reload
 /// sum up and mark; a `glide` one's reload glides too.
 fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task<Message> {
-    // Like every date save, the move supersedes the card's unsaved panel input.
-    state.custom_dates.remove(&uuid);
     let before = placements(state.publications.as_deref().unwrap_or_default());
     let thumbnails = (state.calendar_previews.iter())
         .filter_map(|(uuid, preview)| Some((uuid.clone(), preview.clone()?.ok()?)))
         .collect();
     state.calendar_move = Some(Move {
         uuid: uuid.clone(),
+        date_input: state.custom_dates.get(&uuid).cloned(),
         unschedule: edit == DateEdit::Unschedule,
         glide,
         dropped: state.load_generation,
@@ -947,6 +948,9 @@ fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
             return Task::none();
         }
     };
+    if let Some(input) = pending.date_input.take() {
+        state.clear_saved_date_input(&pending.uuid, &input);
+    }
     let current = pending.dropped == state.load_generation;
     let reload = state.reload_task();
     if current {

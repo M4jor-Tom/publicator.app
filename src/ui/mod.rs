@@ -1649,10 +1649,8 @@ impl App {
         self.busy = false;
         match result {
             Ok(()) => {
-                if let Some((uuid, input)) = date_input
-                    && self.custom_dates.get(&uuid) == Some(&input)
-                {
-                    self.custom_dates.remove(&uuid);
+                if let Some((uuid, input)) = date_input {
+                    self.clear_saved_date_input(&uuid, &input);
                 }
                 self.result = Some(message);
                 return self.reload_task();
@@ -1660,6 +1658,12 @@ impl App {
             Err(error) => self.result = Some(format!("{message}: {error}")),
         }
         Task::none()
+    }
+
+    fn clear_saved_date_input(&mut self, uuid: &str, input: &(String, String)) {
+        if self.custom_dates.get(uuid) == Some(input) {
+            self.custom_dates.remove(uuid);
+        }
     }
 
     fn update_pick(&mut self, message: Message) -> Task<Message> {
@@ -4931,9 +4935,16 @@ done
                 },
             )
             .await;
+            let typed = ("2031-02-03".into(), "04:05".into());
+            app.custom_dates.insert(id.clone(), typed.clone());
             let blocked = change_profile(&mut app);
             dispatch(&mut app, blocked).await;
             assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+            assert_eq!(
+                app.custom_dates.get(&id),
+                Some(&typed),
+                "refused profile change erased date input (drag={drag})"
+            );
             assert!(
                 app.status_message()
                     .unwrap()
@@ -4950,6 +4961,7 @@ done
             send(&mut app, resolve).await;
             let moved = change_profile(&mut app);
             dispatch(&mut app, moved).await;
+            assert!(!app.custom_dates.contains_key(&id));
             let bytes = std::fs::read(&store.paths().json).unwrap();
             send(&mut app, Message::SaveOptions(id.clone())).await;
             assert_eq!(std::fs::read(&store.paths().json).unwrap(), bytes);
@@ -5375,12 +5387,19 @@ done
         let task = drop_on(&mut app, 2, free(tue[3], "tue"));
         assert!(app.busy);
         assert!(
-            app.custom_dates.is_empty(),
-            "the move discards unsaved panel input"
+            app.custom_dates.contains_key(&uuid(2)),
+            "the move has not saved yet"
         );
         send(&mut app, Message::Refresh).await;
+        assert!(
+            app.custom_dates.is_empty(),
+            "Refresh still clears date input"
+        );
         let refreshed = app.load_generation;
+        let later = ("2032-05-04".into(), "08:09".into());
+        app.custom_dates.insert(uuid(2), later.clone());
         dispatch(&mut app, task).await;
+        assert_eq!(app.custom_dates.get(&uuid(2)), Some(&later));
         assert!(!app.busy && app.calendar_moved.is_empty() && app.calendar_move.is_none());
         assert!(app.calendar_glide.is_none(), "nothing glides");
         assert_eq!(app.load_generation, refreshed + 1, "the reply reloads");

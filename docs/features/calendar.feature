@@ -340,6 +340,8 @@ Feature: Schedule and publish artwork from Calendar
   Scenario: Report a refused unschedule
     When the unschedule operation refuses, like for a card an unresolved publish attempt holds
     Then publications.json is unchanged, nothing glides, no card is marked and the status line reads "Could not unschedule <name>: <reason>"
+    And a refused unschedule or drop leaves the card's entered date and time available for retry
+    And a successful unschedule or drop clears only the input it superseded, not newer edits
 
   Scenario: Show what an unschedule changed
     When an unschedule succeeds and the store reloads
