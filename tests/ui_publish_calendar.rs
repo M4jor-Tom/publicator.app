@@ -284,6 +284,143 @@ async fn clearing_deviantart_requires_resolving_affected_option_edits() {
     );
 }
 
+const DEVIANTART_START: i64 = 1_699_833_600; // 2023-11-13 UTC
+
+async fn dirty_start_date_options() -> (common::Fixture, App) {
+    let f = common::Fixture::with_config(Config {
+        tags: Some("tags.txt".into()),
+        deviantart_inclusion_start: Some(DEVIANTART_START),
+        ..Config::default()
+    });
+    std::fs::write(f.path("tags.txt"), "fake tag\n").unwrap();
+    f.write(serde_json::json!([
+        pending_publication(&f, 1),
+        pending_publication(&f, 2)
+    ]));
+    let worker = recording_publisher_worker(&f, &f.path("calls.log"));
+    let (mut app, _, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    common::ui::send(&mut app, Message::Navigate(Tab::Calendar)).await;
+    common::ui::send(&mut app, Message::SelectCalendarCard(Some(common::id(1)))).await;
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: common::id(1),
+        value: "6.25".into(),
+    });
+    (f, app)
+}
+
+async fn save_custom_before_deviantart_start(app: &mut App) {
+    for message in [
+        Message::CustomDate {
+            uuid: common::id(1),
+            value: "2023-11-12".into(),
+        },
+        Message::CustomTime {
+            uuid: common::id(1),
+            value: "12:00".into(),
+        },
+    ] {
+        let _ = app.update(message);
+    }
+    common::ui::send(app, Message::SaveCustomDate(common::id(1))).await;
+}
+
+#[tokio::test]
+async fn save_custom_refuses_to_hide_dirty_deviantart_options() {
+    let (f, mut app) = dirty_start_date_options().await;
+    let path = &f.store.paths().json;
+    let before = std::fs::read(path).unwrap();
+    save_custom_before_deviantart_start(&mut app).await;
+    assert!(
+        std::fs::read(path).unwrap() == before,
+        "refused date must not write"
+    );
+    assert!(app.status_message().unwrap().contains("Save or discard"));
+
+    common::ui::send(&mut app, Message::SaveOptions(common::id(1))).await;
+    assert_eq!(f.read()[0]["apparitions"][0]["priceIfNotFree"], 6.25);
+    save_custom_before_deviantart_start(&mut app).await;
+    let rows = f.read();
+    assert!(!publicator::workflow::owed(
+        f.store.config(),
+        &rows[0],
+        "deviantart"
+    ));
+    assert_eq!(rows[0]["apparitions"][0]["priceIfNotFree"], 6.25);
+    assert!(!f.path("calls.log").exists());
+}
+
+fn move_before_deviantart_start(f: &common::Fixture) {
+    // Another writer may change eligibility while the panel still has a draft.
+    f.store
+        .mutate(|rows| {
+            rows[0]["apparitionTimestampIfDifferentThanSubmission"] =
+                serde_json::json!(DEVIANTART_START - 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn refuse_non_owed_option_flush(request: Message) {
+    let (f, mut app) = dirty_start_date_options().await;
+    move_before_deviantart_start(&f);
+    let path = &f.store.paths().json;
+    let before = std::fs::read(path).unwrap();
+    let effects = common::ui::send(&mut app, request).await;
+    assert!(
+        std::fs::read(path).unwrap() == before,
+        "non-owed options must not write"
+    );
+    assert!(effects.any(|message| matches!(message,
+        Message::OptionsSaved {result: Err(error), ..} if error.contains("not owed"))));
+    assert_eq!(effects.exits, 0);
+    assert!(!effects.any(|message| matches!(message, Message::PublishFinished(..))));
+    assert!(!f.path("calls.log").exists());
+}
+
+#[tokio::test]
+async fn close_cannot_flush_options_to_a_now_non_owed_target() {
+    refuse_non_owed_option_flush(Message::CloseRequested).await;
+}
+
+#[tokio::test]
+async fn publish_cannot_flush_options_to_a_now_non_owed_target() {
+    refuse_non_owed_option_flush(Message::PublishSelected).await;
+}
+
+#[tokio::test]
+async fn a_now_non_owed_draft_does_not_block_clearing_other_deviantart_selections() {
+    let (f, mut app) = dirty_start_date_options().await;
+    move_before_deviantart_start(&f);
+    let hidden = f.read()[0].clone();
+    common::ui::send(
+        &mut app,
+        Message::SelectColumn {
+            platform: "deviantart",
+            selected: false,
+        },
+    )
+    .await;
+    let rows = f.read();
+    assert_eq!(
+        rows[0], hidden,
+        "bulk clear must leave the non-owed row intact"
+    );
+    assert_eq!(rows[1]["apparitions"], serde_json::json!([]));
+    // Clearing the other row also reloads the pre-start card. Discard remains possible
+    // without re-enabling its options editor, and the next Close writes nothing.
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    common::ui::send(&mut app, Message::DiscardOptions(common::id(1))).await;
+    assert_eq!(
+        common::ui::send(&mut app, Message::CloseRequested)
+            .await
+            .exits,
+        1
+    );
+    assert!(std::fs::read(&f.store.paths().json).unwrap() == before);
+    assert!(!f.path("calls.log").exists());
+}
+
 #[tokio::test]
 async fn confirmed_publication_delete_discards_only_its_option_draft() {
     let (mut app, store, _root) = options_app();

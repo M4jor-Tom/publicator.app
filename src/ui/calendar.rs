@@ -869,7 +869,7 @@ fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task
         thumbnails,
     });
     state.calendar_moved.clear();
-    let dirty_options = state.options_need_resolution(Some(&uuid));
+    let dirty_options = state.dirty_option_ids();
     state.busy = true;
     let application = state.application.clone();
     Task::perform(

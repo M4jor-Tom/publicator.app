@@ -343,7 +343,9 @@ pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, M
     let uuid = publication["uuid"].as_str().unwrap_or_default();
     let config = state.application.store().config();
     let apparitions = listed_apparitions(config, publication);
-    let mut panel = column![].spacing(8);
+    let mut panel = column![]
+        .spacing(8)
+        .push(hidden_options(state, publication, uuid));
     for platform in SELECTION_PLATFORMS {
         let entry = apparitions
             .iter()
@@ -390,6 +392,33 @@ pub(super) fn panel<'a>(state: &'a App, publication: &'a Value) -> Element<'a, M
         panel = panel.push(attempt_notice(state, attempt));
     }
     panel.into()
+}
+
+fn hidden_options<'a>(
+    state: &App,
+    publication: &Value,
+    uuid: &str,
+) -> Option<Element<'a, Message>> {
+    let config = state.application.store().config();
+    if !state.has_dirty_options(uuid)
+        || !matches!(
+            delivery(config, publication, "deviantart"),
+            Delivery::NotOwed
+        )
+    {
+        return None;
+    }
+    Some(
+        column![
+            text("Unsaved DeviantArt options cannot be saved before the platform's start date."),
+            focus::button(
+                "Discard option edits",
+                (!state.option_controls_locked(uuid)).then(|| Message::DiscardOptions(uuid.into()))
+            ),
+        ]
+        .spacing(8)
+        .into(),
+    )
 }
 
 fn selection_controls<'a>(

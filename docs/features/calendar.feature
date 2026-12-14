@@ -434,9 +434,11 @@ Feature: Schedule and publish artwork from Calendar
       And the price label and blank-clears guidance stay visible when the field contains a value
       And clearing DeviantArt selection, from the panel or toolbar, is refused if it would strand unsaved options; Save options or Discard option edits resolves the draft first
       And before choosing or dropping onto a different profile, the user must save or discard that card's unsaved options so they cannot overwrite the new defaults
+      And a date change that would move an owed draft before DeviantArt's start date is refused until the draft is saved or discarded
       And another operation, an active run or an unresolved attempt on the card locks the options
       And switching cards or closing a panel saves both drafts before leaving, even when only one is dirty; a failed save keeps the panel, draft and error visible
       And changing tabs, closing the window and explicitly publishing flush drafts first, including metadata typed while options are saving; an invalid draft does not dispatch
+      And if another writer moved a draft's card before the start date, saving its options is refused; the draft can still be discarded and does not block clearing other cards' selections
 
   Rule: Only an explicit publish can send to DeviantArt
 

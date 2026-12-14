@@ -1365,7 +1365,9 @@ impl App {
             } => self.on_option_gallery_changed(uuid, value, selected),
             Message::SaveOptions(uuid) => self.save_options_task(uuid),
             Message::DiscardOptions(uuid) => {
-                if !self.options_locked(&uuid) && self.publish_options.remove(&uuid).is_some() {
+                if !self.option_controls_locked(&uuid)
+                    && self.publish_options.remove(&uuid).is_some()
+                {
                     self.result = Some("Discarded unsaved DeviantArt options".into());
                 }
                 Task::none()
@@ -1601,7 +1603,7 @@ impl App {
         if self.calendar_selected != uuid
             && let Some(current) = self.calendar_selected.as_deref()
         {
-            let options_dirty = self.options_need_resolution(Some(current));
+            let options_dirty = self.has_dirty_options(current);
             if options_dirty || self.drafts.get(current).is_some_and(Draft::is_dirty) {
                 let metadata_saving = self.drafts.values().any(Draft::is_saving);
                 if self.busy && !metadata_saving {
@@ -2522,18 +2524,20 @@ impl App {
             self.publish_result = Some("Platform selection is locked by an active operation, unavailable publish status, or an unresolved attempt".into());
             return Task::none();
         }
-        if platform == "deviantart" && !selected && self.options_need_resolution(uuid.as_deref()) {
-            self.result =
-                Some("Save or discard unsaved DeviantArt options before clearing selection".into());
-            return Task::none();
-        }
+        let dirty_options = self.dirty_option_ids();
         let application = self.application.clone();
         self.busy = true;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     application.mutate(uuid.as_deref(), |store| {
-                        workflow::select(store, uuid.as_deref(), &platform, selected)
+                        workflow::select_guarded(
+                            store,
+                            uuid.as_deref(),
+                            &platform,
+                            selected,
+                            &dirty_options,
+                        )
                     })
                 })
                 .await
@@ -2541,18 +2545,29 @@ impl App {
                 .map_err(|error| error.to_string())
             },
             |result| Message::WorkflowFinished {
-                message: "Saved platform selection".into(),
+                message: if result.is_ok() {
+                    "Saved platform selection"
+                } else {
+                    "Could not save platform selection"
+                }
+                .into(),
                 result,
             },
         )
     }
 
-    // A clear removes the options editor as well as the selection. Refuse it before writing
-    // if it could remove a draft; a column clear skips rows protected by a receipt.
-    fn options_need_resolution(&self, uuid: Option<&str>) -> bool {
-        self.publish_options.iter().any(|(key, options)| {
-            options.dirty && uuid.map_or_else(|| !self.selection_locked(Some(key)), |id| id == key)
-        })
+    fn has_dirty_options(&self, uuid: &str) -> bool {
+        self.publish_options
+            .get(uuid)
+            .is_some_and(|options| options.dirty)
+    }
+
+    fn dirty_option_ids(&self) -> HashSet<String> {
+        self.publish_options
+            .iter()
+            .filter(|(_, options)| options.dirty)
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
     }
 
     fn selection_locked(&self, uuid: Option<&str>) -> bool {
@@ -2567,10 +2582,13 @@ impl App {
             })
     }
 
+    fn option_controls_locked(&self, uuid: &str) -> bool {
+        // A date save can reset profile defaults. Do not edit a draft from its old rows.
+        self.rows_generation != self.load_generation || self.selection_locked(Some(uuid))
+    }
+
     fn options_locked(&self, uuid: &str) -> bool {
-        // A date save can reset profile defaults. Do not start a draft from its old rows.
-        self.rows_generation != self.load_generation
-            || self.selection_locked(Some(uuid))
+        self.option_controls_locked(uuid)
             || !self.publication(uuid).is_some_and(|row| {
                 matches!(
                     publish::delivery(self.application.store().config(), row, "deviantart"),

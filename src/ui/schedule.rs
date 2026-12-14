@@ -12,6 +12,7 @@ use iced::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,12 +22,12 @@ pub(super) async fn edit_off_thread(
     application: Arc<Application>,
     uuid: String,
     edit: DateEdit,
-    dirty_options: bool,
+    dirty_options: HashSet<String>,
 ) -> std::result::Result<bool, String> {
     let now = super::calendar::now();
     tokio::task::spawn_blocking(move || {
         application.mutate(Some(&uuid), |store| {
-            workflow::edit_date_guarded(store, &uuid, edit, now, dirty_options)
+            workflow::edit_date_guarded(store, &uuid, edit, now, &dirty_options)
         })
     })
     .await
@@ -47,7 +48,7 @@ pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Mes
         DateEdit::Preset(name) => name.clone(),
         _ => String::new(),
     };
-    let dirty_options = app.options_need_resolution(Some(&uuid));
+    let dirty_options = app.dirty_option_ids();
     let application = app.application.clone();
     app.busy = true;
     Task::perform(
