@@ -1207,6 +1207,50 @@ def publish_platform_selection_is_not_submission(ctx):
 
 
 @story
+def calendar_retry_custom_date_after_resolving_options(ctx):
+    app = ctx.launch("publish", settings={"deviantart_start_at_first_date": True}, size=(1440, 1350))
+    row = app.rows()[0]
+    uuid = row["uuid"]
+    earlier = datetime.datetime.fromtimestamp(schedule_of(row), PARIS) - datetime.timedelta(days=1)
+    wanted = earlier.replace(hour=12, minute=34)
+    palette = Palette.files(app.fixture.glob("art/*.png"))
+    navigate(app, "Calendar")
+    img, side, _ = published_card(app, palette, "20.png")
+
+    def entries(img):
+        # Compare the field contents, not hover, borders or the thumbnail's loading layout.
+        fields = date_inputs(img, panel(img))
+        return tuple(crop(img, (x + 3, y + 3, w - 6, h - 6)) for x, y, w, h in fields)
+
+    original = entries(img)
+    date, time_ = date_inputs(img, side)
+    type_into(app, date, wanted.strftime("%Y-%m-%d"))
+    type_into(app, time_, wanted.strftime("%H:%M"))
+    type_into(app, inputs(app.last, area(side))[-1], "6.25")
+    dirty = app.look(lambda img: len(panel_buttons(img, side)) == 7 and img,
+                     "the typed date, time and dirty options")
+    typed = entries(dirty)
+    check(all(a != b for a, b in zip(original, typed, strict=True)), "both date fields must change")
+    status, before = header_status(dirty), app.digest()
+    app.click(center(panel_buttons(dirty, side)[2]))  # Save custom
+    refused = app.look(lambda img: header_status(img) != status and img, "the refused date save")
+    refused.save(ctx.root / "date-refused.png")
+    check(app.digest() == before, "a refused date save wrote publications.json")
+    check(entries(refused) == typed, "a refused date save erased the typed date or time")
+
+    app.click(center(panel_buttons(refused, side)[-3]))  # Save options
+    saved(app, uuid, "price saved", lambda row: da(row).get("priceIfNotFree") == 6.25)
+    clean = app.look(lambda img: (found := preview_in_panel(img, palette, "20.png"))
+                     and len(panel_buttons(img, found[1])) == 5 and img, "the settled panel after saving options")
+    check(entries(clean) == typed, "saving options erased the typed date or time")
+    app.click(center(panel_buttons(clean, panel(clean))[2]))  # retry Save custom without typing again
+    saved(app, uuid, "retained custom date saved", lambda row: schedule_of(row) == int(wanted.timestamp()))
+    check(da(app.row(uuid)).get("priceIfNotFree") == 6.25, "the date retry changed the saved price")
+    check(not app.lines("worker-calls.jsonl"), "retrying a date called the fake worker")
+    close_and_wait(app)
+
+
+@story
 def publish_options_keyboard_drift_failure_retry_and_reconcile(ctx):
     settings = {"worker_outcomes": ["failed", "scheduled", "unknown", "scheduled"]}
     app = ctx.launch("publish", settings=settings, size=(1440, 1350))

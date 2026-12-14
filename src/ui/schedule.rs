@@ -35,15 +35,14 @@ pub(super) async fn edit_off_thread(
     .map_err(|error| error.to_string())
 }
 
-/// The single path for the panel's profile, custom date, lock and unlock saves: any of them
-/// supersedes the row's unsaved custom input. While a save or publish run is under way it
-/// changes nothing and says why. A preset that resets DeviantArt options says so.
+/// A successful panel date save supersedes the custom input present when it started.
+/// While a save or publish run is under way this changes nothing and says why.
 pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Message> {
     if let Some(wait) = super::calendar::moves_blocked(app) {
         app.result = Some(wait.into());
         return Task::none();
     }
-    app.custom_dates.remove(&uuid);
+    let input = app.custom_dates.get(&uuid).cloned();
     let profile = match &edit {
         DateEdit::Preset(name) => name.clone(),
         _ => String::new(),
@@ -52,8 +51,9 @@ pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Mes
     let application = app.application.clone();
     app.busy = true;
     Task::perform(
-        edit_off_thread(application, uuid, edit, dirty_options),
+        edit_off_thread(application, uuid.clone(), edit, dirty_options),
         move |result| Message::WorkflowFinished {
+            date_input: input.map(|input| (uuid, input)),
             message: match result {
                 Ok(true) => format!("Tiers and price now follow {profile}"),
                 Ok(false) => "Saved schedule date".into(),

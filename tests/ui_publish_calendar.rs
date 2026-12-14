@@ -309,7 +309,7 @@ async fn dirty_start_date_options() -> (common::Fixture, App) {
     (f, app)
 }
 
-async fn save_custom_before_deviantart_start(app: &mut App) {
+fn enter_custom_before_deviantart_start(app: &mut App) {
     for message in [
         Message::CustomDate {
             uuid: common::id(1),
@@ -322,7 +322,6 @@ async fn save_custom_before_deviantart_start(app: &mut App) {
     ] {
         let _ = app.update(message);
     }
-    common::ui::send(app, Message::SaveCustomDate(common::id(1))).await;
 }
 
 #[tokio::test]
@@ -330,7 +329,9 @@ async fn save_custom_refuses_to_hide_dirty_deviantart_options() {
     let (f, mut app) = dirty_start_date_options().await;
     let path = &f.store.paths().json;
     let before = std::fs::read(path).unwrap();
-    save_custom_before_deviantart_start(&mut app).await;
+    enter_custom_before_deviantart_start(&mut app);
+    let save = Message::SaveCustomDate(common::id(1));
+    common::ui::send(&mut app, save.clone()).await;
     assert!(
         std::fs::read(path).unwrap() == before,
         "refused date must not write"
@@ -339,8 +340,13 @@ async fn save_custom_refuses_to_hide_dirty_deviantart_options() {
 
     common::ui::send(&mut app, Message::SaveOptions(common::id(1))).await;
     assert_eq!(f.read()[0]["apparitions"][0]["priceIfNotFree"], 6.25);
-    save_custom_before_deviantart_start(&mut app).await;
+    // Retry the same click without re-entering either field.
+    common::ui::send(&mut app, save).await;
     let rows = f.read();
+    assert_eq!(
+        rows[0]["apparitionTimestampIfDifferentThanSubmission"],
+        common::epoch("2023-11-12T11:00:00Z")
+    );
     assert!(!publicator::workflow::owed(
         f.store.config(),
         &rows[0],

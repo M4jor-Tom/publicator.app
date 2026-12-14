@@ -201,6 +201,7 @@ pub(super) fn delete_task(app: &mut App) -> Task<Message> {
             .map_err(|error| error.to_string())
         },
         |result| Message::WorkflowFinished {
+            date_input: None,
             message: "Deleted candidate".into(),
             result,
         },

@@ -51,6 +51,7 @@ struct FixtureSettings {
     ai_timeout_ms: u64,
     worker_outcomes: Vec<String>,
     worker_gate: bool,
+    deviantart_start_at_first_date: bool,
     tiers: Vec<String>,
     galleries: Vec<String>,
 }
@@ -70,6 +71,7 @@ impl Default for FixtureSettings {
             ai_timeout_ms: 3000,
             worker_outcomes: vec!["failed".into(), "scheduled".into(), "unknown".into()],
             worker_gate: false,
+            deviantart_start_at_first_date: false,
             tiers: vec!["Fixture Basic".into(), "Fixture Premium".into()],
             galleries: vec!["Fixture Gallery A".into(), "Fixture Gallery B".into()],
         }
@@ -2187,6 +2189,10 @@ fn main() -> iced::Result {
     let settings = load_fixture_settings(&dir);
     fs::write(dir.join("tags.txt"), "fixture-tag\n").unwrap();
     let (rows, mut config) = scenario_fixture(&scenario, &dir, &art);
+    if settings.deviantart_start_at_first_date {
+        config.deviantart_inclusion_start =
+            rows.first().and_then(publicator::model::effective_schedule);
+    }
     config.tags = Some("tags.txt".into());
     config.tiers = settings.tiers.clone();
     config.galleries = settings.galleries.clone();

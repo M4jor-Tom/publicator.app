@@ -294,6 +294,7 @@ pub enum Message {
     WorkflowFinished {
         message: String,
         result: Result<(), String>,
+        date_input: Option<(String, (String, String))>,
     },
     CustomDate {
         uuid: String,
@@ -1643,10 +1644,16 @@ impl App {
         &mut self,
         message: String,
         result: Result<(), String>,
+        date_input: Option<(String, (String, String))>,
     ) -> Task<Message> {
         self.busy = false;
         match result {
             Ok(()) => {
+                if let Some((uuid, input)) = date_input
+                    && self.custom_dates.get(&uuid) == Some(&input)
+                {
+                    self.custom_dates.remove(&uuid);
+                }
                 self.result = Some(message);
                 return self.reload_task();
             }
@@ -1678,9 +1685,11 @@ impl App {
             }
             Message::ConfirmDelete => return pick::delete_task(self),
             Message::CancelDelete => self.pending_delete = None,
-            Message::WorkflowFinished { message, result } => {
-                return self.on_workflow_finished(message, result);
-            }
+            Message::WorkflowFinished {
+                message,
+                result,
+                date_input,
+            } => return self.on_workflow_finished(message, result, date_input),
             _ => unreachable!("message routed to pick handler"),
         }
         Task::none()
@@ -1746,7 +1755,7 @@ impl App {
                     self.custom_dates.remove(&uuid);
                     self.publish_options.remove(&uuid);
                 }
-                return self.on_workflow_finished("Deleted publication".into(), result);
+                return self.on_workflow_finished("Deleted publication".into(), result, None);
             }
             _ => unreachable!("message routed to publication delete handler"),
         }
@@ -2552,6 +2561,7 @@ impl App {
                 }
                 .into(),
                 result,
+                date_input: None,
             },
         )
     }
@@ -4320,9 +4330,12 @@ done
         }
     }
 
-    #[test]
-    fn calendar_panel_date_input_ends_at_a_date_save_or_refresh() {
-        let (mut app, root) = app();
+    #[tokio::test]
+    async fn calendar_panel_date_input_ends_at_a_successful_save_or_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let row = art_row(root.path(), 1);
+        let (mut app, init) = offline_app(root.path(), &[row], Config::default());
+        dispatch(&mut app, init).await;
         let [first, second] = [1, 2].map(uuid);
         for id in [&first, &second] {
             let _ = app.update(Message::CustomDate {
@@ -4330,10 +4343,19 @@ done
                 value: "2027-01-01".into(),
             });
         }
-        let _preset = app.update(Message::PresetDate {
+        let preset = Message::PresetDate {
             uuid: first.clone(),
             profile: "default".into(),
+        };
+        let saving = app.update(preset.clone());
+        assert!(app.custom_dates.contains_key(&first));
+        let _ = app.update(Message::CustomTime {
+            uuid: first.clone(),
+            value: "04:05".into(),
         });
+        dispatch(&mut app, saving).await;
+        assert_eq!(app.custom_dates[&first].1, "04:05", "keep newer input");
+        send(&mut app, preset).await;
         assert!(!app.custom_dates.contains_key(&first));
         assert!(app.custom_dates.contains_key(&second));
 

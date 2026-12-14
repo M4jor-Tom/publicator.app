@@ -104,6 +104,7 @@ Feature: Schedule and publish artwork from Calendar
     Then nothing is written and the status line says "Wait for the current save to finish before moving a card", "Wait for generation to finish before moving a card" or "Publishing is active; move cards after it finishes"
     When the save itself is refused, like Lock on a publication without a planned date
     Then the store is unchanged, Profile and Lock show the stored state, and the status line reads "Could not save the date: <reason>"
+    And any entered date and time stay available for retry until a panel date save succeeds
 
   Scenario: Delete a publication from the panel
     Given the panel of a publication with nothing sent
