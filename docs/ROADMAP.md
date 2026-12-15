@@ -14,14 +14,13 @@ Open work only; remove an item when it lands. The completed Rust/Iced migration 
 - Browser profile: read `[browser].binary`/`profile` from `publicator.local.toml`, resolve the Firefox profile from `profiles.ini`, detect a locked profile, and publish from a private copy.
 - Browser flow: the SubscribeStar worker (driver, Nix packages, account timezone, offline DOM fixture, publishing skill) and a `docs/features/subscribestar-publish.feature`.
 - Publishing: generalize `publishing.rs`, `publish_journal.rs`, `publish_protocol.rs`, receipts and the worker beyond DeviantArt; require every `[schedule]` profile in `profile_tiers` at send time; use `[subscribestar].tags`/`tiers`.
-- Surfaces: a CLI `--platform` (or app) and Publish-tab actions for SubscribeStar.
+- Surfaces: a CLI `--platform` (or app) and Calendar publishing actions for SubscribeStar.
 - Data: SubscribeStar apparitions in `publications.json`/`assets/publicationsSchema.json` (tiers are still DeviantArt-only).
 
 ## Native UI
 
 - Calendar: `calendar::view` lays out the whole board, every month through the last publication's, on every message, so each keystroke in the panel's fields re-lays out hundreds of months when a date lies decades ahead and typing lags. Build only the months near the viewport, or cache the board between messages that do not change rows.
 
-- Publish row previews (`row_previews` in `src/ui/mod.rs`) are neither cleared nor generation-stamped on reload, unlike Calendar's: a preview error, or the thumbnail of a row whose recorded file changed outside the app, stays until restart. Clear them where a load lands and drop stale `RowPreviewFinished` replies through `stale_load`.
 
 ## Testing
 

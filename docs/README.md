@@ -7,10 +7,10 @@ Read the owning feature before changing code. Each Gherkin spec describes behavi
 - [Configuration](features/config.feature) — data-directory configuration and validation.
 - [Publications store](features/publications-store.feature) — JSON data contract, locks, atomic writes and recovery state.
 - [Images and thumbnails](features/images-thumbnails.feature) — candidate discovery, cache and upload preparation.
-- [Gallery UI](features/gallery-ui.feature) — native Iced Pick / Calendar / Publish workflow.
+- [Gallery UI](features/gallery-ui.feature) — native Iced Pick / Calendar workflow.
 - [AI metadata](features/ai-metadata.feature) — OpenRouter and local Ollama generation and consent.
 - [Scheduling](features/scheduling.feature) — timezone-aware dates and capacity.
-- [Calendar](features/calendar.feature) — board of publication cards with state badges, upcoming slots with their free places, an Unscheduled strip and a side panel that describes, generates, schedules, locks and deletes an unsent publication, a toolbar with the AI provider and model, Generate missing (N) and the batch summary; dragging a card onto a place, free slot or day moves it, and the cards a move changed are outlined.
+- [Calendar](features/calendar.feature) — board of publication cards with state badges, upcoming slots with their free places, an Unscheduled strip and a side panel that describes, generates, schedules, locks and deletes an unsent publication, a panel for platform selection, DeviantArt options and recovery, and a toolbar with generation controls, bulk selection and Publish ready (N); dragging a card onto a place, free slot or day moves it, and the cards a move changed are outlined.
 - [Prompt mapping](features/prompt-mapping.feature) — content-addressed Git archive mapping.
 - [DeviantArt publishing](features/deviantart-publish.feature) — Rust orchestration and retained Python Playwright boundary.
 - [Factory model routing](features/factory-model-routing.feature) — shared tiers and Pi model selection.

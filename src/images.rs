@@ -805,7 +805,7 @@ mod tests {
     fn art_store() -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("art")).unwrap();
-        let paths = crate::config::Paths::resolve(Some(root.path()), None).unwrap();
+        let paths = crate::config::Paths::resolve(Some(root.path())).unwrap();
         let config = crate::config::Config {
             publicable: vec!["art".into()],
             ..crate::config::Config::default()

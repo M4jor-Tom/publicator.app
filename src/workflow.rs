@@ -3,7 +3,7 @@ use crate::{
     error::{Error, Result},
     images::{Candidate, file_sha512, published_file_fields},
     model::{RECORDED_SHA512_KEYS, effective_schedule, has_delivery_success, validate_metadata},
-    publish_journal::{PublishJournal, publisher_lock},
+    publish_journal::{PublishJournal, UnresolvedAttempt, publisher_lock},
     scheduling::{
         MoveTarget, is_unscheduled, move_publication, position_of, profiles, repack,
         resolve_wall_clock, to_queue_end, unlock, unschedule,
@@ -30,13 +30,6 @@ pub fn owed(config: &Config, row: &Value, platform: &str) -> bool {
     start
         .zip(effective_schedule(row))
         .is_none_or(|(start, date)| date >= start)
-}
-
-/// Whether the Publish tab lists the row: a selection platform is owed it.
-pub fn listed_in_publish(config: &Config, row: &Value) -> bool {
-    SELECTION_PLATFORMS
-        .into_iter()
-        .any(|platform| owed(config, row, platform))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,11 +84,27 @@ fn find_mut<'a>(rows: &'a mut [Value], uuid: &str) -> Result<&'a mut Value> {
     Ok(&mut rows[index])
 }
 
-/// Runs `f` with the uuids that unresolved publish attempts name. The publisher lock, a
-/// non-reentrant try-lock, is taken once here and held through `f`, so no batch or
-/// reconciliation starts meanwhile; while one runs, this fails with `Busy`.
+/// Shared mutations conservatively hold UUIDs named by any unresolved receipt.
 pub(crate) fn with_held<R>(
     store: &Store,
+    f: impl FnOnce(&HashSet<String>) -> Result<R>,
+) -> Result<R> {
+    with_held_where(store, |_| true, f)
+}
+
+/// Only selection and option controls distinguish a mismatched receipt from a local card lock.
+fn with_local_held<R>(store: &Store, f: impl FnOnce(&HashSet<String>) -> Result<R>) -> Result<R> {
+    with_held_where(
+        store,
+        |attempt| attempt.approved.database_path == store.paths().json,
+        f,
+    )
+}
+
+// The non-reentrant publisher lock covers the receipt read and mutation together.
+fn with_held_where<R>(
+    store: &Store,
+    include: impl FnMut(&UnresolvedAttempt) -> bool,
     f: impl FnOnce(&HashSet<String>) -> Result<R>,
 ) -> Result<R> {
     let data_dir = &store.paths().data_dir;
@@ -103,6 +112,7 @@ pub(crate) fn with_held<R>(
     let held = PublishJournal::new(data_dir)?
         .blocked_attempts_locked(store)?
         .into_iter()
+        .filter(include)
         .map(|attempt| attempt.uuid)
         .collect();
     f(&held)
@@ -279,6 +289,17 @@ pub fn merge_generated_blanks(
 /// Returns whether a profile change, by a move or a preset, reset unsent DeviantArt options.
 /// Unscheduling an unscheduled publication writes nothing.
 pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
+    edit_date_guarded(store, uuid, edit, now, &HashSet::new())
+}
+
+/// Refuse to reset defaults or hide an owed options draft, including through a queue repack.
+pub(crate) fn edit_date_guarded(
+    store: &Store,
+    uuid: &str,
+    edit: DateEdit,
+    now: i64,
+    dirty_options: &HashSet<String>,
+) -> Result<bool> {
     with_held(store, |held| {
         // Every date writer holds the publisher lock, as this does: the row stays unscheduled.
         if edit == DateEdit::Unschedule {
@@ -290,17 +311,52 @@ pub fn edit_date(store: &Store, uuid: &str, edit: DateEdit, now: i64) -> Result<
         store.mutate(|rows| {
             let config = store.config();
             let before = editable(rows, uuid, held)?.get("scheduleProfile").cloned();
+            let owed_drafts = owed_draft_ids(rows, config, dirty_options);
             let follows_profile = matches!(edit, DateEdit::Move(_) | DateEdit::Preset(_));
             apply_to_queue(rows, uuid, edit, config, now, held)?;
+            let changed_profile =
+                follows_profile && find_mut(rows, uuid)?.get("scheduleProfile") != before.as_ref();
             repack(rows, config, now, held)?;
-            let row = find_mut(rows, uuid)?;
-            if follows_profile && row.get("scheduleProfile") != before.as_ref() {
-                reset_options(row, config)
+            check_owed_drafts(rows, config, &owed_drafts)?;
+            if changed_profile {
+                reset_profile_options(find_mut(rows, uuid)?, config, dirty_options.contains(uuid))
             } else {
                 Ok(false)
             }
         })
     })
+}
+
+fn owed_draft_ids<'a>(
+    rows: &[Value],
+    config: &Config,
+    dirty: &'a HashSet<String>,
+) -> HashSet<&'a str> {
+    if dirty.is_empty() || config.deviantart_inclusion_start.is_none() {
+        return HashSet::new();
+    }
+    rows.iter()
+        .filter_map(|row| {
+            let id = dirty.get(row["uuid"].as_str()?)?;
+            owed(config, row, "deviantart").then_some(id.as_str())
+        })
+        .collect()
+}
+
+fn check_owed_drafts(rows: &[Value], config: &Config, owed_before: &HashSet<&str>) -> Result<()> {
+    if !owed_before.is_empty()
+        && rows.iter().any(|row| {
+            row["uuid"]
+                .as_str()
+                .is_some_and(|id| owed_before.contains(id))
+                && !owed(config, row, "deviantart")
+        })
+    {
+        return Err(Error::InvalidState(
+            "Save or discard unsaved DeviantArt options before moving an artwork before the platform's start date".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_to_queue(
@@ -318,6 +374,15 @@ fn apply_to_queue(
         DateEdit::Preset(name) => preset(rows, uuid, &name, config, held),
         edit => apply_date_edit(find_mut(rows, uuid)?, edit, config),
     }
+}
+
+fn reset_profile_options(row: &mut Value, config: &Config, dirty: bool) -> Result<bool> {
+    if dirty {
+        return Err(Error::InvalidState(
+            "Save or discard unsaved DeviantArt options before changing profile".into(),
+        ));
+    }
+    reset_options(row, config)
 }
 
 /// Gives every unsent DeviantArt target the row's profile defaults, removing those it lacks.
@@ -397,12 +462,22 @@ fn apply_date_edit(row: &mut Value, edit: DateEdit, config: &Config) -> Result<(
 /// `uuid: None` changes one whole column, skipping protected rows and cells and rows the
 /// platform is not owed.
 pub fn select(store: &Store, uuid: Option<&str>, platform: &str, selected: bool) -> Result<()> {
+    select_guarded(store, uuid, platform, selected, &HashSet::new())
+}
+
+pub(crate) fn select_guarded(
+    store: &Store,
+    uuid: Option<&str>,
+    platform: &str,
+    selected: bool,
+    dirty_options: &HashSet<String>,
+) -> Result<()> {
     if !SELECTION_PLATFORMS.contains(&platform) {
         return Err(Error::Validation(format!(
             "unknown selection platform: {platform}"
         )));
     }
-    with_held(store, |blocked| {
+    with_local_held(store, |blocked| {
         if uuid.is_some_and(|uuid| blocked.contains(uuid)) {
             return Err(Error::ReconciliationRequired(
                 "unresolved publish attempt blocks platform selection".into(),
@@ -416,14 +491,19 @@ pub fn select(store: &Store, uuid: Option<&str>, platform: &str, selected: bool)
                     selected,
                     true,
                     store.config(),
+                    dirty_options,
                 )?;
             } else {
                 for row in rows {
-                    if !row["uuid"]
-                        .as_str()
-                        .is_some_and(|uuid| blocked.contains(uuid))
-                    {
-                        select_platform(row, platform, selected, false, store.config())?;
+                    if !row["uuid"].as_str().is_some_and(|id| blocked.contains(id)) {
+                        select_platform(
+                            row,
+                            platform,
+                            selected,
+                            false,
+                            store.config(),
+                            dirty_options,
+                        )?;
                     }
                 }
             }
@@ -438,6 +518,7 @@ fn select_platform(
     selected: bool,
     explicit: bool,
     config: &Config,
+    dirty_options: &HashSet<String>,
 ) -> Result<()> {
     if !owed(config, row, name) {
         return if explicit {
@@ -453,18 +534,33 @@ fn select_platform(
         return Ok(());
     }
     if let Some(index) = existing {
-        if row["apparitions"][index]["state"] == "published_or_scheduled" {
-            return if explicit {
-                Err(Error::InvalidState("successful selection is locked".into()))
-            } else {
-                Ok(())
-            };
-        }
-        apparitions_mut(row)?.remove(index);
-    } else {
-        let app = new_apparition(name, row["scheduleProfile"].as_str(), config)?;
-        apparitions_mut(row)?.push(app);
+        return clear_selection(row, index, name, explicit, dirty_options);
     }
+    let app = new_apparition(name, row["scheduleProfile"].as_str(), config)?;
+    apparitions_mut(row)?.push(app);
+    Ok(())
+}
+
+fn clear_selection(
+    row: &mut Value,
+    index: usize,
+    platform: &str,
+    explicit: bool,
+    dirty: &HashSet<String>,
+) -> Result<()> {
+    if row["apparitions"][index]["state"] == "published_or_scheduled" {
+        return if explicit {
+            Err(Error::InvalidState("successful selection is locked".into()))
+        } else {
+            Ok(())
+        };
+    }
+    if platform == "deviantart" && row["uuid"].as_str().is_some_and(|id| dirty.contains(id)) {
+        return Err(Error::InvalidState(
+            "Save or discard unsaved DeviantArt options before clearing selection".into(),
+        ));
+    }
+    apparitions_mut(row)?.remove(index);
     Ok(())
 }
 
@@ -505,22 +601,34 @@ pub fn save_options(store: &Store, uuid: &str, options: PlatformOptions) -> Resu
             "price must be a finite nonnegative number".into(),
         ));
     }
-    store.mutate(|rows| {
-        let pub_ = find_mut(rows, uuid)?;
-        let apps = apparitions_mut(pub_)?;
-        let app = apps
-            .iter_mut()
-            .find(|app| app.get("platformName").and_then(Value::as_str) == Some("deviantart"))
-            .ok_or_else(|| Error::InvalidState("undelivered selection required".into()))?;
-        if app.get("state").and_then(Value::as_str) != Some("unpublished") {
-            return Err(Error::InvalidState("undelivered selection required".into()));
+    with_local_held(store, |held| {
+        if held.contains(uuid) {
+            return Err(Error::ReconciliationRequired(
+                "unresolved publish attempt blocks option edits".into(),
+            ));
         }
-        apply_options(app, options);
-        Ok(())
+        store.mutate(|rows| {
+            let pub_ = find_mut(rows, uuid)?;
+            if !owed(store.config(), pub_, "deviantart") {
+                return Err(Error::InvalidState(
+                    "DeviantArt is not owed a publication before its start date".into(),
+                ));
+            }
+            let apps = apparitions_mut(pub_)?;
+            let app = apps
+                .iter_mut()
+                .find(|app| app.get("platformName").and_then(Value::as_str) == Some("deviantart"))
+                .ok_or_else(|| Error::InvalidState("undelivered selection required".into()))?;
+            if app.get("state").and_then(Value::as_str) != Some("unpublished") {
+                return Err(Error::InvalidState("undelivered selection required".into()));
+            }
+            apply_options(app, options);
+            Ok(())
+        })
     })
 }
 
-fn apply_options(app: &mut Value, options: PlatformOptions) {
+pub(crate) fn apply_options(app: &mut Value, options: PlatformOptions) {
     if let Some(price) = options.price {
         if let Some(price) = price {
             app["priceIfNotFree"] = json!(price);
@@ -578,7 +686,7 @@ mod pick_delete_race_tests {
         // Arbitrary bytes: this race test exercises hashing and locking, never decoding.
         fs::write(&path, b"disposable candidate").unwrap();
         let store = Store::new(
-            Paths::resolve(Some(root.path()), None).unwrap(),
+            Paths::resolve(Some(root.path())).unwrap(),
             Config {
                 publicable: vec!["art".into()],
                 ..Config::default()

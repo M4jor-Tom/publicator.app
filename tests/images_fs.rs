@@ -173,7 +173,7 @@ fn relative_data_dir_child() {
     let Some(relative) = env::var_os(RELATIVE_DATA_DIR) else {
         return;
     };
-    let paths = Paths::resolve(Some(Path::new(&relative)), None).unwrap();
+    let paths = Paths::resolve(Some(Path::new(&relative))).unwrap();
     let store = Store::new(
         paths,
         Config {

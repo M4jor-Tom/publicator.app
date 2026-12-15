@@ -17,7 +17,7 @@ use publicator::{
         App, Message, Tab, UiOptions,
         drafts::Field,
         prompt,
-        publish::{SelectionState, selection_state, status_line},
+        publish::{SelectionState, platform_status, selection_state},
     },
 };
 use std::{
@@ -50,42 +50,6 @@ fn selection_is_partial_when_only_one_pending_cell_is_checked() {
     assert_eq!(selection_state(&[]), SelectionState::None);
 }
 
-#[test]
-fn status_line_lists_each_platform_da_first_and_tolerates_unknown_platforms() {
-    let f = common::Fixture::new();
-    let mut delivered = common::dated(common::row(1));
-    delivered["apparitions"] = serde_json::json!([
-        {"platformName":"subscribestar","state":"unpublished"},
-        {"platformName":"deviantart","state":"published_or_scheduled"}
-    ]);
-    let mut historical = common::dated(common::row(2));
-    historical["apparitions"] = serde_json::json!([
-        {"platformName":"historical-platform","state":"published_or_scheduled"},
-        {"platformName":"pixiv","state":"unpublished"}
-    ]);
-    let pending_da = serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
-    let mut sendable = common::dated(common::row(4));
-    sendable["apparitions"] = pending_da.clone();
-    let mut undated = common::row(5);
-    undated["apparitions"] = pending_da;
-    let rows = vec![delivered, historical, common::row(3), sendable, undated];
-    f.write(serde_json::json!(rows));
-    let (mut app, _) = offline_ui(&f);
-    let _ = app.update(Message::LoadFinished(0, Ok(rows.clone().into())));
-    let statuses: Vec<_> = rows.iter().map(|row| status_line(&app, row)).collect();
-    assert_eq!(
-        statuses,
-        [
-            "DA: sent · SubscribeStar: ready",
-            "historical-platform: sent · pixiv: ready",
-            "No platform selected",
-            "DA: ready",
-            "DA: incomplete"
-        ]
-    );
-    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
-}
-
 #[tokio::test]
 async fn publish_checkbox_persists_registered_target_through_ui_task() {
     let f = common::Fixture::new();
@@ -115,7 +79,7 @@ async fn publish_checkbox_persists_registered_target_through_ui_task() {
 #[tokio::test]
 async fn publish_dispatch_rejects_a_stale_saved_cell_set_before_worker_start() {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let paths = Paths::resolve(Some(root.path())).unwrap();
     let store = Arc::new(Store::new(paths, Config::default()).unwrap());
     let mut row = serde_json::json!({
         "uuid":"00000000-0000-4000-8000-000000000001",
@@ -168,7 +132,12 @@ async fn publish_dispatch_rejects_a_stale_saved_cell_set_before_worker_start() {
         other => panic!("expected stale selection rejection, got {other:?}"),
     }
     let refresh = app.update(completion);
-    assert!(iced_runtime::task::into_stream(refresh).is_some());
+    common::ui::settle(&mut app, refresh).await;
+    assert_eq!(
+        app.publish_ready_count(),
+        0,
+        "stale rejection reloads the saved selection"
+    );
     assert!(!root.path().join("no-worker").exists());
 }
 
@@ -259,17 +228,228 @@ fn options_app() -> (App, Arc<Store>, tempfile::TempDir) {
     (app, store, f.root)
 }
 
-/// `options_app` whose dated row still lacks a description; a Calendar jump still opens Publish.
-fn scheduled_jump_app() -> (App, Arc<Store>, tempfile::TempDir) {
-    let (mut app, store, root) = options_app();
+#[tokio::test]
+async fn clearing_deviantart_requires_resolving_affected_option_edits() {
+    let (mut app, store, _root) = options_app();
+    let uuid = common::id(9);
+    let mut other = common::dated(common::row(10));
+    other["apparitions"] = serde_json::json!([{"platformName":"deviantart","state":"unpublished"}]);
     store
         .mutate(|rows| {
-            rows[0]["description"] = serde_json::json!("");
+            rows.push(other);
             Ok(())
         })
         .unwrap();
-    let _ = app.update(Message::LoadFinished(0, Ok(store.read().unwrap().into())));
-    (app, store, root)
+    common::ui::send(&mut app, Message::Refresh).await;
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "6.25".into(),
+    });
+    let clear_one = Message::SelectCell {
+        key: format!("{uuid}:deviantart"),
+        selected: false,
+    };
+    let clear_all = Message::SelectColumn {
+        platform: "deviantart",
+        selected: false,
+    };
+    let before = std::fs::read(&store.paths().json).unwrap();
+    for message in [clear_one.clone(), clear_all.clone()] {
+        common::ui::send(&mut app, message).await;
+        assert!(app.status_message().unwrap().contains("Save or discard"));
+        assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+    }
+    common::ui::send(&mut app, Message::SaveOptions(uuid.clone())).await;
+    assert_eq!(
+        store.read().unwrap()[0]["apparitions"][0]["priceIfNotFree"],
+        6.25
+    );
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "invalid".into(),
+    });
+    common::ui::send(&mut app, Message::DiscardOptions(uuid)).await;
+    assert_eq!(
+        store.read().unwrap()[0]["apparitions"][0]["priceIfNotFree"],
+        6.25
+    );
+    common::ui::send(&mut app, clear_one).await;
+    let rows = store.read().unwrap();
+    assert_eq!(rows[0]["apparitions"], serde_json::json!([]));
+    assert_eq!(rows[1]["apparitions"].as_array().unwrap().len(), 1);
+    common::ui::send(&mut app, clear_all).await;
+    assert_eq!(
+        store.read().unwrap()[1]["apparitions"],
+        serde_json::json!([])
+    );
+}
+
+const DEVIANTART_START: i64 = 1_699_833_600; // 2023-11-13 UTC
+
+async fn dirty_start_date_options() -> (common::Fixture, App) {
+    let f = common::Fixture::with_config(Config {
+        tags: Some("tags.txt".into()),
+        deviantart_inclusion_start: Some(DEVIANTART_START),
+        ..Config::default()
+    });
+    std::fs::write(f.path("tags.txt"), "fake tag\n").unwrap();
+    f.write(serde_json::json!([
+        pending_publication(&f, 1),
+        pending_publication(&f, 2)
+    ]));
+    let worker = recording_publisher_worker(&f, &f.path("calls.log"));
+    let (mut app, _, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    common::ui::send(&mut app, Message::Navigate(Tab::Calendar)).await;
+    common::ui::send(&mut app, Message::SelectCalendarCard(Some(common::id(1)))).await;
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: common::id(1),
+        value: "6.25".into(),
+    });
+    (f, app)
+}
+
+fn enter_custom_before_deviantart_start(app: &mut App) {
+    for message in [
+        Message::CustomDate {
+            uuid: common::id(1),
+            value: "2023-11-12".into(),
+        },
+        Message::CustomTime {
+            uuid: common::id(1),
+            value: "12:00".into(),
+        },
+    ] {
+        let _ = app.update(message);
+    }
+}
+
+#[tokio::test]
+async fn save_custom_refuses_to_hide_dirty_deviantart_options() {
+    let (f, mut app) = dirty_start_date_options().await;
+    let path = &f.store.paths().json;
+    let before = std::fs::read(path).unwrap();
+    enter_custom_before_deviantart_start(&mut app);
+    let save = Message::SaveCustomDate(common::id(1));
+    common::ui::send(&mut app, save.clone()).await;
+    assert!(
+        std::fs::read(path).unwrap() == before,
+        "refused date must not write"
+    );
+    assert!(app.status_message().unwrap().contains("Save or discard"));
+
+    common::ui::send(&mut app, Message::SaveOptions(common::id(1))).await;
+    assert_eq!(f.read()[0]["apparitions"][0]["priceIfNotFree"], 6.25);
+    // Retry the same click without re-entering either field.
+    common::ui::send(&mut app, save).await;
+    let rows = f.read();
+    assert_eq!(
+        rows[0]["apparitionTimestampIfDifferentThanSubmission"],
+        common::epoch("2023-11-12T11:00:00Z")
+    );
+    assert!(!publicator::workflow::owed(
+        f.store.config(),
+        &rows[0],
+        "deviantart"
+    ));
+    assert_eq!(rows[0]["apparitions"][0]["priceIfNotFree"], 6.25);
+    assert!(!f.path("calls.log").exists());
+}
+
+fn move_before_deviantart_start(f: &common::Fixture) {
+    // Another writer may change eligibility while the panel still has a draft.
+    f.store
+        .mutate(|rows| {
+            rows[0]["apparitionTimestampIfDifferentThanSubmission"] =
+                serde_json::json!(DEVIANTART_START - 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+async fn refuse_non_owed_option_flush(request: Message) {
+    let (f, mut app) = dirty_start_date_options().await;
+    move_before_deviantart_start(&f);
+    let path = &f.store.paths().json;
+    let before = std::fs::read(path).unwrap();
+    let effects = common::ui::send(&mut app, request).await;
+    assert!(
+        std::fs::read(path).unwrap() == before,
+        "non-owed options must not write"
+    );
+    assert!(effects.any(|message| matches!(message,
+        Message::OptionsSaved {result: Err(error), ..} if error.contains("not owed"))));
+    assert_eq!(effects.exits, 0);
+    assert!(!effects.any(|message| matches!(message, Message::PublishFinished(..))));
+    assert!(!f.path("calls.log").exists());
+}
+
+#[tokio::test]
+async fn close_cannot_flush_options_to_a_now_non_owed_target() {
+    refuse_non_owed_option_flush(Message::CloseRequested).await;
+}
+
+#[tokio::test]
+async fn publish_cannot_flush_options_to_a_now_non_owed_target() {
+    refuse_non_owed_option_flush(Message::PublishSelected).await;
+}
+
+#[tokio::test]
+async fn a_now_non_owed_draft_does_not_block_clearing_other_deviantart_selections() {
+    let (f, mut app) = dirty_start_date_options().await;
+    move_before_deviantart_start(&f);
+    let hidden = f.read()[0].clone();
+    common::ui::send(
+        &mut app,
+        Message::SelectColumn {
+            platform: "deviantart",
+            selected: false,
+        },
+    )
+    .await;
+    let rows = f.read();
+    assert_eq!(
+        rows[0], hidden,
+        "bulk clear must leave the non-owed row intact"
+    );
+    assert_eq!(rows[1]["apparitions"], serde_json::json!([]));
+    // Clearing the other row also reloads the pre-start card. Discard remains possible
+    // without re-enabling its options editor, and the next Close writes nothing.
+    let before = std::fs::read(&f.store.paths().json).unwrap();
+    common::ui::send(&mut app, Message::DiscardOptions(common::id(1))).await;
+    assert_eq!(
+        common::ui::send(&mut app, Message::CloseRequested)
+            .await
+            .exits,
+        1
+    );
+    assert!(std::fs::read(&f.store.paths().json).unwrap() == before);
+    assert!(!f.path("calls.log").exists());
+}
+
+#[tokio::test]
+async fn confirmed_publication_delete_discards_only_its_option_draft() {
+    let (mut app, store, _root) = options_app();
+    let uuid = common::id(9);
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "invalid".into(),
+    });
+    let before = std::fs::read(&store.paths().json).unwrap();
+    let _ = app.update(Message::AskDeletePublication(uuid.clone()));
+    let _ = app.update(Message::CancelDeletePublication);
+    let refused = common::ui::send(&mut app, Message::CloseRequested).await;
+    assert!(refused.any(|msg| matches!(msg, Message::OptionsSaved { result: Err(_), .. })));
+    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+    let _ = app.update(Message::AskDeletePublication(uuid));
+    let deleted = common::ui::send(&mut app, Message::ConfirmDeletePublication).await;
+    assert!(deleted.any(|msg| matches!(msg, Message::PublicationDeleted { result: Ok(()), .. })));
+    assert!(store.read().unwrap().is_empty());
+    let close = common::ui::send(&mut app, Message::CloseRequested).await;
+    assert_eq!(
+        close.exits, 1,
+        "no orphan option save can block close: {close:?}"
+    );
 }
 
 /// Holds the first submit in a recorded same-group child until `release` exists or the test
@@ -608,7 +788,7 @@ async fn close_exits_once_only_after_the_final_draft_flush_succeeds() {
         1,
         "an immediate exit is observed, never mistaken for waiting"
     );
-    let (mut app, store, _root) = scheduled_jump_app();
+    let (mut app, store, _root) = options_app();
     let before = std::fs::read(&store.paths().json).unwrap();
     for (title, saves) in [("x".repeat(51), false), ("Saved before close".into(), true)] {
         let _ = app.update(Message::Edited {
@@ -686,7 +866,7 @@ async fn publish_options_ui_persists_plural_allow_lists_zero_and_clear() {
         "clear task messages: {clear_messages:?}; persisted bytes: {}",
         String::from_utf8_lossy(&cleared_bytes)
     );
-    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
+    let _: iced::Element<'_, Message> = publicator::ui::calendar::view(&app);
 }
 
 #[tokio::test]
@@ -721,6 +901,92 @@ async fn publish_flushes_valid_option_edits_before_admission() {
     );
     assert!(!messages.any(|message| matches!(message, Message::PublishFinished(..))));
     assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+}
+
+#[tokio::test]
+async fn publish_flushes_metadata_edited_while_options_are_saving() {
+    let f = publishing_fixture();
+    f.write(serde_json::json!([pending_publication(&f, 1)]));
+    let calls = f.path("calls.log");
+    let worker = recording_publisher_worker(&f, &calls);
+    let (mut app, store, init) = publishing_ui_app(&f, &worker);
+    common::ui::settle(&mut app, init).await;
+    let uuid = common::id(1);
+    let _ = app.update(Message::OptionPriceChanged {
+        uuid: uuid.clone(),
+        value: "6.25".into(),
+    });
+    let saving_options = app.update(Message::PublishSelected);
+    let _ = app.update(Message::Edited {
+        uuid,
+        field: Field::Title,
+        text: "Revised during options save".into(),
+    });
+    let options = common::ui::run(saving_options).await;
+    let [finished @ Message::OptionsSaved { result: Ok(()), .. }] = &options.messages[..] else {
+        panic!("expected one successful option save: {options:?}");
+    };
+    let metadata = common::ui::run(app.update(finished.clone())).await;
+    let [finished @ Message::SaveFinished { result: Ok(()), .. }] = &metadata.messages[..] else {
+        panic!("metadata must save before dispatch: {metadata:?}");
+    };
+    assert!(
+        !calls.exists(),
+        "options completion must not start the worker"
+    );
+    assert_eq!(
+        store.read().unwrap()[0]["title"],
+        "Revised during options save"
+    );
+    common::ui::send(&mut app, finished.clone()).await;
+    let line = std::fs::read_to_string(calls).unwrap();
+    let job: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(job["title"], "Revised during options save");
+    assert_eq!(job["price"], 6.25);
+}
+
+#[tokio::test]
+async fn close_flushes_late_metadata_even_if_an_option_save_is_already_in_flight() {
+    for (title, valid) in [
+        ("x".repeat(51), false),
+        ("Late edit before exit".into(), true),
+    ] {
+        let (mut app, store, _root) = options_app();
+        let uuid = common::id(9);
+        let original_title = store.read().unwrap()[0]["title"].clone();
+        let _ = app.update(Message::OptionPriceChanged {
+            uuid: uuid.clone(),
+            value: "6.25".into(),
+        });
+        let saving_options = app.update(Message::SaveOptions(uuid.clone()));
+        let _ = app.update(Message::Edited {
+            uuid,
+            field: Field::Title,
+            text: title.clone(),
+        });
+        let close = common::ui::send(&mut app, Message::CloseRequested).await;
+        assert_eq!(close.exits, 0);
+        assert!(close.messages.is_empty());
+        let options = common::ui::run(saving_options).await;
+        let [finished @ Message::OptionsSaved { result: Ok(()), .. }] = &options.messages[..]
+        else {
+            panic!("expected one successful option save: {options:?}");
+        };
+        let metadata = common::ui::run(app.update(finished.clone())).await;
+        assert_eq!(metadata.exits, 0, "option commit cannot exit");
+        let [finished @ Message::SaveFinished { result, .. }] = &metadata.messages[..] else {
+            panic!("close must wait for metadata: {metadata:?}");
+        };
+        assert_eq!(result.is_ok(), valid);
+        let after = common::ui::send(&mut app, finished.clone()).await;
+        assert_eq!(after.exits, usize::from(valid));
+        let row = &store.read().unwrap()[0];
+        assert_eq!(
+            row["title"],
+            if valid { title.into() } else { original_title }
+        );
+        assert_eq!(row["apparitions"][0]["priceIfNotFree"], 6.25);
+    }
 }
 
 #[tokio::test]
@@ -905,15 +1171,11 @@ done"#,
     assert_eq!(pending.state, PublishCellState::Unattempted);
     assert!(pending.retryable());
     let saved = store.read().unwrap();
-    let statuses: Vec<_> = saved.iter().map(|row| status_line(&app, row)).collect();
-    assert_eq!(
-        statuses,
-        [
-            "DA: sent · historical-platform: ready",
-            "DA: failed",
-            "DA: ready"
-        ]
-    );
+    let statuses: Vec<_> = saved
+        .iter()
+        .map(|row| platform_status(&app, row, &row["apparitions"][0]).label())
+        .collect();
+    assert_eq!(statuses, ["sent", "failed", "ready"]);
     assert_eq!(
         store.read().unwrap()[0]["apparitions"][1]["state"],
         "unpublished"
@@ -1043,7 +1305,11 @@ done"#,
             .unwrap()
             .retryable()
     );
-    assert_eq!(status_line(&app, &store.read().unwrap()[0]), "DA: unknown");
+    let rows = store.read().unwrap();
+    assert_eq!(
+        platform_status(&app, &rows[0], &rows[0]["apparitions"][0]).label(),
+        "unknown"
+    );
     let before_resend = std::fs::read_to_string(&calls).unwrap();
     let blocked = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(!blocked.any(|message| matches!(message, Message::PublishFinished(..))));
@@ -1200,6 +1466,7 @@ async fn explicit_publish_submits_only_sendable_pending_deviantart() {
     assert!(!calls.exists());
     let before = store.read().unwrap();
     assert_eq!(before[4]["apparitions"][1]["state"], "unpublished");
+    assert_eq!(app.publish_ready_count(), 1);
     let published = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(published.any(|message| matches!(message,
         Message::PublishFinished(_, completion)
@@ -1245,6 +1512,7 @@ async fn publish_with_nothing_ready_lists_skips_without_starting_the_worker() {
     let worker = recording_publisher_worker(&f, &calls);
     let (mut app, _store, init) = publishing_ui_app(&f, &worker);
     common::ui::settle(&mut app, init).await;
+    assert_eq!(app.publish_ready_count(), 0);
     // An admission refusal ("No pending registered deliveries selected") would leave no lines.
     let pressed = common::ui::send(&mut app, Message::PublishSelected).await;
     assert_eq!(
@@ -1256,8 +1524,21 @@ async fn publish_with_nothing_ready_lists_skips_without_starting_the_worker() {
     );
     assert!(!pressed.any(|message| matches!(message, Message::PublishFinished(..))));
     assert!(!calls.exists());
+    let skips = app.publish_skips().to_vec();
+    common::ui::send(
+        &mut app,
+        Message::SelectCell {
+            key: format!("{}:deviantart", common::id(1)),
+            selected: false,
+        },
+    )
+    .await;
+    assert_eq!(app.publish_skips(), skips);
+    common::ui::send(&mut app, Message::PublishSelected).await;
+    assert_eq!(app.publish_skips(), &skips[1..]);
     common::ui::send(&mut app, Message::Refresh).await;
     assert!(app.publish_skips().is_empty());
+    assert!(!calls.exists());
 }
 
 /// A worker that schedules every submit and appends its job line to `calls`.
@@ -1304,6 +1585,7 @@ async fn scheduled_reconciliation_refuses_changed_metadata_and_keeps_newer_field
     let worker = unknown_publisher_worker(&f);
     let (mut app, store, init) = publishing_ui_app(&f, &worker);
     common::ui::settle(&mut app, init).await;
+    assert_eq!(app.publish_ready_count(), 1);
     let published = common::ui::send(&mut app, Message::PublishSelected).await;
     assert!(
         !app.publish_attempts().is_empty(),
@@ -1736,97 +2018,4 @@ async fn calendar_row_without_recorded_hash_shows_an_error_not_an_unverified_pre
         "no preview of unverified bytes"
     );
     let _: iced::Element<'_, Message> = publicator::ui::calendar::view(&app);
-}
-
-#[tokio::test]
-async fn publication_jump_flushes_draft_then_reveals_target_phase_and_scroll_action() {
-    let (mut app, store, _root) = scheduled_jump_app();
-    let uuid = common::id(9);
-    let before = app.current_tab();
-    let _ = app.update(Message::Edited {
-        uuid: uuid.clone(),
-        field: Field::Title,
-        text: "Saved before jump".into(),
-    });
-    let task = app.update(Message::JumpToPublication(uuid.clone()));
-    assert_eq!(
-        app.current_tab(),
-        before,
-        "navigation waits for the dirty draft save"
-    );
-    let completion = common::ui::first_output(task).await;
-    assert!(
-        matches!(completion, Message::SaveFinished { result: Ok(()), .. }),
-        "jump save failed: {completion:?}"
-    );
-    let followup = common::ui::run(app.update(completion)).await;
-    assert!(followup.widgets > 0, "target scroll operation is returned");
-    assert_eq!(app.current_tab(), Tab::Publish);
-    assert_eq!(app.revealed_publication(), Some(uuid.as_str()));
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&store.paths().json).unwrap()).unwrap();
-    assert_eq!(saved[0]["title"], "Saved before jump");
-    let _: iced::Element<'_, Message> = publicator::ui::publish::view(&app);
-}
-
-#[tokio::test]
-async fn publication_jump_opens_publish_whatever_the_publication_lacks() {
-    let (mut app, store, _root) = options_app();
-    let undated = |row: &mut serde_json::Value| {
-        row.as_object_mut()
-            .unwrap()
-            .shift_remove("apparitionTimestampIfDifferentThanSubmission");
-    };
-    let blank_title = |row: &mut serde_json::Value| row["title"] = serde_json::json!("");
-    let complete = |_: &mut serde_json::Value| {};
-    let delivered = |row: &mut serde_json::Value| {
-        undated(row);
-        row["apparitions"][0]["state"] = serde_json::json!("published_or_scheduled");
-    };
-    let original = store.read().unwrap()[0].clone();
-    for change in [
-        &undated as &dyn Fn(&mut serde_json::Value),
-        &blank_title,
-        &complete,
-        &delivered,
-    ] {
-        store
-            .mutate(|rows| {
-                rows[0] = original.clone();
-                change(&mut rows[0]);
-                Ok(())
-            })
-            .unwrap();
-        let _ = app.update(Message::LoadFinished(0, Ok(store.read().unwrap().into())));
-        let task = app.update(Message::JumpToPublication(common::id(9)));
-        assert_eq!(app.current_tab(), Tab::Publish);
-        assert!(
-            common::ui::run(task).await.widgets > 0,
-            "scroll action is returned"
-        );
-    }
-}
-
-#[tokio::test]
-async fn failed_jump_flush_keeps_phase_and_draft_without_revealing_or_exiting() {
-    let (mut app, store, _root) = scheduled_jump_app();
-    let uuid = common::id(9);
-    let before = std::fs::read(&store.paths().json).unwrap();
-    let _ = app.update(Message::Edited {
-        uuid: uuid.clone(),
-        field: Field::Title,
-        text: "x".repeat(51),
-    });
-    let messages = common::ui::send(&mut app, Message::JumpToPublication(uuid)).await;
-    assert!(
-        messages.any(|message| matches!(message, Message::SaveFinished { result: Err(_), .. })),
-        "messages: {messages:?}"
-    );
-    assert_eq!((messages.exits, messages.widgets), (0, 0));
-    assert_eq!(app.current_tab(), Tab::Pick);
-    assert_eq!(app.revealed_publication(), None);
-    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
-    let retry = common::ui::send(&mut app, Message::RetrySave).await;
-    assert!(retry.any(|message| matches!(message, Message::SaveFinished { result: Err(_), .. })));
-    assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
 }

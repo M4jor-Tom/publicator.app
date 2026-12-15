@@ -4,66 +4,10 @@ use crate::{
     model::has_delivery_success,
 };
 use iced::{
-    Element, Length, Task,
+    Element, Length,
     widget::{button, column, container, row, text, text_editor, text_editor::Binding, text_input},
 };
 use serde_json::Value;
-
-/// Publication thumbnails for the on-screen placeholders of the Publish list, which report row
-/// UUIDs (Pick's report candidate paths and match no row).
-pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
-    let Some(rows) = state.publications.as_ref() else {
-        return Task::none();
-    };
-    let capacity = 4usize.saturating_sub(
-        state
-            .row_previews
-            .values()
-            .filter(|result| result.is_none())
-            .count(),
-    );
-    let records: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            let uuid = row.get("uuid")?.as_str()?;
-            if !state.shown_previews.contains(uuid) || state.row_previews.contains_key(uuid) {
-                return None;
-            }
-            Some((uuid.to_owned(), row.clone()))
-        })
-        .take(capacity)
-        .collect();
-    let root = state.application.store().paths().data_dir.clone();
-    let cache = root.join(".thumbs");
-    let mut tasks = Vec::new();
-    for (uuid, row) in records {
-        state.row_previews.insert(uuid.clone(), None);
-        let task_uuid = uuid.clone();
-        let root = root.clone();
-        let cache = cache.clone();
-        let index = state.artwork_index.clone();
-        tasks.push(Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let index = super::artwork_index(&index, &root)?;
-                    crate::artwork::preview_source(index, &row)
-                        .and_then(|(source, sha512)| {
-                            let thumb = crate::images::ensure_thumb(&source, &cache, &sha512)?;
-                            Ok((source, thumb))
-                        })
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-            },
-            move |result| Message::RowPreviewFinished {
-                uuid: task_uuid,
-                result,
-            },
-        ));
-    }
-    Task::batch(tasks)
-}
 
 /// A provider or model choice; the current one shows pressed.
 fn choice<'a>(label: String, selected: bool, message: Message) -> Element<'a, Message> {
@@ -99,17 +43,6 @@ fn model_choices<'a>(state: &App) -> Vec<Element<'a, Message>> {
         .collect()
 }
 
-/// A labelled row of choices.
-fn group<'a>(
-    label: &'static str,
-    choices: Vec<Element<'a, Message>>,
-) -> iced::widget::Row<'a, Message> {
-    row![text(label)]
-        .extend(choices)
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-}
-
 /// The local install confirmation, while it waits, in the Calendar toolbar.
 pub fn consent_row(state: &App) -> Option<Element<'_, Message>> {
     state.local_install_consent_pending().then(|| {
@@ -139,14 +72,15 @@ pub(super) fn toolbar(state: &App) -> Element<'_, Message> {
         .padding([5, 10])
         .on_press(Message::GenerateMarked);
     column![
-        row![
-            group("AI provider", provider_choices(state)),
-            group("Model", model_choices(state)),
-            generate,
-        ]
-        .spacing(16)
-        .wrap()
-        .vertical_spacing(6)
+        row![text("AI provider")]
+            .extend(provider_choices(state))
+            .push(text("Model"))
+            .extend(model_choices(state))
+            .push(generate)
+            .align_y(iced::Alignment::Center)
+            .spacing(8)
+            .wrap()
+            .vertical_spacing(6)
     ]
     .push(batch_summary(state).map(text))
     .push((state.source == Source::Local).then(|| local_fit_view(state)))

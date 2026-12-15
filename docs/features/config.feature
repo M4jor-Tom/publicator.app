@@ -1,12 +1,19 @@
 Feature: Data-directory configuration
 
-  Rule: Configuration follows the data directory, not the publication file
+  Rule: Each data directory has exactly one publication database
 
-    Scenario: Open a publication file outside the data directory
-      Given --data-dir selects a directory with publicator.toml and --json names an external file
+    Scenario: Select a data directory from elsewhere
+      Given --data-dir selects a directory with publicator.toml and publications.json
       When the UI or CLI opens the store
-      Then artwork roots, tags, prompt archive and DeviantArt allow-lists come from the selected directory
+      Then it uses that directory's publications.json, artwork roots, tags, prompt archive and DeviantArt allow-lists
       And the schema, worker and publishing skill come from the application package
+      And a write there does not change another data directory's database
+
+    Scenario: Refuse alternate database paths
+      Given the user passes the former --json option, or publications.json is a symlink
+      When the UI or CLI starts
+      Then it refuses before reading or writing any publication file
+      And the link and its target, if any, are unchanged
 
     Scenario: Start without an explicit directory or config
       Given no --data-dir and no publicator.toml in the working directory

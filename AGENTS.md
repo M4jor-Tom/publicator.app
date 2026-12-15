@@ -4,7 +4,7 @@ DeviantArt does not accept `.webp` publications.
 
 ## What this is
 
-Publicator is a local Rust application for reviewing, scheduling and publishing artwork to DeviantArt. The code repository contains the application; publication data, `publicator.toml`, images, prompt archive and browser profiles live in a separate data directory (usually `../Art`). Run from that directory or pass `--data-dir`. No Art data or profiles belong in this repository.
+Publicator is a local Rust application for reviewing, scheduling and publishing artwork to DeviantArt. The code repository contains the application; publication data, `publicator.toml`, images, prompt archive and browser profiles live in a separate data directory (usually `../Art`). Run from that directory or pass `--data-dir`. The only database is its `publications.json`; alternate paths and database-file symlinks are refused. No Art data or profiles belong in this repository.
 
 Rust owns configuration, validation, publication state, scheduling, metadata providers, publishing intent/recovery, CLI and the native Iced UI. Python is retained only for the Playwright browser worker and explicit DOM prober. The static `.claude/skills/publish-deviantart/SKILL.md` is the browser step/recovery contract, not a Claude CLI dependency.
 
@@ -22,7 +22,7 @@ nix develop -c quality
 nix flake check
 ```
 
-User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, `post-commit` gates the commit with `quality` and `native-acceptance` in the background (`.git/quality-gate/`), and `pre-push` only accepts commits whose gate passed; report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Do not run the real login/publisher for tests.
+User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, `post-commit` gates the commit with `quality` and `native-acceptance` in the background (`.git/quality-gate/`), and `pre-push` only accepts commits whose gate passed; report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
 
 ## Code and data
 

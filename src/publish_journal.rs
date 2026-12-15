@@ -1104,7 +1104,7 @@ mod durability_tests {
             serde_json::to_vec(&json!([publication])).unwrap(),
         )
         .unwrap();
-        let paths = Paths::resolve(Some(data), None).unwrap();
+        let paths = Paths::resolve(Some(data)).unwrap();
         let store = Store::new(
             paths,
             Config {

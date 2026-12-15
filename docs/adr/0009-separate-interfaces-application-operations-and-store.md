@@ -165,8 +165,8 @@ concurrent-result merges, publisher retry and CLI generation with test doubles.
 
 ### Gotchas
 
-- Pass data-directory config explicitly, especially when `--json` points outside
-  it; Store's fallback config otherwise comes from CWD.
+- Current behavior: `--data-dir` (or CWD) selects both the configuration and
+  `<data-dir>/publications.json`. The old `--json` override is no longer supported.
 - Do not hold Store mutation locks during provider/browser work or overwrite the
   database from a pre-call snapshot.
 - AI success and manual approval paths are not interchangeable; follow the

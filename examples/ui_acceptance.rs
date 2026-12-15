@@ -51,6 +51,7 @@ struct FixtureSettings {
     ai_timeout_ms: u64,
     worker_outcomes: Vec<String>,
     worker_gate: bool,
+    deviantart_start_at_first_date: bool,
     tiers: Vec<String>,
     galleries: Vec<String>,
 }
@@ -70,6 +71,7 @@ impl Default for FixtureSettings {
             ai_timeout_ms: 3000,
             worker_outcomes: vec!["failed".into(), "scheduled".into(), "unknown".into()],
             worker_gate: false,
+            deviantart_start_at_first_date: false,
             tiers: vec!["Fixture Basic".into(), "Fixture Premium".into()],
             galleries: vec!["Fixture Gallery A".into(), "Fixture Gallery B".into()],
         }
@@ -152,7 +154,7 @@ fn delivered(uuid: u64, color: [u8; 3], dir: &Path) -> Value {
 }
 
 fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
-    match scenario {
+    let mut rows = match scenario {
         "empty" => Vec::new(),
         "history" => vec![delivered(1, [80, 140, 210], dir)],
         "publish-selection" => {
@@ -202,7 +204,20 @@ fn fixture_rows(scenario: &str, dir: &Path) -> Vec<Value> {
             ]
         }
         _ => usage(),
+    };
+    if matches!(scenario, "publish" | "publish-selection") {
+        let today = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(9, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["apparitionTimestampIfDifferentThanSubmission"] =
+                json!(today + index as i64 * 3_600);
+        }
     }
+    rows
 }
 
 /// The issue's second example: only SubscribeStar starts on 2026-12-01T00:00:00 Europe/Paris.
@@ -1422,7 +1437,7 @@ mod tests {
         fs::write(dir.path().join("tags.txt"), "fixture-tag\n").unwrap();
         let (rows, mut config) = calendar_board_fixture(&art);
         config.tags = Some("tags.txt".into());
-        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        let paths = Paths::resolve(Some(dir.path())).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
         let store = Store::new(paths, config).unwrap();
         assert_eq!(store.read().unwrap().len(), 7);
@@ -1449,7 +1464,7 @@ mod tests {
         let art = dir.path().join("art");
         fs::create_dir_all(&art).unwrap();
         let (rows, config) = fixture(&art);
-        let paths = Paths::resolve(Some(dir.path()), None).unwrap();
+        let paths = Paths::resolve(Some(dir.path())).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
         let store = Store::new(paths, config.clone()).unwrap();
         assert_eq!(store.read().unwrap(), rows);
@@ -1652,11 +1667,7 @@ mod tests {
     fn calendar_fixture_is_schema_valid_and_shares_exact_nearest_unknown_prompts_with_pick() {
         let dir = tempfile::tempdir().unwrap();
         let (rows, config) = calendar_fixture(dir.path());
-        let store = Store::new(
-            Paths::resolve(Some(dir.path()), None).unwrap(),
-            config.clone(),
-        )
-        .unwrap();
+        let store = Store::new(Paths::resolve(Some(dir.path())).unwrap(), config.clone()).unwrap();
         store
             .mutate(|saved| {
                 *saved = rows.clone();
@@ -1755,11 +1766,7 @@ mod tests {
         // main() takes plural options from the fixture settings.
         let settings = FixtureSettings::default();
         (config.tiers, config.galleries) = (settings.tiers, settings.galleries);
-        let store = Store::new(
-            Paths::resolve(Some(dir.path()), None).unwrap(),
-            config.clone(),
-        )
-        .unwrap();
+        let store = Store::new(Paths::resolve(Some(dir.path())).unwrap(), config.clone()).unwrap();
         store
             .mutate(|saved| {
                 *saved = rows.clone();
@@ -2182,10 +2189,14 @@ fn main() -> iced::Result {
     let settings = load_fixture_settings(&dir);
     fs::write(dir.join("tags.txt"), "fixture-tag\n").unwrap();
     let (rows, mut config) = scenario_fixture(&scenario, &dir, &art);
+    if settings.deviantart_start_at_first_date {
+        config.deviantart_inclusion_start =
+            rows.first().and_then(publicator::model::effective_schedule);
+    }
     config.tags = Some("tags.txt".into());
     config.tiers = settings.tiers.clone();
     config.galleries = settings.galleries.clone();
-    let paths = Paths::resolve(Some(&dir), None).unwrap();
+    let paths = Paths::resolve(Some(&dir)).unwrap();
     let store = fixture_store(paths, config, &rows, &scenario);
     let ai_timeout = Duration::from_millis(settings.ai_timeout_ms);
     let (endpoint, stop_http, http_thread) = http_fixture(&dir, settings);

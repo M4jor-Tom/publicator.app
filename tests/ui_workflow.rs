@@ -21,7 +21,7 @@ fn app_with_rows(
     tempfile::TempDir,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let paths = Paths::resolve(Some(root.path())).unwrap();
     let config = Config {
         publicable: vec!["images".into()],
         ..Config::default()
@@ -62,7 +62,7 @@ fn search_uses_default_limit_and_all_configured_paths() {
 #[test]
 fn default_search_selects_every_configured_publicable_directory() {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let paths = Paths::resolve(Some(root.path())).unwrap();
     let config = Config {
         publicable: vec!["picked".into(), "other".into()],
         ..Config::default()
@@ -126,7 +126,7 @@ async fn calendar_panel_custom_date_persists_exact_wall_input_without_profile() 
 #[tokio::test]
 async fn a_calendar_panel_profile_that_resets_deviantart_options_says_so() {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::resolve(Some(root.path()), None).unwrap();
+    let paths = Paths::resolve(Some(root.path())).unwrap();
     let config = Config {
         publicable: vec!["images".into()],
         tiers: vec!["Gold".into()],

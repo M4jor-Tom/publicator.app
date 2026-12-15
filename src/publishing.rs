@@ -963,7 +963,7 @@ pub(crate) mod timeout_tests {
         .unwrap();
         std::fs::write(root.path().join("tags.txt"), "tag\n").unwrap();
         let store = crate::store::Store::new(
-            Paths::resolve(Some(root.path()), None).unwrap(),
+            Paths::resolve(Some(root.path())).unwrap(),
             Config {
                 tags: Some("tags.txt".into()),
                 ..Config::default()

@@ -188,7 +188,7 @@ fn run_local_pty(root: &std::path::Path, server: &Server, input: &[u8]) -> std::
 }
 
 #[test]
-fn validate_uses_json_data_dir_config_from_unrelated_cwd() {
+fn validate_uses_the_selected_data_dirs_database_and_config() {
     let root = tempdir().unwrap();
     let cwd = tempdir().unwrap();
     fs::write(
@@ -196,16 +196,18 @@ fn validate_uses_json_data_dir_config_from_unrelated_cwd() {
         "[deviantart]\ntiers=['allowed']\n",
     )
     .unwrap();
-    fs::write(root.path().join("rows.json"), "[]").unwrap();
+    let mut row = common::row(1);
+    row["apparitions"] =
+        json!([{"platformName":"deviantart","state":"unpublished","tiers":["allowed"]}]);
+    fs::write(
+        root.path().join("publications.json"),
+        json!([row]).to_string(),
+    )
+    .unwrap();
+    fs::write(cwd.path().join("publications.json"), "{").unwrap();
     let result = cli(
         cwd.path(),
-        &[
-            "validate",
-            "--data-dir",
-            root.path().to_str().unwrap(),
-            "--json",
-            "rows.json",
-        ],
+        &["validate", "--data-dir", root.path().to_str().unwrap()],
     );
     assert!(
         result.status.success(),
@@ -213,6 +215,83 @@ fn validate_uses_json_data_dir_config_from_unrelated_cwd() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "Valid");
+    assert!(!cli(cwd.path(), &["validate"]).status.success());
+    assert!(cli(root.path(), &["validate"]).status.success());
+}
+
+#[test]
+fn cli_rejects_an_alternate_database_without_touching_either_file() {
+    let f = common::Fixture::new();
+    f.write(json!([common::row(1)]));
+    fs::write(f.path("other.json"), b"[]").unwrap();
+    let before = fs::read(f.path("publications.json")).unwrap();
+    let id = common::id(1);
+    for first in [
+        vec!["validate"],
+        vec!["echo-first"],
+        vec!["generate-meta", "--source", "local", "--model", "invalid"],
+        vec!["da-publish", "--uuid", &id],
+        vec!["delete-publication", "--uuid", &id],
+    ] {
+        let output = cli(
+            f.root.path(),
+            &[first.as_slice(), &["--json", "other.json"]].concat(),
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{first:?}: {error}");
+        assert!(error.contains("unexpected argument '--json'"), "{error}");
+    }
+    assert_eq!(fs::read(f.path("publications.json")).unwrap(), before);
+    assert_eq!(fs::read(f.path("other.json")).unwrap(), b"[]");
+    assert!(!f.path("publications.json.lock").exists());
+    assert!(!f.path("other.json.lock").exists());
+}
+
+#[test]
+fn a_mutation_in_the_selected_data_dir_leaves_the_cwd_database_alone() {
+    let left = common::Fixture::new();
+    let right = common::Fixture::new();
+    let rows = json!([common::row(1)]);
+    left.write(rows.clone());
+    right.write(rows.clone());
+    let result = cli(
+        left.root.path(),
+        &[
+            "delete-publication",
+            "--uuid",
+            &common::id(1),
+            "--data-dir",
+            right.root.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(left.read(), rows);
+    assert_eq!(right.read(), json!([]));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn gui_rejects_the_legacy_database_override_before_startup() {
+    let f = common::Fixture::new();
+    f.write(json!([common::row(1)]));
+    fs::write(f.path("other.json"), b"[]").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_publicator-ui"));
+    command
+        .current_dir(f.root.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["--json", "other.json"]);
+    let output = common::bounded_output(&mut command, std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--json'"));
+    assert_eq!(f.read(), json!([common::row(1)]));
+    assert_eq!(fs::read(f.path("other.json")).unwrap(), b"[]");
+    assert!(!f.path("publications.json.lock").exists());
+    assert!(!f.path("other.json.lock").exists());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 pub mod calendar;
 pub mod describe;
 pub mod drafts;
+mod focus;
 pub mod pick;
 mod preview;
 pub mod prompt;
@@ -12,7 +13,6 @@ use crate::{
     application::{Application as CoreApplication, BatchEvent},
     images::{BasenameIndex, Candidate},
     metadata::{GenerationRequest, LocalStatus, ModelOption, Source, VISION_MODELS},
-    model::has_delivery_success,
     prompts::{PromptArchive, PromptMatch, SearchMatches},
     publish_journal::{AttemptState, AttemptStatus, ReconcileOutcome},
     publishing::{
@@ -39,15 +39,10 @@ use drafts::{Draft, Field, SentDraft};
 pub enum Tab {
     Pick,
     Calendar,
-    Publish,
 }
 
 impl Tab {
-    const ALL: [(Self, &'static str); 3] = [
-        (Self::Pick, "Pick"),
-        (Self::Calendar, "Calendar"),
-        (Self::Publish, "Publish"),
-    ];
+    const ALL: [(Self, &'static str); 2] = [(Self::Pick, "Pick"), (Self::Calendar, "Calendar")];
 
     /// The tab's list widget id: its unique label.
     fn scroll_id(self) -> &'static str {
@@ -78,7 +73,7 @@ fn floating<'a>(
         .into()
 }
 
-fn publish_keyboard_event(
+fn calendar_keyboard_event(
     event: iced::Event,
     status: iced::event::Status,
     _window: iced::window::Id,
@@ -92,21 +87,29 @@ fn publish_keyboard_event(
     else {
         return None;
     };
-    let key = match key {
-        Key::Named(key) => key,
-        Key::Character(c) => return letter_message(&c, status, modifiers),
-        Key::Unidentified => return None,
-    };
+    if matches!(key, Key::Named(Named::Tab))
+        && (modifiers.is_empty() || modifiers == Modifiers::SHIFT)
+    {
+        return Some(Message::CalendarTab {
+            reverse: modifiers.shift(),
+        });
+    }
     if status == iced::event::Status::Captured {
-        return Some(Message::KeyCaptured);
-    }
-    if key == Named::Tab && modifiers == iced::keyboard::Modifiers::SHIFT {
-        return Some(Message::PublishKeyboardNext { reverse: true });
-    }
-    if !modifiers.is_empty() {
         return None;
     }
-    keyboard_message(key)
+    match key {
+        Key::Character(c) => letter_message(&c, status, modifiers),
+        Key::Named(key) if modifiers.is_empty() => calendar_action_key(key),
+        _ => None,
+    }
+}
+
+fn calendar_action_key(key: Named) -> Option<Message> {
+    match key {
+        Named::Space | Named::Enter => Some(Message::CalendarOpenKey),
+        Named::Escape => Some(Message::CalendarEscapeKey),
+        _ => None,
+    }
 }
 
 /// L and U, in either case and without Ctrl, Alt or Super, toggle the focused Calendar card's
@@ -126,17 +129,6 @@ fn letter_message(
         Some(Message::CalendarUnscheduleKey)
     } else {
         None
-    }
-}
-
-fn keyboard_message(key: Named) -> Option<Message> {
-    match key {
-        Named::F6 => Some(Message::PublishKeyboardToggle),
-        Named::Tab => Some(Message::PublishKeyboardNext { reverse: false }),
-        Named::Space => Some(Message::PublishKeyboardToggleCell),
-        Named::Enter => Some(Message::PublishKeyboardEnter),
-        Named::Escape => Some(Message::PublishKeyboardExit),
-        _ => None,
     }
 }
 
@@ -286,11 +278,6 @@ pub enum Message {
         key: String,
         shown: bool,
     },
-    /// On success, the file the row previews from and its cached thumbnail.
-    RowPreviewFinished {
-        uuid: String,
-        result: Result<(PathBuf, PathBuf), String>,
-    },
     /// Shows a file over the whole window until `CloseViewer`.
     OpenViewer {
         path: PathBuf,
@@ -307,6 +294,7 @@ pub enum Message {
     WorkflowFinished {
         message: String,
         result: Result<(), String>,
+        date_input: Option<(String, (String, String))>,
     },
     CustomDate {
         uuid: String,
@@ -362,17 +350,15 @@ pub enum Message {
         platform: &'static str,
         selected: bool,
     },
-    PublishKeyboardToggle,
-    PublishKeyboardNext {
+    CalendarTab {
         reverse: bool,
     },
-    PublishKeyboardToggleCell,
-    /// Enter: opens the focused Calendar card.
-    PublishKeyboardEnter,
-    PublishKeyboardExit,
-    /// A named key a widget, such as a focused text field, already handled.
-    KeyCaptured,
-    /// A Calendar card key (Tab, Enter) to apply once no panel field has the focus.
+    CalendarTabFocused {
+        reverse: bool,
+        focused: bool,
+    },
+    CalendarOpenKey,
+    CalendarEscapeKey,
     CalendarKey(Box<Message>),
     /// L: toggles the focused Calendar card's lock.
     CalendarLockKey,
@@ -393,6 +379,7 @@ pub enum Message {
         selected: bool,
     },
     SaveOptions(String),
+    DiscardOptions(String),
     OptionsSaved {
         uuid: String,
         result: Result<(), String>,
@@ -414,7 +401,6 @@ pub enum Message {
         result: Result<(), String>,
     },
     OpenActualUrl(String),
-    JumpToPublication(String),
     /// A publisher run's completion, stamped with the run that started it.
     PublishFinished(u64, PublishCompletion),
     PromptMatchesFinished(Vec<(PathBuf, PromptMatch)>),
@@ -465,6 +451,22 @@ struct PublishOptionsDraft {
     error: Option<String>,
 }
 
+impl PublishOptionsDraft {
+    fn validated(&self) -> Result<workflow::PlatformOptions, String> {
+        Ok(workflow::PlatformOptions {
+            price: Some(parse_option_price(&self.price)?),
+            tiers: Some(self.tiers.clone()),
+            galleries: Some(self.galleries.clone()),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Navigation {
+    Tab(Tab),
+    Panel(Option<String>),
+}
+
 struct LocalInstallConsent {
     request_id: u64,
     model: ModelOption,
@@ -482,10 +484,8 @@ pub struct App {
     drafts: HashMap<String, Draft>,
     busy: bool,
     result: Option<String>,
-    pending_navigation: Option<Tab>,
+    pending_navigation: Option<Navigation>,
     pending_close: bool,
-    pending_jump: Option<String>,
-    revealed_publication: Option<String>,
     started: Instant,
     load_generation: u64,
     /// The generation of the accepted `LoadFinished` that last set `publications`.
@@ -498,9 +498,7 @@ pub struct App {
     prompt_search: Option<SearchMatches>,
     candidates: Vec<Candidate>,
     previews: HashMap<std::path::PathBuf, Option<Result<std::path::PathBuf, String>>>,
-    row_previews: HashMap<String, Option<Result<std::path::PathBuf, String>>>,
     /// Per row UUID with a thumbnail: the file it previews from (`artwork::preview_source`).
-    row_sources: HashMap<String, PathBuf>,
     /// The image and optional publication description captured when a thumbnail is clicked.
     viewer: Option<(PathBuf, Option<String>)>,
     /// Preview keys (candidate paths, row UUIDs) whose placeholder is on screen.
@@ -530,8 +528,6 @@ pub struct App {
     publish_run: u64,
     pending_publish: bool,
     publish_options: HashMap<String, PublishOptionsDraft>,
-    publish_keyboard_mode: bool,
-    publish_keyboard_focus: Option<(String, &'static str)>,
     publish_locks: Option<HashSet<String>>,
     publish_lock_error: Option<String>,
     publish_attempts: Vec<AttemptStatus>,
@@ -604,8 +600,6 @@ impl App {
             result: None,
             pending_navigation: None,
             pending_close: false,
-            pending_jump: None,
-            revealed_publication: None,
             started: Instant::now(),
             load_generation: 0,
             rows_generation: 0,
@@ -617,8 +611,6 @@ impl App {
             prompt_search: None,
             candidates: Vec::new(),
             previews: HashMap::new(),
-            row_previews: HashMap::new(),
-            row_sources: HashMap::new(),
             viewer: None,
             shown_previews: HashSet::new(),
             description_editors: HashMap::new(),
@@ -645,8 +637,6 @@ impl App {
             publish_run: 0,
             pending_publish: false,
             publish_options: HashMap::new(),
-            publish_keyboard_mode: false,
-            publish_keyboard_focus: None,
             publish_locks: None,
             publish_lock_error: None,
             publish_attempts: Vec::new(),
@@ -725,7 +715,21 @@ impl App {
     pub fn publish_attempts(&self) -> &[AttemptStatus] {
         &self.publish_attempts
     }
-    /// The `<file> — skipped: <reasons>` lines of the last Publish selected press.
+    /// The saved candidate set; draft flushing and fresh-store admission still precede dispatch.
+    pub fn publish_ready_count(&self) -> usize {
+        self.ready_deviantart().count()
+    }
+
+    fn ready_deviantart(&self) -> impl Iterator<Item = &str> {
+        let config = self.application.store().config();
+        self.publications
+            .iter()
+            .flatten()
+            .filter(|row| pending_deviantart(config, row))
+            .filter_map(|row| row["uuid"].as_str())
+    }
+
+    /// The `<file> — skipped: <reasons>` lines of the last publish press.
     pub fn publish_skips(&self) -> &[String] {
         &self.publish_skips
     }
@@ -739,9 +743,6 @@ impl App {
     pub fn calendar_art(&self, uuid: &str) -> Option<(&Path, &str)> {
         let (path, sha512) = self.calendar_artwork.get(uuid)?.as_ref().ok()?;
         Some((path, sha512))
-    }
-    pub fn revealed_publication(&self) -> Option<&str> {
-        self.revealed_publication.as_deref()
     }
     pub fn unresolved_publish_attempts(&self) -> impl Iterator<Item = &AttemptStatus> {
         self.publish_attempts
@@ -759,11 +760,9 @@ impl App {
             uuid: uuid.to_owned(),
             platform: "deviantart".into(),
         };
-        let outcome = if let Some(attempt) = self
-            .publish_attempts
-            .iter()
-            .find(|attempt| attempt.uuid == uuid && attempt.blocks_retry())
-        {
+        let outcome = if let Some(attempt) = self.publish_attempts.iter().find(|attempt| {
+            attempt.database_matches && attempt.uuid == uuid && attempt.blocks_retry()
+        }) {
             let detail = blocked_attempt_detail(attempt);
             PublishCellOutcome {
                 cell,
@@ -786,7 +785,9 @@ impl App {
     fn pending_cell_outcome(&self, cell: PublishCell) -> PublishCellOutcome {
         let uuid = cell.uuid.as_str();
         if let Some(attempt) = self.publish_attempts.iter().find(|attempt| {
-            attempt.uuid == uuid && matches!(&attempt.state, AttemptState::SafeFailed { .. })
+            attempt.database_matches
+                && attempt.uuid == uuid
+                && matches!(&attempt.state, AttemptState::SafeFailed { .. })
         }) {
             let detail = match &attempt.state {
                 AttemptState::SafeFailed { error } => error.clone(),
@@ -925,14 +926,11 @@ impl App {
             | Message::KeepEditing
             | Message::Refresh
             | Message::RetrySave
-            | Message::Tick
-            | Message::JumpToPublication(..) => self.update_navigation(message),
-            Message::PublishKeyboardToggle
-            | Message::PublishKeyboardNext { .. }
-            | Message::PublishKeyboardToggleCell
-            | Message::PublishKeyboardEnter
-            | Message::PublishKeyboardExit
-            | Message::KeyCaptured
+            | Message::Tick => self.update_navigation(message),
+            Message::CalendarTab { .. }
+            | Message::CalendarTabFocused { .. }
+            | Message::CalendarOpenKey
+            | Message::CalendarEscapeKey
             | Message::CalendarKey(..)
             | Message::CalendarLockKey
             | Message::CalendarUnscheduleKey => self.update_keyboard(message),
@@ -980,6 +978,7 @@ impl App {
             | Message::OptionTierChanged { .. }
             | Message::OptionGalleryChanged { .. }
             | Message::SaveOptions(..)
+            | Message::DiscardOptions(..)
             | Message::OptionsSaved { .. } => self.update_options(message),
             Message::ReconcileUrlChanged { .. }
             | Message::ReconcileAttempt { .. }
@@ -997,7 +996,6 @@ impl App {
             | Message::PromptMatchesFinished(..) => self.update_search_results(message),
             Message::PreviewFinished { .. }
             | Message::PreviewShown { .. }
-            | Message::RowPreviewFinished { .. }
             | Message::CalendarPrepared(..)
             | Message::CalendarPreviewFinished { .. }
             | Message::SelectCalendarCard(..)
@@ -1042,13 +1040,10 @@ impl App {
             | Message::Refresh
             | Message::RetrySave
             | Message::Tick
-            | Message::JumpToPublication(..)
-            | Message::PublishKeyboardToggle
-            | Message::PublishKeyboardNext { .. }
-            | Message::PublishKeyboardToggleCell
-            | Message::PublishKeyboardEnter
-            | Message::PublishKeyboardExit
-            | Message::KeyCaptured
+            | Message::CalendarTab { .. }
+            | Message::CalendarTabFocused { .. }
+            | Message::CalendarOpenKey
+            | Message::CalendarEscapeKey
             | Message::CalendarKey(..)
             | Message::CalendarLockKey
             | Message::CalendarUnscheduleKey
@@ -1095,12 +1090,10 @@ impl App {
             Message::PublishLocksFinished(Ok(uuids)) => {
                 self.publish_locks = Some(uuids);
                 self.publish_lock_error = None;
-                self.refresh_keyboard_publish_focus();
             }
             Message::PublishLocksFinished(Err(error)) => {
                 self.publish_locks = None;
                 self.publish_lock_error = Some(error);
-                self.refresh_keyboard_publish_focus();
             }
             Message::PublishStatusesFinished(Ok(attempts)) => {
                 return self.on_publish_statuses_finished_ready(attempts);
@@ -1151,21 +1144,13 @@ impl App {
 
     fn update_navigation(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Navigate(tab) => {
-                self.publish_keyboard_mode = false;
-                self.publish_keyboard_focus = None;
-                self.revealed_publication = None;
-                self.pending_jump = None;
-                return self.navigate(tab);
-            }
-            Message::JumpToPublication(uuid) => return self.jump_to_publication(uuid),
+            Message::Navigate(tab) => return self.navigate(tab),
             Message::CloseRequested => return self.on_close_requested(),
             Message::ConfirmDiscard => {
                 self.drafts.clear();
                 self.publish_options.clear();
                 self.pending_publish = false;
                 self.pending_navigation = None;
-                self.pending_jump = None;
                 return self.close_now();
             }
             Message::KeepEditing => self.pending_close = false,
@@ -1181,86 +1166,90 @@ impl App {
     }
 
     fn update_keyboard(&mut self, message: Message) -> Task<Message> {
-        if self.viewer.is_some() {
+        if self.viewer.is_some() || self.active_tab != Tab::Calendar {
             return Task::none();
         }
-        if self.active_tab == Tab::Calendar {
-            return self.update_calendar_keyboard(message);
-        }
+        use iced::advanced::widget::{operate, operation::focusable};
         match message {
-            Message::PublishKeyboardToggle => return self.on_publish_keyboard_toggle(),
-            Message::PublishKeyboardNext { reverse } => {
-                return self.on_publish_keyboard_next(reverse);
-            }
-            Message::PublishKeyboardToggleCell => return self.on_publish_keyboard_toggle_cell(),
-            Message::PublishKeyboardEnter
-            | Message::CalendarKey(..)
-            | Message::CalendarLockKey
-            | Message::CalendarUnscheduleKey => {}
-            Message::PublishKeyboardExit | Message::KeyCaptured => {
-                self.publish_keyboard_mode = false;
-                self.publish_keyboard_focus = None;
-            }
-            _ => unreachable!("message routed to keyboard handler"),
-        }
-        Task::none()
-    }
-
-    /// A key a widget captured, such as one typed in a panel field, does nothing. Tab and Enter
-    /// reach the board even from a focused field, so while the panel has fields they first ask
-    /// whether one has the focus. L flips the focused card's lock and U unschedules it.
-    fn update_calendar_keyboard(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::KeyCaptured => Task::none(),
-            Message::PublishKeyboardNext { .. } | Message::PublishKeyboardEnter
-                if self
-                    .calendar_selected
-                    .as_deref()
-                    .and_then(|uuid| self.publication(uuid))
-                    .is_some_and(|row| !has_delivery_success(row)) =>
-            {
-                let key = Message::CalendarKey(Box::new(message));
-                iced::advanced::widget::operate(
-                    iced::advanced::widget::operation::focusable::find_focused(),
-                )
-                .collect()
-                .then(move |focused| {
-                    if focused.is_empty() {
-                        Task::done(key.clone())
-                    } else {
-                        Task::none()
-                    }
+            Message::CalendarTab { reverse } => {
+                operate(focusable::count()).map(move |count| Message::CalendarTabFocused {
+                    reverse,
+                    focused: count.focused.is_some(),
                 })
             }
-            Message::CalendarKey(message) => self.calendar_card_key(*message),
-            Message::CalendarLockKey => calendar::lock_key(self),
-            Message::CalendarUnscheduleKey => calendar::unschedule_key(self),
-            message => self.calendar_card_key(message),
+            Message::CalendarTabFocused { reverse, focused } => {
+                self.tab_from_calendar_focus(reverse, focused)
+            }
+            Message::CalendarKey(message) => self.update_calendar_card_key(*message),
+            message => operate(focusable::count()).then(move |count| {
+                if count.focused.is_none() {
+                    Task::done(Message::CalendarKey(Box::new(message.clone())))
+                } else {
+                    Task::none()
+                }
+            }),
         }
     }
 
-    /// Tab/Shift+Tab move the focus through the cards in board order, Enter or Space opens the
-    /// focused card's panel and Escape closes it; during a drag, Escape only cancels the drag.
-    fn calendar_card_key(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::PublishKeyboardExit if self.calendar_drag.is_some() => {
-                self.calendar_drag = None;
-                Task::none()
-            }
-            Message::PublishKeyboardNext { reverse } => {
-                let cards = calendar::card_order(self, calendar::now());
-                self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
-                Task::none()
-            }
-            Message::PublishKeyboardToggleCell | Message::PublishKeyboardEnter => {
-                match self.calendar_focus.clone() {
-                    Some(uuid) => self.update(Message::SelectCalendarCard(Some(uuid))),
-                    None => Task::none(),
+    fn tab_from_calendar_focus(&mut self, reverse: bool, widget_focused: bool) -> Task<Message> {
+        use iced::advanced::widget::{operate, operation::focusable};
+        if !widget_focused
+            && (!reverse || self.calendar_focus.is_some())
+            && self.advance_card_focus(reverse)
+        {
+            return Task::none();
+        }
+        self.calendar_focus = None;
+        let focus = if reverse {
+            iced::widget::operation::focus_previous()
+        } else {
+            iced::widget::operation::focus_next()
+        };
+        focus
+            .chain(focus::reveal())
+            .chain(operate(focusable::count()).then(move |count| {
+                if count.focused.is_some() {
+                    Task::none()
+                } else {
+                    Task::done(Message::CalendarKey(Box::new(
+                        Message::CalendarTabFocused {
+                            reverse,
+                            focused: false,
+                        },
+                    )))
                 }
+            }))
+    }
+
+    fn update_calendar_card_key(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::CalendarOpenKey => self
+                .calendar_focus
+                .clone()
+                .map_or_else(Task::none, |uuid| self.select_calendar_card(Some(uuid))),
+            Message::CalendarLockKey => calendar::lock_key(self),
+            Message::CalendarUnscheduleKey => calendar::unschedule_key(self),
+            Message::CalendarEscapeKey if self.calendar_drag.take().is_none() => {
+                self.select_calendar_card(None)
             }
-            Message::PublishKeyboardExit => self.update(Message::SelectCalendarCard(None)),
+            Message::CalendarTabFocused { reverse, .. } => {
+                self.advance_card_focus(reverse);
+                Task::none()
+            }
             _ => Task::none(),
         }
+    }
+
+    /// Cards retain their board order; traverse stock focusable controls at either end.
+    fn advance_card_focus(&mut self, reverse: bool) -> bool {
+        let cards = calendar::card_order(self, calendar::now());
+        let end = if reverse { cards.first() } else { cards.last() };
+        if end.is_some() && self.calendar_focus.as_ref() == end {
+            self.calendar_focus = None;
+        } else {
+            self.calendar_focus = next_focus(&cards, self.calendar_focus.as_ref(), reverse);
+        }
+        self.calendar_focus.is_some()
     }
 
     fn select_source(&mut self, source: Source) -> Task<Message> {
@@ -1376,6 +1365,14 @@ impl App {
                 selected,
             } => self.on_option_gallery_changed(uuid, value, selected),
             Message::SaveOptions(uuid) => self.save_options_task(uuid),
+            Message::DiscardOptions(uuid) => {
+                if !self.option_controls_locked(&uuid)
+                    && self.publish_options.remove(&uuid).is_some()
+                {
+                    self.result = Some("Discarded unsaved DeviantArt options".into());
+                }
+                Task::none()
+            }
             Message::OptionsSaved { uuid, result } => self.on_options_saved(uuid, result),
             _ => unreachable!("message routed to options handler"),
         }
@@ -1399,8 +1396,6 @@ impl App {
     fn update_reconciliation(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ReconcileUrlChanged { attempt_id, value } => {
-                self.publish_keyboard_mode = false;
-                self.publish_keyboard_focus = None;
                 self.reconcile_urls.insert(attempt_id, value);
             }
             Message::ReconcileAttempt {
@@ -1515,12 +1510,8 @@ impl App {
             return Task::none();
         }
         self.shown_previews.insert(key);
-        // Each loader takes only its own keys: candidate paths, row UUIDs or Calendar cards.
-        Task::batch([
-            pick::preview_tasks(self),
-            describe::preview_tasks(self),
-            calendar::preview_tasks(self),
-        ])
+        // Each loader takes only its own keys: candidate paths or Calendar cards.
+        Task::batch([pick::preview_tasks(self), calendar::preview_tasks(self)])
     }
 
     fn update_viewer(&mut self, message: Message) -> Task<Message> {
@@ -1591,24 +1582,13 @@ impl App {
                 self.calendar_previews.insert(uuid, Some(result));
                 return calendar::preview_tasks(self);
             }
-            Message::SelectCalendarCard(uuid) => {
-                self.calendar_selected = uuid;
-                return calendar::preview_tasks(self);
-            }
+            Message::SelectCalendarCard(uuid) => return self.select_calendar_card(uuid),
             // Each finished preview frees a slot: keep filling the on-screen placeholders.
             Message::PreviewFinished { source, result } => {
                 self.previews.insert(source, Some(result));
                 return pick::preview_tasks(self);
             }
             Message::PreviewShown { key, shown } => return self.on_preview_shown(key, shown),
-            Message::RowPreviewFinished { uuid, result } => {
-                let result = result.map(|(source, thumb)| {
-                    self.row_sources.insert(uuid.clone(), source);
-                    thumb
-                });
-                self.row_previews.insert(uuid, Some(result));
-                return describe::preview_tasks(self);
-            }
             Message::OpenViewer { .. }
             | Message::CloseViewer
             | Message::ViewerWheel
@@ -1620,20 +1600,70 @@ impl App {
         Task::none()
     }
 
+    fn select_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
+        if self.calendar_selected != uuid
+            && let Some(current) = self.calendar_selected.as_deref()
+        {
+            let options_dirty = self.has_dirty_options(current);
+            if options_dirty || self.drafts.get(current).is_some_and(Draft::is_dirty) {
+                let metadata_saving = self.drafts.values().any(Draft::is_saving);
+                if self.busy && !metadata_saving {
+                    self.result =
+                        Some("Wait for the current operation before leaving this card".into());
+                    return Task::none();
+                }
+                let current = current.to_owned();
+                self.pending_navigation = Some(Navigation::Panel(uuid));
+                if options_dirty && !self.busy {
+                    return self.save_options_task(current);
+                }
+                return self.continue_after_drafts();
+            }
+        }
+        self.show_calendar_card(uuid)
+    }
+
+    fn show_calendar_card(&mut self, uuid: Option<String>) -> Task<Message> {
+        let changed = self.calendar_selected != uuid;
+        self.calendar_selected = uuid;
+        let thumbnails = calendar::preview_tasks(self);
+        if changed && self.calendar_selected.is_some() {
+            Task::batch([
+                thumbnails,
+                iced::widget::operation::scroll_to(
+                    calendar::PANEL_SCROLL,
+                    iced::widget::scrollable::AbsoluteOffset::<f32>::default(),
+                ),
+            ])
+        } else {
+            thumbnails
+        }
+    }
+
     fn on_workflow_finished(
         &mut self,
         message: String,
         result: Result<(), String>,
+        date_input: Option<(String, (String, String))>,
     ) -> Task<Message> {
         self.busy = false;
         match result {
             Ok(()) => {
+                if let Some((uuid, input)) = date_input {
+                    self.clear_saved_date_input(&uuid, &input);
+                }
                 self.result = Some(message);
                 return self.reload_task();
             }
             Err(error) => self.result = Some(format!("{message}: {error}")),
         }
         Task::none()
+    }
+
+    fn clear_saved_date_input(&mut self, uuid: &str, input: &(String, String)) {
+        if self.custom_dates.get(uuid) == Some(input) {
+            self.custom_dates.remove(uuid);
+        }
     }
 
     fn update_pick(&mut self, message: Message) -> Task<Message> {
@@ -1659,9 +1689,11 @@ impl App {
             }
             Message::ConfirmDelete => return pick::delete_task(self),
             Message::CancelDelete => self.pending_delete = None,
-            Message::WorkflowFinished { message, result } => {
-                return self.on_workflow_finished(message, result);
-            }
+            Message::WorkflowFinished {
+                message,
+                result,
+                date_input,
+            } => return self.on_workflow_finished(message, result, date_input),
             _ => unreachable!("message routed to pick handler"),
         }
         Task::none()
@@ -1725,8 +1757,9 @@ impl App {
                     self.drafts.remove(&uuid);
                     self.description_editors.remove(&uuid);
                     self.custom_dates.remove(&uuid);
+                    self.publish_options.remove(&uuid);
                 }
-                return self.on_workflow_finished("Deleted publication".into(), result);
+                return self.on_workflow_finished("Deleted publication".into(), result, None);
             }
             _ => unreachable!("message routed to publication delete handler"),
         }
@@ -1785,7 +1818,6 @@ impl App {
                 *kept = None;
             }
         }
-        self.refresh_keyboard_publish_focus();
         self.load_error = None;
         self.search_authorized = true;
         self.calendar_preparing = false;
@@ -1796,7 +1828,7 @@ impl App {
         self.artwork_index = Default::default();
         let shown = match self.active_tab {
             Tab::Calendar => calendar::prepare_task(self),
-            _ => describe::preview_tasks(self),
+            Tab::Pick => Task::none(),
         };
         // Candidates without a label (cleared by Refresh) resolve again, after its invalidation.
         Task::batch([shown, prompt_tasks(self)])
@@ -1804,13 +1836,7 @@ impl App {
 
     fn close_after_status_refresh(&mut self) -> Task<Message> {
         if self.pending_close {
-            if self.any_dirty() {
-                return self.save_next_dirty();
-            }
-            if self.publish_options.values().any(|options| options.dirty) {
-                return self.save_next_options();
-            }
-            return self.close_now();
+            return self.continue_after_drafts();
         }
         Task::none()
     }
@@ -1822,13 +1848,12 @@ impl App {
         self.publish_locks = Some(
             attempts
                 .iter()
-                .filter(|attempt| attempt.blocks_retry())
+                .filter(|attempt| attempt.database_matches && attempt.blocks_retry())
                 .map(|attempt| attempt.uuid.clone())
                 .collect(),
         );
         self.publish_lock_error = None;
         self.publish_attempts = attempts;
-        self.refresh_keyboard_publish_focus();
         self.close_after_status_refresh()
     }
 
@@ -1836,49 +1861,7 @@ impl App {
         self.publish_locks = None;
         self.publish_lock_error = Some(error);
         self.publish_attempts.clear();
-        self.refresh_keyboard_publish_focus();
         self.close_after_status_refresh()
-    }
-
-    fn on_publish_keyboard_toggle(&mut self) -> Task<Message> {
-        if self.active_tab != Tab::Publish {
-            return Task::none();
-        }
-        if self.publish_keyboard_mode {
-            self.publish_keyboard_mode = false;
-            self.publish_keyboard_focus = None;
-        } else {
-            self.publish_keyboard_mode = true;
-            self.publish_keyboard_focus = self.keyboard_publish_cells().first().cloned();
-        }
-        Task::none()
-    }
-
-    fn on_publish_keyboard_next(&mut self, reverse: bool) -> Task<Message> {
-        if !self.publish_keyboard_mode {
-            return Task::none();
-        }
-        let cells = self.keyboard_publish_cells();
-        self.publish_keyboard_focus =
-            next_focus(&cells, self.publish_keyboard_focus.as_ref(), reverse);
-        Task::none()
-    }
-
-    fn on_publish_keyboard_toggle_cell(&mut self) -> Task<Message> {
-        if !self.publish_keyboard_mode || self.active_tab != Tab::Publish {
-            return Task::none();
-        }
-        let Some((uuid, platform)) = self.publish_keyboard_focus.clone() else {
-            return Task::none();
-        };
-        let Some(row) = self.publication(&uuid) else {
-            return Task::none();
-        };
-        let config = self.application.store().config();
-        let publish::Delivery::Pending(pending) = publish::delivery(config, row, platform) else {
-            return Task::none();
-        };
-        self.change_platform_selection(Some(uuid), platform.to_owned(), pending.is_none())
     }
 
     fn on_confirm_local_install(&mut self) -> Task<Message> {
@@ -2076,35 +2059,34 @@ impl App {
         Task::none()
     }
 
-    fn continue_after_options(&mut self) -> Task<Message> {
-        if let Some(tab) = self.pending_navigation.take() {
-            if self.any_dirty() {
-                self.pending_navigation = Some(tab);
-                return self.save_next_dirty();
-            }
-            let reveal = self.pending_jump.take();
-            return self.activate_tab(tab, reveal);
-        }
-        if self.pending_publish && !self.any_dirty() {
-            self.pending_publish = false;
-            return self.publish_selected_task();
-        }
-        if self.pending_close && !self.any_dirty() {
-            return self.close_now();
+    fn draft_action_pending(&self) -> bool {
+        self.pending_navigation.is_some() || self.pending_publish || self.pending_close
+    }
+
+    fn continue_after_drafts(&mut self) -> Task<Message> {
+        // Metadata can become dirty while options are saving. Check both draft types again
+        // after each completion before resuming the requested action.
+        if self.busy {
+            return Task::none();
         }
         if self.any_dirty() {
             return self.save_next_dirty();
         }
-        Task::none()
-    }
-
-    fn continue_after_drafts(&mut self) -> Task<Message> {
-        if (self.pending_navigation.is_some() || self.pending_publish || self.pending_close)
-            && self.publish_options.values().any(|options| options.dirty)
+        if self.draft_action_pending() && self.publish_options.values().any(|options| options.dirty)
         {
             return self.save_next_options();
         }
-        self.continue_after_options()
+        if let Some(destination) = self.pending_navigation.take() {
+            return self.finish_navigation(destination);
+        }
+        if self.pending_publish {
+            self.pending_publish = false;
+            return self.publish_selected_task();
+        }
+        if self.pending_close {
+            return self.close_now();
+        }
+        Task::none()
     }
 
     fn on_save_finished(
@@ -2135,7 +2117,6 @@ impl App {
                     draft.failed(&sent);
                     self.result = Some(format!("Save failed for {uuid}: {error}"));
                     self.pending_navigation = None;
-                    self.pending_jump = None;
                     self.pending_publish = false;
                     self.pending_generation = None;
                     self.pending_generation_batch = None;
@@ -2182,10 +2163,11 @@ impl App {
                     .as_deref()
                     .unwrap_or("Checking unresolved publish attempts"),
             )
-        } else if self
-            .publish_locks
-            .as_ref()
-            .is_some_and(|locks| !locks.is_empty())
+        } else if self.unresolved_publish_attempts().next().is_some()
+            || self
+                .publish_locks
+                .as_ref()
+                .is_some_and(|locks| !locks.is_empty())
         {
             Some("Reconcile unresolved attempts before retrying")
         } else if !self
@@ -2259,8 +2241,6 @@ impl App {
     }
 
     fn on_option_price_changed(&mut self, uuid: String, value: String) -> Task<Message> {
-        self.publish_keyboard_mode = false;
-        self.publish_keyboard_focus = None;
         if self.options_locked(&uuid) {
             return Task::none();
         }
@@ -2279,8 +2259,6 @@ impl App {
         value: String,
         selected: bool,
     ) -> Task<Message> {
-        self.publish_keyboard_mode = false;
-        self.publish_keyboard_focus = None;
         if self.options_locked(&uuid) || !self.application.store().config().tiers.contains(&value) {
             return Task::none();
         }
@@ -2299,8 +2277,6 @@ impl App {
         value: String,
         selected: bool,
     ) -> Task<Message> {
-        self.publish_keyboard_mode = false;
-        self.publish_keyboard_focus = None;
         if self.options_locked(&uuid)
             || !self.application.store().config().galleries.contains(&value)
         {
@@ -2320,7 +2296,11 @@ impl App {
         if let Some(options) = self.publish_options.get_mut(&uuid) {
             match result {
                 Ok(()) => {
+                    let saved = options.validated();
                     self.publish_options.remove(&uuid);
+                    if let Ok(saved) = saved {
+                        self.remember_saved_options(&uuid, saved);
+                    }
                     self.result = Some(format!("Saved publishing options for {uuid}"));
                 }
                 Err(error) => {
@@ -2329,26 +2309,35 @@ impl App {
                     self.pending_publish = false;
                     self.pending_navigation = None;
                     self.pending_close = false;
-                    self.pending_jump = None;
                     return Task::none();
                 }
             }
         }
+        if self.draft_action_pending() {
+            return self.continue_after_drafts();
+        }
         if self.publish_options.values().any(|options| options.dirty) {
             return self.save_next_options();
         }
-        if self.pending_publish {
-            self.pending_publish = false;
-            return self.publish_selected_task();
-        }
-        if let Some(tab) = self.pending_navigation.take() {
-            let reveal = self.pending_jump.take();
-            return self.activate_tab(tab, reveal);
-        }
-        if self.pending_close {
-            return self.close_now();
-        }
         self.reload_task()
+    }
+
+    // Keep options current even if a subsequent metadata save fails before the reload.
+    fn remember_saved_options(&mut self, uuid: &str, saved: workflow::PlatformOptions) {
+        let pending = self
+            .publications
+            .iter_mut()
+            .flatten()
+            .find(|row| row["uuid"].as_str() == Some(uuid))
+            .and_then(|row| row.get_mut("apparitions")?.as_array_mut())
+            .and_then(|entries| {
+                entries.iter_mut().find(|entry| {
+                    entry["platformName"] == "deviantart" && entry["state"] == "unpublished"
+                })
+            });
+        if let Some(entry) = pending {
+            workflow::apply_options(entry, saved);
+        }
     }
 
     fn on_reconcile_attempt(
@@ -2422,11 +2411,11 @@ impl App {
         if self.any_dirty() {
             self.pending_close = true;
             self.result = Some("Saving drafts before close…".into());
-            return self.save_next_dirty();
+            return self.continue_after_drafts();
         }
         if self.publish_options.values().any(|options| options.dirty) {
             self.pending_close = true;
-            return self.save_next_options();
+            return self.continue_after_drafts();
         }
         self.close_now()
     }
@@ -2495,34 +2484,30 @@ impl App {
             return Task::none();
         }
         if self.any_dirty() {
-            self.pending_navigation = Some(tab);
+            self.pending_navigation = Some(Navigation::Tab(tab));
             return self.save_next_dirty();
         }
         if self.publish_options.values().any(|options| options.dirty) {
-            self.pending_navigation = Some(tab);
+            self.pending_navigation = Some(Navigation::Tab(tab));
             return self.save_next_options();
         }
-        self.activate_tab(tab, None)
+        self.activate_tab(tab)
     }
 
-    fn activate_tab(&mut self, tab: Tab, reveal: Option<String>) -> Task<Message> {
-        calendar::end_glide(self);
-        if tab != Tab::Publish {
-            self.publish_keyboard_mode = false;
-            self.publish_keyboard_focus = None;
+    fn finish_navigation(&mut self, destination: Navigation) -> Task<Message> {
+        match destination {
+            Navigation::Tab(tab) => self.activate_tab(tab),
+            Navigation::Panel(uuid) => self.show_calendar_card(uuid),
         }
+    }
+
+    fn activate_tab(&mut self, tab: Tab) -> Task<Message> {
+        calendar::end_glide(self);
         self.active_tab = tab;
         // The new tab's placeholders report themselves; the old tab's never report hiding.
         self.shown_previews.clear();
-        // Calendar first opens on today's week; afterwards it resumes like every tab.
-        let first_calendar =
-            tab == Tab::Calendar && reveal.is_none() && !self.scroll_offsets.contains_key(&tab);
-        // A revealed publication is moved first in its list, so it shows at the top.
-        let offset = match reveal {
-            Some(_) => Default::default(),
-            None => self.scroll_offsets.get(&tab).copied().unwrap_or_default(),
-        };
-        self.revealed_publication = reveal;
+        let first_calendar = tab == Tab::Calendar && !self.scroll_offsets.contains_key(&tab);
+        let offset = self.scroll_offsets.get(&tab).copied().unwrap_or_default();
         let scroll = iced::widget::operation::scroll_to(tab.scroll_id(), offset);
         match tab {
             Tab::Calendar if first_calendar => Task::batch([
@@ -2542,30 +2527,6 @@ impl App {
         }
     }
 
-    fn jump_to_publication(&mut self, uuid: String) -> Task<Message> {
-        let Some(row) = self.publication(&uuid) else {
-            self.result = Some(format!("Publication not found: {uuid}"));
-            return Task::none();
-        };
-        if !workflow::listed_in_publish(self.application.store().config(), row) {
-            self.result = Some(format!(
-                "Not listed in Publish: {uuid} is dated before every platform's start date"
-            ));
-            return Task::none();
-        }
-        self.pending_jump = Some(uuid.clone());
-        if self.any_dirty() {
-            self.pending_navigation = Some(Tab::Publish);
-            return self.save_next_dirty();
-        }
-        if self.publish_options.values().any(|options| options.dirty) {
-            self.pending_navigation = Some(Tab::Publish);
-            return self.save_next_options();
-        }
-        self.pending_jump = None;
-        self.activate_tab(Tab::Publish, Some(uuid))
-    }
-
     fn change_platform_selection(
         &mut self,
         uuid: Option<String>,
@@ -2576,13 +2537,20 @@ impl App {
             self.publish_result = Some("Platform selection is locked by an active operation, unavailable publish status, or an unresolved attempt".into());
             return Task::none();
         }
+        let dirty_options = self.dirty_option_ids();
         let application = self.application.clone();
         self.busy = true;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     application.mutate(uuid.as_deref(), |store| {
-                        workflow::select(store, uuid.as_deref(), &platform, selected)
+                        workflow::select_guarded(
+                            store,
+                            uuid.as_deref(),
+                            &platform,
+                            selected,
+                            &dirty_options,
+                        )
                     })
                 })
                 .await
@@ -2590,10 +2558,30 @@ impl App {
                 .map_err(|error| error.to_string())
             },
             |result| Message::WorkflowFinished {
-                message: "Saved platform selection".into(),
+                message: if result.is_ok() {
+                    "Saved platform selection"
+                } else {
+                    "Could not save platform selection"
+                }
+                .into(),
                 result,
+                date_input: None,
             },
         )
+    }
+
+    fn has_dirty_options(&self, uuid: &str) -> bool {
+        self.publish_options
+            .get(uuid)
+            .is_some_and(|options| options.dirty)
+    }
+
+    fn dirty_option_ids(&self) -> HashSet<String> {
+        self.publish_options
+            .iter()
+            .filter(|(_, options)| options.dirty)
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
     }
 
     fn selection_locked(&self, uuid: Option<&str>) -> bool {
@@ -2608,46 +2596,13 @@ impl App {
             })
     }
 
-    fn refresh_keyboard_publish_focus(&mut self) {
-        if !self.publish_keyboard_mode {
-            return;
-        }
-        let cells = self.keyboard_publish_cells();
-        if !self
-            .publish_keyboard_focus
-            .as_ref()
-            .is_some_and(|focus| cells.contains(focus))
-        {
-            self.publish_keyboard_focus = cells.first().cloned();
-        }
-    }
-
-    fn keyboard_publish_cells(&self) -> Vec<(String, &'static str)> {
-        let config = self.application.store().config();
-        publish::ordered_rows(
-            self.publications.as_deref().unwrap_or_default(),
-            config,
-            self.revealed_publication(),
-        )
-        .into_iter()
-        .flat_map(|publication| {
-            let uuid = publication["uuid"].as_str().unwrap_or_default();
-            workflow::SELECTION_PLATFORMS
-                .into_iter()
-                .filter(move |platform| {
-                    !self.selection_locked(Some(uuid))
-                        && matches!(
-                            publish::delivery(config, publication, platform),
-                            publish::Delivery::Pending(_)
-                        )
-                })
-                .map(move |platform| (uuid.to_owned(), platform))
-        })
-        .collect()
+    fn option_controls_locked(&self, uuid: &str) -> bool {
+        // A date save can reset profile defaults. Do not edit a draft from its old rows.
+        self.rows_generation != self.load_generation || self.selection_locked(Some(uuid))
     }
 
     fn options_locked(&self, uuid: &str) -> bool {
-        self.selection_locked(Some(uuid))
+        self.option_controls_locked(uuid)
             || !self.publication(uuid).is_some_and(|row| {
                 matches!(
                     publish::delivery(self.application.store().config(), row, "deviantart"),
@@ -2747,21 +2702,15 @@ impl App {
         if self.publish_active {
             return self.options_save_error(uuid, "Publishing options are busy".into());
         }
-        self.ensure_publish_options(&uuid);
         let Some(options) = self.publish_options.get(&uuid) else {
             return Task::none();
         };
         if !options.dirty {
             return Task::none();
         }
-        let price = match parse_option_price(&options.price) {
-            Ok(price) => Some(price),
+        let options = match options.validated() {
+            Ok(options) => options,
             Err(error) => return self.options_save_error(uuid, error),
-        };
-        let options = crate::workflow::PlatformOptions {
-            price,
-            tiers: Some(options.tiers.clone()),
-            galleries: Some(options.galleries.clone()),
         };
         if let Some(error) = self.options_lock_error(&uuid) {
             return self.options_save_error(uuid, error);
@@ -2772,18 +2721,6 @@ impl App {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let data_dir = application.store().paths().data_dir.clone();
-                    let _lock = crate::publish_journal::publisher_lock(&data_dir)?;
-                    let journal = crate::publish_journal::PublishJournal::new(&data_dir)?;
-                    if journal
-                        .blocked_attempts_locked(application.store())?
-                        .iter()
-                        .any(|attempt| attempt.uuid == save_uuid)
-                    {
-                        return Err(crate::error::Error::ReconciliationRequired(
-                            "unresolved publish attempt blocks option edits".into(),
-                        ));
-                    }
                     application.mutate(Some(&save_uuid), |store| {
                         crate::workflow::save_options(store, &save_uuid, options)
                     })
@@ -2807,14 +2744,11 @@ impl App {
             .iter()
             .filter_map(|row| publish::skip_line(config, row))
             .collect();
-        let cells: Vec<_> = rows
-            .iter()
-            .filter(|row| pending_deviantart(config, row))
-            .filter_map(|row| {
-                Some(PublishCell {
-                    uuid: row["uuid"].as_str()?.to_owned(),
-                    platform: "deviantart".into(),
-                })
+        let cells: Vec<_> = self
+            .ready_deviantart()
+            .map(|uuid| PublishCell {
+                uuid: uuid.to_owned(),
+                platform: "deviantart".into(),
             })
             .collect();
         if cells.is_empty() {
@@ -2865,10 +2799,6 @@ impl App {
             (draft.is_dirty() && !draft.is_saving()).then(|| (uuid.clone(), draft.begin_save()))
         }) {
             return self.save_task(uuid, sent);
-        }
-        if let Some(tab) = self.pending_navigation.take() {
-            let reveal = self.pending_jump.take();
-            return self.activate_tab(tab, reveal);
         }
         Task::none()
     }
@@ -3104,18 +3034,6 @@ impl App {
         self.drafts.values().any(Draft::is_dirty)
     }
 
-    /// A row's thumbnail (`style::art`), opening the file it previews from.
-    fn row_art(&self, uuid: &str, height: f32) -> Element<'_, Message> {
-        style::art(
-            self.row_previews.get(uuid),
-            self.row_sources.get(uuid).map(PathBuf::as_path),
-            false,
-            height,
-            uuid,
-            Some(uuid),
-        )
-    }
-
     fn publication(&self, uuid: &str) -> Option<&Value> {
         self.publications
             .as_ref()?
@@ -3128,8 +3046,8 @@ impl App {
             iced::time::every(Duration::from_millis(50)).map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::CloseRequested),
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size.width)),
-            if self.viewer.is_none() {
-                iced::event::listen_with(publish_keyboard_event)
+            if self.viewer.is_none() && self.active_tab == Tab::Calendar {
+                iced::event::listen_with(calendar_keyboard_event)
             } else {
                 Subscription::none()
             },
@@ -3138,25 +3056,15 @@ impl App {
         ])
     }
 
-    /// The count a tab's label shows, if any.
-    fn tab_count(&self, rows: &[Value], tab: Tab) -> Option<usize> {
-        match tab {
-            Tab::Pick => Some(self.candidates.len()),
-            Tab::Publish => {
-                Some(publish::ordered_rows(rows, self.application.store().config(), None).len())
-            }
-            Tab::Calendar => None,
-        }
-    }
-
-    fn loaded_view(&self, rows: &[Value]) -> Element<'_, Message> {
+    fn loaded_view(&self) -> Element<'_, Message> {
         let mut header = row![text("Publish next").font(style::BOLD)]
             .spacing(8)
             .align_y(iced::Alignment::Center);
         for (tab, label) in Tab::ALL {
-            let label = match self.tab_count(rows, tab) {
-                Some(n) => format!("{label} ({n})"),
-                None => label.to_owned(),
+            let label = if tab == Tab::Pick {
+                format!("{label} ({})", self.candidates.len())
+            } else {
+                label.to_owned()
             };
             let control = button(text(label)).style(style::tab(tab == self.active_tab));
             header = header.push(if tab == self.active_tab {
@@ -3170,7 +3078,6 @@ impl App {
         }
         let mut content = column![match self.active_tab {
             Tab::Pick => pick::view(self),
-            Tab::Publish => publish::view(self),
             Tab::Calendar => calendar::view(self),
         }]
         .spacing(16)
@@ -3186,7 +3093,7 @@ impl App {
             );
         }
         let footer = row![
-            button("Refresh").on_press(Message::Refresh),
+            button("Refresh").on_press_maybe((!self.publish_active).then_some(Message::Refresh)),
             button("Retry save").on_press(Message::RetrySave),
             button("Keep editing").on_press(Message::KeepEditing),
             button("Discard drafts and close").on_press(Message::ConfirmDiscard),
@@ -3223,13 +3130,13 @@ impl App {
             .padding(24)
             .into();
         }
-        let Some(rows) = &self.publications else {
+        let Some(_) = &self.publications else {
             return container(text("Loading publications…")).padding(24).into();
         };
         if !self.search_authorized {
             return container(text("Loading publications…")).padding(24).into();
         }
-        self.loaded_view(rows)
+        self.loaded_view()
     }
 }
 
@@ -3353,21 +3260,6 @@ fn blocked_attempt_detail(attempt: &AttemptStatus) -> String {
     }
 }
 
-fn revealed_rows<'a>(
-    rows: impl Iterator<Item = &'a Value>,
-    target: Option<&str>,
-) -> Vec<&'a Value> {
-    let mut rows: Vec<_> = rows.collect();
-    if let Some(target) = target
-        && let Some(index) = rows
-            .iter()
-            .position(|row| row.get("uuid").and_then(Value::as_str) == Some(target))
-    {
-        rows.swap(0, index);
-    }
-    rows
-}
-
 /// Remove `key` from `set` if present, else insert it.
 fn toggle<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, key: T) {
     if !set.remove(&key) {
@@ -3436,137 +3328,9 @@ mod tests {
     }
 
     #[test]
-    fn publish_keyboard_listener_keeps_captured_editor_keys_and_maps_cell_navigation() {
-        let window = iced::window::Id::unique();
-        assert!(matches!(
-            publish_keyboard_event(
-                key_event(Named::Tab, iced::keyboard::Modifiers::NONE),
-                iced::event::Status::Ignored,
-                window,
-            ),
-            Some(Message::PublishKeyboardNext { reverse: false })
-        ));
-        assert!(matches!(
-            publish_keyboard_event(
-                key_event(Named::Tab, iced::keyboard::Modifiers::SHIFT),
-                iced::event::Status::Ignored,
-                window,
-            ),
-            Some(Message::PublishKeyboardNext { reverse: true })
-        ));
-        assert!(matches!(
-            publish_keyboard_event(
-                key_event(Named::Space, iced::keyboard::Modifiers::NONE),
-                iced::event::Status::Captured,
-                window,
-            ),
-            Some(Message::KeyCaptured)
-        ));
-        assert!(matches!(
-            publish_keyboard_event(
-                key_event(Named::Space, iced::keyboard::Modifiers::NONE),
-                iced::event::Status::Ignored,
-                window,
-            ),
-            Some(Message::PublishKeyboardToggleCell)
-        ));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn publish_keyboard_navigation_uses_stable_cells_and_respects_locks() {
-        use serde_json::{Value, json};
-
-        let (mut app, _root) = app();
-        let id = |suffix: u8| format!("00000000-0000-4000-8000-{suffix:012}");
-        let publication = |uuid: String, apparitions: Value| {
-            json!({
-                "uuid": uuid,
-                "title": "Title",
-                "description": "Description",
-                "submissionTimestamp": 1700000000,
-                "apparitionTimestampIfDifferentThanSubmission": 1700000000,
-                "files": [],
-                "apparitions": apparitions,
-            })
-        };
-        let rows = vec![
-            publication(
-                id(1),
-                json!([{"platformName":"deviantart","state":"unpublished"}]),
-            ),
-            publication(id(2), json!([])),
-            publication(
-                id(3),
-                json!([{"platformName":"deviantart","state":"published_or_scheduled","url":"https://example.test/locked"}]),
-            ),
-            publication(
-                id(4),
-                json!([{"platformName":"deviantart","state":"unpublished"}]),
-            ),
-        ];
-        app.application
-            .store()
-            .mutate(|saved| {
-                *saved = rows.clone();
-                Ok(())
-            })
-            .unwrap();
-        app.publications = Some(rows);
-        app.active_tab = Tab::Publish;
-        app.publish_locks = Some(HashSet::from([id(4)]));
-
-        let _ = app.update(Message::PublishKeyboardToggle);
-        assert!(app.publish_keyboard_mode);
-        assert_eq!(app.publish_keyboard_focus, Some((id(1), "deviantart")));
-        let _ = app.update(Message::PublishKeyboardNext { reverse: false });
-        assert_eq!(app.publish_keyboard_focus, Some((id(1), "subscribestar")));
-        let _ = app.update(Message::PublishKeyboardNext { reverse: true });
-        assert_eq!(app.publish_keyboard_focus, Some((id(1), "deviantart")));
-        let _ = app.update(Message::PublishKeyboardNext { reverse: true });
-        assert_eq!(app.publish_keyboard_focus, Some((id(3), "subscribestar")));
-
-        let task = app.update(Message::PublishKeyboardToggleCell);
-        dispatch(&mut app, task).await;
-        let saved = app.application.store().read().unwrap();
-        assert_eq!(saved[1]["apparitions"], json!([]));
-        assert_eq!(
-            saved[2]["apparitions"][1],
-            json!({"platformName":"subscribestar","state":"unpublished"})
-        );
-        assert_eq!(saved[0]["apparitions"][0]["state"], "unpublished");
-        assert_eq!(
-            saved[2]["apparitions"][0]["state"],
-            "published_or_scheduled"
-        );
-        assert_eq!(saved[3]["apparitions"][0]["state"], "unpublished");
-
-        app.publish_locks = Some(HashSet::from([id(1), id(2), id(3), id(4)]));
-        let before = std::fs::read(&app.application.store().paths().json).unwrap();
-        let task = app.update(Message::PublishKeyboardToggleCell);
-        assert!(iced_runtime::task::into_stream(task).is_none());
-        assert!(app.publish_result.as_deref().unwrap().contains("locked"));
-        assert_eq!(
-            std::fs::read(&app.application.store().paths().json).unwrap(),
-            before
-        );
-        let _ = app.update(Message::PublishLocksFinished(Ok(HashSet::from([
-            id(1),
-            id(2),
-            id(3),
-            id(4),
-        ]))));
-        assert!(app.keyboard_publish_cells().is_empty());
-        assert!(app.publish_keyboard_focus.is_none());
-
-        let _ = app.update(Message::PublishKeyboardExit);
-        assert!(!app.publish_keyboard_mode);
-        assert!(app.publish_keyboard_focus.is_none());
-    }
-
-    #[test]
-    fn tabs_read_pick_calendar_publish_and_scroll_by_their_labels() {
+    fn tabs_read_pick_calendar_and_scroll_by_their_labels() {
         let labels = Tab::ALL.map(|(_, label)| label);
-        assert_eq!(labels, ["Pick", "Calendar", "Publish"]);
+        assert_eq!(labels, ["Pick", "Calendar"]);
         for (tab, label) in Tab::ALL {
             assert_eq!(tab.scroll_id(), label);
         }
@@ -3575,7 +3339,7 @@ mod tests {
     #[test]
     fn viewer_opens_and_closes_on_the_same_tab() {
         let (mut app, _root) = app();
-        app.active_tab = Tab::Publish;
+        app.active_tab = Tab::Pick;
         let _ = app.update(Message::OpenViewer {
             path: PathBuf::from("/art/a.png"),
             publication: None,
@@ -3583,27 +3347,7 @@ mod tests {
         assert_eq!(app.viewer, Some((PathBuf::from("/art/a.png"), None)));
         let _ = app.update(Message::CloseViewer);
         assert!(app.viewer.is_none());
-        assert_eq!(app.active_tab, Tab::Publish);
-    }
-
-    #[test]
-    fn viewer_escape_closes_it_before_publish_keyboard_mode() {
-        let (mut app, _root) = app();
-        app.active_tab = Tab::Publish;
-        app.publish_keyboard_mode = true;
-        let _ = app.update(Message::OpenViewer {
-            path: PathBuf::from("/art/a.png"),
-            publication: None,
-        });
-        let _ = app.update(Message::PublishKeyboardToggle);
-        let _ = app.update(Message::PublishKeyboardExit);
-        assert!(app.publish_keyboard_mode);
-        assert!(app.viewer.is_some());
-        let _ = app.update(Message::ViewerKey(Named::Escape, Modifiers::NONE, 760.0));
-        assert!(app.viewer.is_none());
-        assert!(app.publish_keyboard_mode);
-        let _ = app.update(Message::PublishKeyboardExit);
-        assert!(!app.publish_keyboard_mode);
+        assert_eq!(app.active_tab, Tab::Pick);
     }
 
     #[test]
@@ -3942,7 +3686,7 @@ mod tests {
     fn phase_switch_waits_for_successful_flush() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Publish));
+        let _task = app.update(Message::Navigate(Tab::Calendar));
         assert_eq!(app.active_tab, Tab::Pick);
         assert!(app.busy);
         let _task = app.update(Message::SaveFinished {
@@ -3950,7 +3694,7 @@ mod tests {
             sent: sent(),
             result: Ok(()),
         });
-        assert_eq!(app.active_tab, Tab::Publish);
+        assert_eq!(app.active_tab, Tab::Calendar);
         assert!(!app.any_dirty());
         assert_eq!(
             app.drafts.get("id").unwrap().last_sent(Field::Title),
@@ -3962,7 +3706,7 @@ mod tests {
     fn failed_save_keeps_current_tab_and_draft_dirty() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Publish));
+        let _task = app.update(Message::Navigate(Tab::Calendar));
         let _task = app.update(Message::SaveFinished {
             uuid: "id".into(),
             sent: sent(),
@@ -4193,7 +3937,7 @@ done
     /// An App over `rows` and `config` in `root` with its unpolled startup task; providers sit on
     /// a closed port.
     fn offline_app(root: &Path, rows: &[Value], config: Config) -> (App, Task<Message>) {
-        let paths = Paths::resolve(Some(root), None).unwrap();
+        let paths = Paths::resolve(Some(root)).unwrap();
         let store = Arc::new(Store::new(paths, config).unwrap());
         std::fs::write(&store.paths().json, serde_json::to_vec(rows).unwrap()).unwrap();
         let closed = || "http://127.0.0.1:1".to_owned();
@@ -4590,9 +4334,12 @@ done
         }
     }
 
-    #[test]
-    fn calendar_panel_date_input_ends_at_a_date_save_or_refresh() {
-        let (mut app, root) = app();
+    #[tokio::test]
+    async fn calendar_panel_date_input_ends_at_a_successful_save_or_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let row = art_row(root.path(), 1);
+        let (mut app, init) = offline_app(root.path(), &[row], Config::default());
+        dispatch(&mut app, init).await;
         let [first, second] = [1, 2].map(uuid);
         for id in [&first, &second] {
             let _ = app.update(Message::CustomDate {
@@ -4600,10 +4347,19 @@ done
                 value: "2027-01-01".into(),
             });
         }
-        let _preset = app.update(Message::PresetDate {
+        let preset = Message::PresetDate {
             uuid: first.clone(),
             profile: "default".into(),
+        };
+        let saving = app.update(preset.clone());
+        assert!(app.custom_dates.contains_key(&first));
+        let _ = app.update(Message::CustomTime {
+            uuid: first.clone(),
+            value: "04:05".into(),
         });
+        dispatch(&mut app, saving).await;
+        assert_eq!(app.custom_dates[&first].1, "04:05", "keep newer input");
+        send(&mut app, preset).await;
         assert!(!app.custom_dates.contains_key(&first));
         assert!(app.custom_dates.contains_key(&second));
 
@@ -4673,51 +4429,37 @@ done
     }
 
     #[test]
-    fn publish_lists_and_counts_only_rows_a_platform_is_owed() {
-        let rows = november_and_december();
-        let [november, december] = &rows;
-        let december_cells = [(uuid(2), "deviantart"), (uuid(2), "subscribestar")];
-
-        // Both platforms start on 1 December.
+    fn calendar_panel_keeps_sent_entries_and_omits_unowed_pending_entries() {
+        let mut rows = november_and_december();
+        rows[0]["apparitions"].as_array_mut().unwrap().extend([
+            serde_json::json!({"platformName":"subscribestar","state":"unpublished"}),
+            serde_json::json!({"platformName":"pixiv","state":"published_or_scheduled"}),
+        ]);
         let (app, _root) = start_date_app(&rows, true, true);
         let config = app.application.store().config();
-        assert_eq!(publish::ordered_rows(&rows, config, None), [december]);
-        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(1));
-        let timeline = crate::calendar::timeline(&rows).unwrap();
-        assert!(timeline.iter().any(|event| event.uuid == uuid(1)));
-        assert_eq!(app.keyboard_publish_cells(), december_cells);
-
-        // Only SubscribeStar starts on 1 December.
-        let (app, _root) = start_date_app(&rows, false, true);
-        let config = app.application.store().config();
+        let entries = publish::listed_apparitions(config, &rows[0]);
         assert_eq!(
-            publish::ordered_rows(&rows, config, None),
-            [november, december]
+            entries
+                .iter()
+                .map(|app| publish::platform_name(app))
+                .collect::<Vec<_>>(),
+            ["deviantart", "pixiv"]
         );
-        assert_eq!(app.tab_count(&rows, Tab::Publish), Some(2));
-        assert_eq!(publish::status_line(&app, november), "DA: sent");
-        assert_eq!(app.keyboard_publish_cells(), december_cells);
-        let _: Element<'_, Message> = publish::view(&app);
-    }
-
-    #[test]
-    fn a_pending_cell_before_the_start_has_no_status_keyboard_stop_or_header_vote() {
-        let early = planned_row(
-            1,
-            INCLUSION_START - 1,
-            serde_json::json!([{"platformName":"subscribestar","state":"unpublished"}]),
-        );
-        let rows = [early];
-        let (app, _root) = start_date_app(&rows, false, true);
-        assert_eq!(publish::status_line(&app, &rows[0]), "No platform selected");
-        assert_eq!(app.keyboard_publish_cells(), [(uuid(1), "deviantart")]);
-        let listed = publish::ordered_rows(&rows, app.application.store().config(), None);
-        assert!(publish::column_selections(&app, &listed, "subscribestar").is_empty());
+        assert!(matches!(
+            publish::delivery(config, &rows[0], "deviantart"),
+            publish::Delivery::Locked
+        ));
+        assert!(matches!(
+            publish::delivery(config, &rows[0], "subscribestar"),
+            publish::Delivery::NotOwed
+        ));
         assert_eq!(
-            publish::column_selections(&app, &listed, "deviantart"),
-            [false]
+            publish::stored_actual_url(entries[0]),
+            Some("https://example.test/november")
         );
-        let _: Element<'_, Message> = publish::view(&app);
+        assert_eq!(publish::stored_actual_url(entries[1]), None);
+        assert_eq!(publish::column_selections(&app, "deviantart"), [true]);
+        assert_eq!(publish::column_selections(&app, "subscribestar"), [false]);
     }
 
     #[test]
@@ -4746,23 +4488,7 @@ done
         assert_eq!(app.publish_result.as_deref(), refusal);
     }
 
-    #[test]
-    fn calendar_jump_to_a_publication_before_every_start_stays_on_calendar() {
-        let rows = november_and_december();
-        let (mut app, _root) = start_date_app(&rows, true, true);
-        app.active_tab = Tab::Calendar;
-        let _ = app.update(Message::JumpToPublication(uuid(1)));
-        assert_eq!(app.current_tab(), Tab::Calendar);
-        let message = app.status_message().unwrap();
-        assert!(
-            message.contains("before every platform's start date"),
-            "{message}"
-        );
-        let _ = app.update(Message::JumpToPublication(uuid(2)));
-        assert_eq!(app.current_tab(), Tab::Publish);
-    }
-
-    /// Every Calendar badge: description, each platform's Publish status or "off" in Publish
+    /// Every Calendar badge: description, each platform’s status or ‘off’ in panel
     /// order, nothing for a platform not owed an unsent entry, and the lock.
     #[test]
     fn calendar_badges_cover_every_state_in_publish_order() {
@@ -4833,28 +4559,10 @@ done
             ["D+"],
             "no off badge for a platform not owed"
         );
-        // The Publish tab's text for the same rows is unchanged.
-        let lines = rows
-            .iter()
-            .map(|row| publish::status_line(&app, row))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            lines,
-            [
-                "DA: ready",
-                "DA: incomplete",
-                "DA: sent · SubscribeStar: ready · historical-platform: ready · pixiv: sent",
-                "DA: failed",
-                "DA: unknown",
-                "No platform selected",
-                "SubscribeStar: sent",
-                "No platform selected",
-            ]
-        );
     }
 
     /// Calendar thumbnails start only for shown Calendar keys, at most 4 at once, and each one
-    /// finishing starts the next shown one; the row loader never takes a Calendar key.
+    /// finishing starts the next shown one; Pick never takes a Calendar key.
     #[test]
     fn calendar_previews_load_only_shown_cards_four_at_a_time() {
         let (mut app, root) = app();
@@ -4881,8 +4589,8 @@ done
         };
         assert_eq!(started(&app), (1..=4).map(uuid).collect::<Vec<_>>());
         assert!(
-            app.row_previews.is_empty(),
-            "the row loader ignores Calendar keys"
+            app.previews.is_empty(),
+            "the Pick loader ignores Calendar keys"
         );
         for n in 1..=2 {
             let _ = app.update(Message::CalendarPreviewFinished {
@@ -4899,7 +4607,129 @@ done
             result: Err("finished".into()),
         });
         assert_eq!(in_flight(&app), 3, "the unshown card never loads");
-        assert!(app.row_previews.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_a_calendar_panel_flushes_its_options_before_navigation() {
+        let [tue, _] = drag_slots();
+        let rows = [
+            drag_row(1, "First", "tue", Some(tue[0])),
+            drag_row(2, "Second", "tue", Some(tue[1])),
+        ];
+        let id = uuid(1);
+        for (requested, expected) in [
+            (Message::SelectCalendarCard(Some(uuid(2))), Some(uuid(2))),
+            (Message::SelectCalendarCard(None), None),
+            (
+                Message::CalendarKey(Box::new(Message::CalendarEscapeKey)),
+                None,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = drag_app(root.path(), &rows).await;
+            let json = app.application.store().paths().json.clone();
+            let before = std::fs::read(&json).unwrap();
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            let price = |value: &str| Message::OptionPriceChanged {
+                uuid: id.clone(),
+                value: value.into(),
+            };
+            send(&mut app, price("not a price")).await;
+            let messages = send(&mut app, requested.clone()).await;
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::OptionsSaved { result: Err(_), .. }))
+            );
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert_eq!(app.publish_options[&id].price, "not a price");
+            assert!(app.publish_options[&id].error.is_some());
+            assert!(app.pending_navigation.is_none());
+            assert_eq!(std::fs::read(&json).unwrap(), before);
+
+            // Valid options do not allow leaving a failed metadata save. The committed
+            // options remain visible even though the panel's reload never ran.
+            send(&mut app, price("5")).await;
+            edit(&mut app, &id, Field::Title, &"x".repeat(51));
+            send(&mut app, requested.clone()).await;
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert!(app.status_message().unwrap().starts_with("Save failed"));
+            assert_eq!(app.drafts[&id].title(), "x".repeat(51));
+            assert_eq!(
+                app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+                5.0
+            );
+            assert_eq!(stored(&app, &id).0, "First");
+
+            send(&mut app, price("7.5")).await;
+            edit(&mut app, &id, Field::Title, "Revised before leaving");
+            let save = app.update(requested);
+            assert_eq!(
+                app.calendar_selected,
+                Some(id.clone()),
+                "wait for durable save"
+            );
+            dispatch(&mut app, save).await;
+            assert_eq!(app.calendar_selected, expected);
+            assert!(!app.publish_options.contains_key(&id));
+            assert_eq!(
+                app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+                7.5
+            );
+            let persisted = app.application.store().read().unwrap();
+            assert_eq!(persisted[0]["apparitions"][0]["priceIfNotFree"], 7.5);
+            assert_eq!(persisted[0]["title"], "Revised before leaving");
+            assert_eq!(persisted[1], rows[1], "only the old panel's row was edited");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_a_calendar_panel_flushes_metadata_without_an_options_draft() {
+        let id = uuid(1);
+        for (request, destination) in [
+            (Message::SelectCalendarCard(Some(uuid(2))), Some(uuid(2))),
+            (Message::SelectCalendarCard(None), None),
+            (
+                Message::CalendarKey(Box::new(Message::CalendarEscapeKey)),
+                None,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rows = [calendar_row(1, "a.png"), calendar_row(2, "b.png")];
+            let mut app = loaded_offline_app(root.path(), &rows).await;
+            app.active_tab = Tab::Calendar;
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            let path = app.application.store().paths().json.clone();
+            let before = std::fs::read(&path).unwrap();
+            let invalid = "x".repeat(51);
+            edit(&mut app, &id, Field::Title, &invalid);
+            send(&mut app, request.clone()).await;
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            assert_eq!(app.drafts[&id].title(), invalid);
+            assert!(
+                app.status_message()
+                    .unwrap()
+                    .contains("title exceeds 50 characters")
+            );
+            assert!(app.pending_navigation.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(app.publish_options.is_empty());
+
+            edit(&mut app, &id, Field::Title, "Saved before leaving");
+            // Escape must also work if the metadata save has already started.
+            let saving = if matches!(request, Message::CalendarKey(_)) {
+                let saving = app.update(Message::SaveDraft(id.clone()));
+                assert!(run_task(app.update(request)).await.is_empty());
+                saving
+            } else {
+                app.update(request)
+            };
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+            dispatch(&mut app, saving).await;
+            assert_eq!(stored(&app, &id).0, "Saved before leaving");
+            assert_eq!(app.calendar_selected, destination);
+            assert!(!app.any_dirty());
+        }
     }
 
     /// Escape closes the viewer opened from the panel, then the panel; Close closes it too.
@@ -4915,12 +4745,12 @@ done
             publication: Some(uuid(1)),
         });
         // The listener is off while the viewer is open: a stray Escape changes nothing.
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         assert!(app.viewer.is_some());
         let _ = app.update(Message::ViewerKey(Named::Escape, Modifiers::NONE, 760.0));
         assert!(app.viewer.is_none());
         assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         assert_eq!(app.calendar_selected, None);
         let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
         let _ = app.update(Message::SelectCalendarCard(None));
@@ -4946,12 +4776,12 @@ done
     fn calendar_tab_moves_card_focus_in_board_order_and_enter_opens_it() {
         let window = iced::window::Id::unique();
         assert!(matches!(
-            publish_keyboard_event(
+            calendar_keyboard_event(
                 key_event(Named::Enter, iced::keyboard::Modifiers::NONE),
                 iced::event::Status::Ignored,
                 window,
             ),
-            Some(Message::PublishKeyboardEnter)
+            Some(Message::CalendarOpenKey)
         ));
         let (mut app, _root) = app();
         let planned = |n, basename, at: i64| {
@@ -4963,16 +4793,15 @@ done
         app.publications = Some(vec![later, planned(2, "b.png", 1_700_002_800)]);
         app.active_tab = Tab::Calendar;
         let mut focus = |reverse| {
-            let _ = app.update(Message::PublishKeyboardNext { reverse });
-            app.calendar_focus.clone().unwrap()
+            app.advance_card_focus(reverse);
+            app.calendar_focus.clone()
         };
         assert_eq!(
             [focus(false), focus(false), focus(false), focus(true)],
-            [uuid(2), uuid(1), uuid(2), uuid(1)]
+            [Some(uuid(2)), Some(uuid(1)), None, Some(uuid(1))]
         );
-        let _ = app.update(Message::PublishKeyboardEnter);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarOpenKey)));
         assert_eq!(app.calendar_selected, Some(uuid(1)));
-        assert!(!app.publish_keyboard_mode);
     }
 
     /// Tab visits the Unscheduled strip in stored order, then the board in on-screen order: a
@@ -5022,16 +4851,17 @@ done
         row
     }
 
-    /// In UTC: `tue`, one place, Basic tier; `thu`, one place, Premium tier and a price.
+    /// In UTC: `tue` and `thu`, one place each, with different DeviantArt defaults.
     fn drag_config() -> Config {
         Config {
             tiers: vec!["Basic".into(), "Premium".into()],
+            galleries: vec!["Source".into(), "Destination".into()],
             schedule: toml::from_str(
                 "timezone = 'UTC'\n\
                  [[profiles]]\nname = 'tue'\nday = 'tuesday'\nhour = 20\nper_slot = 1\n\
-                 default_tiers = ['Basic']\n\
+                 default_tiers = ['Basic']\ndefault_galleries = ['Source']\n\
                  [[profiles]]\nname = 'thu'\nday = 'thursday'\nhour = 18\nper_slot = 1\n\
-                 default_tiers = ['Premium']\ndefault_price = 5",
+                 default_tiers = ['Premium']\ndefault_galleries = ['Destination']\ndefault_price = 5",
             )
             .unwrap(),
             ..Config::default()
@@ -5071,6 +4901,81 @@ done
             at,
             profile: profile.into(),
             index: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_profile_change_requires_resolving_its_own_unsaved_options() {
+        let [tue, thu] = drag_slots();
+        for drag in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut row = drag_row(1, "First", "tue", Some(tue[0]));
+            row["apparitions"][0]["priceIfNotFree"] = 2.5.into();
+            row["apparitions"][0]["galleries"] = serde_json::json!(["Source"]);
+            let mut app = drag_app(root.path(), &[row]).await;
+            let id = uuid(1);
+            let change_profile = |app: &mut App| {
+                if drag {
+                    drop_on(app, 1, free(thu[0], "thu"))
+                } else {
+                    app.update(Message::PresetDate {
+                        uuid: id.clone(),
+                        profile: "thu".into(),
+                    })
+                }
+            };
+            let store = app.application.store().clone();
+            let before = std::fs::read(&store.paths().json).unwrap();
+            send(&mut app, Message::SelectCalendarCard(Some(id.clone()))).await;
+            send(
+                &mut app,
+                Message::OptionPriceChanged {
+                    uuid: id.clone(),
+                    value: "7.5".into(),
+                },
+            )
+            .await;
+            let typed = ("2031-02-03".into(), "04:05".into());
+            app.custom_dates.insert(id.clone(), typed.clone());
+            let blocked = change_profile(&mut app);
+            dispatch(&mut app, blocked).await;
+            assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+            assert_eq!(
+                app.custom_dates.get(&id),
+                Some(&typed),
+                "refused profile change erased date input (drag={drag})"
+            );
+            assert!(
+                app.status_message()
+                    .unwrap()
+                    .contains("Save or discard unsaved DeviantArt options")
+            );
+            assert_eq!(app.publish_options[&id].price, "7.5");
+            assert_eq!(app.calendar_selected, Some(id.clone()));
+
+            let resolve = if drag {
+                Message::DiscardOptions(id.clone())
+            } else {
+                Message::SaveOptions(id.clone())
+            };
+            send(&mut app, resolve).await;
+            let moved = change_profile(&mut app);
+            dispatch(&mut app, moved).await;
+            assert!(!app.custom_dates.contains_key(&id));
+            let bytes = std::fs::read(&store.paths().json).unwrap();
+            send(&mut app, Message::SaveOptions(id.clone())).await;
+            assert_eq!(std::fs::read(&store.paths().json).unwrap(), bytes);
+            let row = app.publication(&id).unwrap();
+            assert_eq!(row["scheduleProfile"], "thu");
+            assert_eq!(row["apparitions"][0]["priceIfNotFree"], 5.0);
+            assert_eq!(
+                row["apparitions"][0]["tiers"],
+                serde_json::json!(["Premium"])
+            );
+            assert_eq!(
+                row["apparitions"][0]["galleries"],
+                serde_json::json!(["Destination"])
+            );
         }
     }
 
@@ -5280,10 +5185,10 @@ done
         let _ = app.update(Message::SelectCalendarCard(Some(uuid(1))));
         let _ = app.update(Message::CalendarGrab(uuid(1)));
         assert!(app.calendar_drag.is_some());
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         assert!(app.calendar_drag.is_none());
         assert_eq!(app.calendar_selected, Some(uuid(1)), "the panel stays");
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         assert_eq!(app.calendar_selected, None);
     }
 
@@ -5395,7 +5300,7 @@ done
         let _ = app.update(back);
         let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
         assert!(tick.is_some(), "back in the window");
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         let tick = autoscroll_tick(&mut app, list, 500.0, 2000.0).await;
         assert_eq!(tick, None, "Escape");
         hold(&mut app, 400.0, 690.0);
@@ -5482,12 +5387,19 @@ done
         let task = drop_on(&mut app, 2, free(tue[3], "tue"));
         assert!(app.busy);
         assert!(
-            app.custom_dates.is_empty(),
-            "the move discards unsaved panel input"
+            app.custom_dates.contains_key(&uuid(2)),
+            "the move has not saved yet"
         );
         send(&mut app, Message::Refresh).await;
+        assert!(
+            app.custom_dates.is_empty(),
+            "Refresh still clears date input"
+        );
         let refreshed = app.load_generation;
+        let later = ("2032-05-04".into(), "08:09".into());
+        app.custom_dates.insert(uuid(2), later.clone());
         dispatch(&mut app, task).await;
+        assert_eq!(app.custom_dates.get(&uuid(2)), Some(&later));
         assert!(!app.busy && app.calendar_moved.is_empty() && app.calendar_move.is_none());
         assert!(app.calendar_glide.is_none(), "nothing glides");
         assert_eq!(app.load_generation, refreshed + 1, "the reply reloads");
@@ -5658,7 +5570,7 @@ done
             .expect("a glide")
             .markers
             .clone();
-        send(&mut app, Message::Navigate(Tab::Publish)).await;
+        send(&mut app, Message::Navigate(Tab::Pick)).await;
         assert!(app.calendar_glide.is_none(), "a tab change ends the glide");
         assert_eq!(app.calendar_moved, marked, "and keeps the markers");
     }
@@ -5830,8 +5742,8 @@ done
     async fn press(app: &mut App, letter: &str) {
         let window = iced::window::Id::unique();
         let event = letter_key(letter, Modifiers::NONE, false);
-        let message = publish_keyboard_event(event, iced::event::Status::Ignored, window);
-        send(app, message.unwrap()).await;
+        let message = calendar_keyboard_event(event, iced::event::Status::Ignored, window);
+        send(app, Message::CalendarKey(Box::new(message.unwrap()))).await;
     }
 
     /// A click on an unsent card's lock toggle locks it at its date, and on the locked card
@@ -5904,30 +5816,29 @@ done
             letter_key("L", Modifiers::SHIFT, false),
             letter_key("L", Modifiers::NONE, false),
         ] {
-            let message = publish_keyboard_event(upper, ignored, window);
+            let message = calendar_keyboard_event(upper, ignored, window);
             assert!(matches!(message, Some(Message::CalendarLockKey)));
         }
         for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
             assert!(
-                publish_keyboard_event(letter_key("l", modifiers, false), ignored, window)
+                calendar_keyboard_event(letter_key("l", modifiers, false), ignored, window)
                     .is_none()
             );
         }
         assert!(
-            publish_keyboard_event(letter_key("l", Modifiers::NONE, true), ignored, window)
+            calendar_keyboard_event(letter_key("l", Modifiers::NONE, true), ignored, window)
                 .is_none()
         );
         let captured = iced::event::Status::Captured;
         let typed = letter_key("l", Modifiers::NONE, false);
-        assert!(publish_keyboard_event(typed, captured, window).is_none());
+        assert!(calendar_keyboard_event(typed, captured, window).is_none());
 
         let json = app.application.store().paths().json.clone();
         let before = std::fs::read(&json).unwrap();
-        send(&mut app, Message::KeyCaptured).await;
         app.calendar_focus = None;
         press(&mut app, "l").await;
         app.calendar_focus = Some(uuid(1));
-        app.active_tab = Tab::Publish;
+        app.active_tab = Tab::Pick;
         press(&mut app, "l").await;
         assert_eq!(std::fs::read(&json).unwrap(), before);
         assert_eq!(
@@ -5937,16 +5848,18 @@ done
         );
     }
 
-    /// Begins a publish attempt for row `n` that nothing resolves: the store then refuses to
-    /// edit the row.
-    fn hold(app: &App, n: u64) {
+    /// Seeds an unresolved receipt for row `n`, optionally belonging to another database.
+    fn hold(app: &App, n: u64, database: Option<std::path::PathBuf>) -> String {
         use crate::{
             publish_journal::{PublishJournal, pending_approval},
             publish_protocol::{PublishJob, ScheduleParts},
         };
         use chrono::{Datelike, Timelike};
         let store = app.application.store();
-        let (approved, artwork) = pending_approval(store, &uuid(n)).unwrap().unwrap();
+        let (mut approved, artwork) = pending_approval(store, &uuid(n)).unwrap().unwrap();
+        if let Some(database) = database {
+            approved.database_path = database;
+        }
         let at = chrono::DateTime::from_timestamp(approved.schedule_epoch, 0).unwrap();
         let job = PublishJob {
             protocol: 1,
@@ -5971,6 +5884,94 @@ done
         };
         let journal = PublishJournal::new(&store.paths().data_dir).unwrap();
         journal.begin(&job, &approved).unwrap();
+        job.attempt_id
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_foreign_receipt_blocks_publish_but_not_its_local_uuid_collision() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            tags: Some("tags.txt".into()),
+            ..drag_config()
+        };
+        std::fs::write(root.path().join("tags.txt"), "one\n").unwrap();
+        let id = uuid(1);
+        let mut row = art_row(root.path(), 1);
+        row["apparitionTimestampIfDifferentThanSubmission"] = drag_slots()[0][0].into();
+        row["apparitions"] =
+            serde_json::json!([{"platformName": "deviantart", "state": "unpublished"}]);
+        let (mut app, init) = offline_app(root.path(), &[row], config);
+        dispatch(&mut app, init).await;
+        let foreign = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("foreign.json");
+        std::fs::write(&foreign, "[]").unwrap();
+        let attempt_id = hold(&app, 1, Some(foreign));
+        let receipt = root
+            .path()
+            .join(format!(".publicator/publish/{attempt_id}/receipt.json"));
+        let receipt_before = std::fs::read(&receipt).unwrap();
+        send(&mut app, Message::Refresh).await;
+        assert_eq!(app.unresolved_publish_attempts().count(), 1);
+        assert!(!app.publish_attempts()[0].database_matches);
+        assert!(!app.selection_locked(Some(&id)));
+        assert_eq!(app.publish_ready_count(), 1);
+        assert_eq!(
+            app.publish_admission_error(),
+            Some("Reconcile unresolved attempts before retrying")
+        );
+        assert_ne!(
+            app.publish_cell_outcome(&id).unwrap().state,
+            PublishCellState::Unknown
+        );
+        assert!(send(&mut app, Message::PublishSelected).await.is_empty());
+
+        send(
+            &mut app,
+            Message::OptionPriceChanged {
+                uuid: id.clone(),
+                value: "3".into(),
+            },
+        )
+        .await;
+        send(&mut app, Message::SaveOptions(id.clone())).await;
+        assert_eq!(
+            app.publication(&id).unwrap()["apparitions"][0]["priceIfNotFree"],
+            3.0
+        );
+        send(
+            &mut app,
+            Message::SelectCell {
+                key: format!("{id}:deviantart"),
+                selected: false,
+            },
+        )
+        .await;
+        assert_eq!(app.publish_ready_count(), 0);
+        send(
+            &mut app,
+            Message::SelectColumn {
+                platform: "deviantart",
+                selected: true,
+            },
+        )
+        .await;
+        assert_eq!(app.publish_ready_count(), 1);
+        assert!(app.publish_disabled());
+
+        let store = app.application.store().clone();
+        let before = std::fs::read(&store.paths().json).unwrap();
+        let result = send(
+            &mut app,
+            Message::ReconcileAttempt {
+                attempt_id,
+                outcome: ReconcileOutcome::NotSubmitted,
+            },
+        )
+        .await;
+        assert!(result.iter().any(|message| matches!(message, Message::ReconcileFinished { result: Err(error), .. } if error.contains("different publication database"))));
+        assert_eq!(std::fs::read(&store.paths().json).unwrap(), before);
+        assert_eq!(std::fs::read(&receipt).unwrap(), receipt_before);
     }
 
     /// The Calendar over a sent card 1 "Sent", card 2 held by an unresolved attempt, an undated
@@ -5997,7 +5998,7 @@ done
         let (mut app, init) = offline_app(root, &rows, config);
         dispatch(&mut app, init).await;
         app.active_tab = Tab::Calendar;
-        hold(&app, 2);
+        hold(&app, 2, None);
         app
     }
 
@@ -6084,25 +6085,25 @@ done
             letter_key("U", Modifiers::SHIFT, false),
             letter_key("U", Modifiers::NONE, false),
         ] {
-            let message = publish_keyboard_event(upper, ignored, window);
+            let message = calendar_keyboard_event(upper, ignored, window);
             assert!(matches!(message, Some(Message::CalendarUnscheduleKey)));
         }
         for modifiers in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
             let event = letter_key("u", modifiers, false);
-            assert!(publish_keyboard_event(event, ignored, window).is_none());
+            assert!(calendar_keyboard_event(event, ignored, window).is_none());
         }
         let repeat = letter_key("u", Modifiers::NONE, true);
-        assert!(publish_keyboard_event(repeat, ignored, window).is_none());
+        assert!(calendar_keyboard_event(repeat, ignored, window).is_none());
         let typed = letter_key("u", Modifiers::NONE, false);
         let captured = iced::event::Status::Captured;
-        assert!(publish_keyboard_event(typed, captured, window).is_none());
+        assert!(calendar_keyboard_event(typed, captured, window).is_none());
 
         let json = app.application.store().paths().json.clone();
         let before = std::fs::read(&json).unwrap();
         press(&mut app, "u").await;
         assert_eq!(app.calendar_moved, marked, "an unscheduled card");
         app.calendar_focus = Some(uuid(2));
-        app.active_tab = Tab::Publish;
+        app.active_tab = Tab::Pick;
         press(&mut app, "u").await;
         app.active_tab = Tab::Calendar;
         app.calendar_focus = None;
@@ -6527,9 +6528,8 @@ done
             Named::Escape,
         ] {
             let event = key_event(key, Modifiers::NONE);
-            let captured = publish_keyboard_event(event, iced::event::Status::Captured, window);
-            assert!(matches!(captured, Some(Message::KeyCaptured)), "{key:?}");
-            let _ = app.update(captured.unwrap());
+            let captured = calendar_keyboard_event(event, iced::event::Status::Captured, window);
+            assert!(captured.is_none(), "{key:?}");
             unchanged(&app);
         }
         // The date field, and the title and description fields above it.
@@ -6539,15 +6539,16 @@ done
             describe::DESCRIPTION_EDITOR,
         ] {
             for key in [
-                Message::PublishKeyboardNext { reverse: false },
-                Message::PublishKeyboardEnter,
+                Message::CalendarOpenKey,
+                Message::CalendarLockKey,
+                Message::CalendarUnscheduleKey,
             ] {
                 let task = app.update(key);
                 assert!(with_panel_field(task, Some(field)).await.is_empty());
                 unchanged(&app);
             }
         }
-        let task = app.update(Message::PublishKeyboardNext { reverse: false });
+        let task = app.update(Message::CalendarTab { reverse: false });
         for message in with_panel_field(task, None).await {
             let _ = app.update(message);
         }
@@ -6556,7 +6557,7 @@ done
             Some(uuid(2)),
             "Tab with no field focused"
         );
-        let _ = app.update(Message::PublishKeyboardExit);
+        let _ = app.update(Message::CalendarKey(Box::new(Message::CalendarEscapeKey)));
         assert_eq!(app.calendar_selected, None, "Escape with no field focused");
     }
 }

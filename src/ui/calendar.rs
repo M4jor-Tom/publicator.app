@@ -59,9 +59,8 @@ pub fn view(state: &App) -> Element<'_, Message> {
     let rows = state.publications.as_deref().unwrap_or_default();
     let mut content = column![].spacing(8);
     if let Some(error) = &state.calendar_error {
-        return text(format!("Calendar unavailable: {error}"))
-            .color(style::ERROR)
-            .into();
+        content = content
+            .push(text(format!("Calendar artwork unavailable: {error}")).color(style::ERROR));
     }
     let events = match calendar::timeline(rows) {
         Ok(events) => events,
@@ -101,22 +100,49 @@ pub fn view(state: &App) -> Element<'_, Message> {
         .and_then(|uuid| panel_view(state, uuid));
     let strip_look = look(dragging.as_ref(), &Spot::Strip);
     let strip = (!board.strip.is_empty()).then(|| strip_view(state, &board.strip, strip_look));
-    // With no strip, a drag lays the empty drop zone over the months' top, clear of the list's
-    // scrollbar: nothing moves.
-    let zone = (board.strip.is_empty() && dragging.is_some()).then(|| {
-        container(strip_view(state, &board.strip, strip_look)).padding(Padding {
-            right: SCROLLBAR_WIDTH,
-            ..Padding::ZERO
-        })
-    });
-    let page = row![column![
+    // The scrollbar overlays the list, so leave a gutter to keep Sunday's cards visible.
+    let gutter = Padding {
+        right: SCROLLBAR_WIDTH,
+        ..Padding::ZERO
+    };
+    let content = container(content).padding(gutter);
+    // With no strip, the empty drop zone overlays the months and leaves the gutter clear.
+    let zone = (board.strip.is_empty() && dragging.is_some())
+        .then(|| container(strip_view(state, &board.strip, strip_look)).padding(gutter));
+    let board_column = column![
         super::describe::toolbar(state),
+        publish::toolbar(state),
+        iced::widget::rule::horizontal(1).style(|_| iced::widget::rule::Style {
+            color: iced::color!(0x454e4d),
+            radius: 0.0.into(),
+            fill_mode: iced::widget::rule::FillMode::Full,
+            snap: true,
+        }),
         column![].push(strip),
         stack![super::tab_scrollable(super::Tab::Calendar, content)].push(zone)
-    ]]
-    .push(panel)
-    .spacing(PANEL_GAP);
+    ];
+    let page = arrange_panes(board_column, panel, panel_beside(state));
     super::floating(page, super::schedule::delete_banner(state))
+}
+
+/// The board and panel keep their child order in both layouts so resize retains scroll state.
+fn arrange_panes<'a>(
+    board: Column<'a, Message>,
+    panel: Option<Element<'a, Message>>,
+    beside: bool,
+) -> Element<'a, Message> {
+    // The top pane also contains the toolbar and must leave room for a card below it.
+    let board_height = if panel.is_some() && !beside {
+        Length::FillPortion(8)
+    } else {
+        Length::Fill
+    };
+    let board = board.width(Length::Fill).height(board_height);
+    if beside {
+        row![board].push(panel).spacing(PANEL_GAP).into()
+    } else {
+        column![board].push(panel).spacing(PANEL_GAP).into()
+    }
 }
 
 /// The Unscheduled strip: one card per undated publication, in stored order. It stays above the
@@ -160,6 +186,7 @@ fn strip_view<'a>(state: &'a App, rows: &[&'a Value], look: Option<Look>) -> Ele
 }
 
 /// The selected publication's panel width, right of the board.
+pub(super) const PANEL_SCROLL: &str = "calendar-panel";
 const PANEL_WIDTH: f32 = 320.0;
 const PANEL_GAP: f32 = 16.0;
 /// The page's padding on each side of the board.
@@ -167,6 +194,13 @@ const PAGE_PADDING: f32 = 20.0;
 const DAY_PADDING: f32 = 2.0;
 const CARD_PADDING: f32 = 2.0;
 const CARD_GAP: f32 = 4.0;
+
+fn panel_beside(state: &App) -> bool {
+    // Leave room for one readable thumbnail per day, after padding and the scrollbar.
+    let min_day = 64.0 + 2.0 * (DAY_PADDING + CARD_PADDING);
+    state.window_width
+        >= 2.0 * PAGE_PADDING + PANEL_WIDTH + PANEL_GAP + SCROLLBAR_WIDTH + 7.0 * min_day
+}
 /// The tallest card thumbnail; it is as wide as its card.
 const THUMB_HEIGHT: f32 = 120.0;
 /// An Unscheduled strip card: its thumbnail is at least 88 px wide.
@@ -413,6 +447,8 @@ impl Drag {
 /// A move or unschedule sent from the board, until the reload that follows it.
 pub(super) struct Move {
     pub uuid: String,
+    /// The panel input this move supersedes only on success, if still unchanged.
+    date_input: Option<(String, String)>,
     /// The edit unschedules the card rather than moving it.
     pub unschedule: bool,
     /// It was dropped: its reload glides what it placed differently, which otherwise redraws at
@@ -817,14 +853,13 @@ fn drop_card(state: &mut App) -> Task<Message> {
 /// Sends `edit` of `uuid` off the UI thread as the pending move, which its reply and reload
 /// sum up and mark; a `glide` one's reload glides too.
 fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task<Message> {
-    // Like every date save, the move supersedes the card's unsaved panel input.
-    state.custom_dates.remove(&uuid);
     let before = placements(state.publications.as_deref().unwrap_or_default());
     let thumbnails = (state.calendar_previews.iter())
         .filter_map(|(uuid, preview)| Some((uuid.clone(), preview.clone()?.ok()?)))
         .collect();
     state.calendar_move = Some(Move {
         uuid: uuid.clone(),
+        date_input: state.custom_dates.get(&uuid).cloned(),
         unschedule: edit == DateEdit::Unschedule,
         glide,
         dropped: state.load_generation,
@@ -835,10 +870,11 @@ fn send_move(state: &mut App, uuid: String, edit: DateEdit, glide: bool) -> Task
         thumbnails,
     });
     state.calendar_moved.clear();
+    let dirty_options = state.dirty_option_ids();
     state.busy = true;
     let application = state.application.clone();
     Task::perform(
-        super::schedule::edit_off_thread(application, uuid, edit),
+        super::schedule::edit_off_thread(application, uuid, edit, dirty_options),
         Message::CalendarMoved,
     )
 }
@@ -912,6 +948,9 @@ fn moved(state: &mut App, result: Result<bool, String>) -> Task<Message> {
             return Task::none();
         }
     };
+    if let Some(input) = pending.date_input.take() {
+        state.clear_saved_date_input(&pending.uuid, &input);
+    }
     let current = pending.dropped == state.load_generation;
     let reload = state.reload_task();
     if current {
@@ -1304,7 +1343,7 @@ fn paired(window_width: f32, panel_open: bool) -> bool {
     } else {
         (0.0, 88.0)
     };
-    let day = (window_width - 2.0 * PAGE_PADDING - panel) / 7.0;
+    let day = (window_width - 2.0 * PAGE_PADDING - panel - SCROLLBAR_WIDTH) / 7.0;
     (day - 2.0 * DAY_PADDING - CARD_GAP) / 2.0 - 2.0 * CARD_PADDING >= minimum
 }
 
@@ -1330,7 +1369,10 @@ pub(super) fn month_view<'a>(
     };
     let length = days_in_month(month);
     let first_weekday = month.weekday().num_days_from_monday() as usize;
-    let pairs = paired(state.window_width, state.calendar_selected.is_some());
+    let pairs = paired(
+        state.window_width,
+        state.calendar_selected.is_some() && panel_beside(state),
+    );
     // A grid cell is its background and, laid out apart, its content (see the week stack below).
     let background = || container(space()).width(Length::Fill).height(Length::Fill);
     let blank = || -> (Element<'a, Message>, Element<'a, Message>) {
@@ -1838,42 +1880,31 @@ fn panel_view<'a>(state: &'a App, uuid: &str) -> Option<Element<'a, Message>> {
     let controls = super::schedule::panel_controls(state, publication);
     let unsent = controls.is_some();
     panel = panel.push(controls);
-    for (platform, status) in platforms(state, publication) {
-        let label = status.map_or("off", |(_, status)| status.label());
-        let mut line = row![
-            text(format!("{}: {label}", platform_label(platform)))
-                .size(13)
-                .width(Length::Fill)
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
-        if let Some(url) = status
-            .and_then(|(app, _)| app.get("url")?.as_str())
-            .filter(|url| actual_http_url(url).is_ok())
-        {
-            line = line.push(
-                button(text("Open actual URL").size(12))
-                    .on_press(Message::OpenActualUrl(url.to_owned())),
-            );
-        }
-        panel = panel.push(line);
-    }
+    panel = panel.push(publish::panel(state, publication));
     if let Some(prompt) = prompt_view(state, publication) {
         panel = panel.push(prompt);
     }
-    panel = panel.push(
-        button(text("Open publication").size(12))
-            .on_press(Message::JumpToPublication(uuid.to_owned())),
-    );
     if unsent {
         panel = panel.push(super::schedule::delete_button(uuid.to_owned()));
     }
     Some(
-        container(scrollable(panel.padding(10)).height(Length::Fill))
-            .width(PANEL_WIDTH)
-            .height(Length::Fill)
-            .style(style::panel)
-            .into(),
+        container(
+            scrollable(panel.padding(10))
+                .id(PANEL_SCROLL)
+                .height(Length::Fill),
+        )
+        .width(if panel_beside(state) {
+            Length::Fixed(PANEL_WIDTH)
+        } else {
+            Length::Fill
+        })
+        .height(if panel_beside(state) {
+            Length::Fill
+        } else {
+            Length::FillPortion(5)
+        })
+        .style(style::panel)
+        .into(),
     )
 }
 
@@ -2300,7 +2331,7 @@ pub fn open_stored_actual_url_with(
     value: &str,
     opener: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let url = actual_http_url(value)?;
+    actual_http_url(value)?;
     let stored = rows
         .iter()
         .flat_map(|row| row.get("apparitions").and_then(Value::as_array))
@@ -2309,22 +2340,20 @@ pub fn open_stored_actual_url_with(
     if !stored {
         return Err("URL is not stored on an apparition".into());
     }
-    opener(url.as_str())
+    opener(value)
 }
 
 pub(super) fn system_open_url(value: &str) -> Result<(), String> {
-    let url = actual_http_url(value)?;
+    actual_http_url(value)?;
     #[cfg(target_os = "windows")]
     let result = std::process::Command::new("rundll32.exe")
         .arg("url.dll,FileProtocolHandler")
-        .arg(url.as_str())
+        .arg(value)
         .spawn();
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url.as_str()).spawn();
+    let result = std::process::Command::new("open").arg(value).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .spawn();
+    let result = std::process::Command::new("xdg-open").arg(value).spawn();
     result
         .map(|_| ())
         .map_err(|error| format!("could not open actual URL: {error}"))

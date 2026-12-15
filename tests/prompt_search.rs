@@ -283,7 +283,7 @@ fn audit_without_prompt_config_counts_no_files_as_all_zeroes() {
 }
 
 fn store(dir: &tempfile::TempDir, config: Config) -> publicator::store::Store {
-    let paths = publicator::config::Paths::resolve(Some(dir.path()), None).unwrap();
+    let paths = publicator::config::Paths::resolve(Some(dir.path())).unwrap();
     publicator::store::Store::new(paths, config).unwrap()
 }
 mod cfg {

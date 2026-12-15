@@ -500,7 +500,7 @@ mod persistence_tests {
                     "apparitions": []})
             })
             .collect();
-        let paths = Paths::resolve(Some(root.path()), None).unwrap();
+        let paths = Paths::resolve(Some(root.path())).unwrap();
         fs::write(&paths.json, serde_json::to_vec(&rows).unwrap()).unwrap();
         (root, Store::new(paths, Config::default()).unwrap())
     }

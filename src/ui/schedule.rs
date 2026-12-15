@@ -1,7 +1,6 @@
 use super::{App, Message, style};
 use crate::{
     application::Application,
-    error::Result,
     model::{effective_schedule, has_delivery_success},
     scheduling::{is_unscheduled, profiles, timezone},
     workflow::{self, DateEdit},
@@ -13,55 +12,56 @@ use iced::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Returns whether a profile change reset the row's unsent DeviantArt options.
-pub fn edit_date(application: &Application, uuid: &str, edit: DateEdit, now: i64) -> Result<bool> {
-    application.mutate(Some(uuid), |store| {
-        workflow::edit_date(store, uuid, edit, now)
-    })
-}
-
-/// `edit_date` off the UI thread, at the time it runs; the error is its message.
+/// Saves a date off the UI thread. Returns whether it reset unsent DeviantArt options.
 pub(super) async fn edit_off_thread(
     application: Arc<Application>,
     uuid: String,
     edit: DateEdit,
+    dirty_options: HashSet<String>,
 ) -> std::result::Result<bool, String> {
     let now = super::calendar::now();
-    tokio::task::spawn_blocking(move || edit_date(&application, &uuid, edit, now))
-        .await
-        .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
-        .map_err(|error| error.to_string())
+    tokio::task::spawn_blocking(move || {
+        application.mutate(Some(&uuid), |store| {
+            workflow::edit_date_guarded(store, &uuid, edit, now, &dirty_options)
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(crate::error::Error::Config(error.to_string())))
+    .map_err(|error| error.to_string())
 }
 
-/// The single path for the panel's profile, custom date, lock and unlock saves: any of them
-/// supersedes the row's unsaved custom input. While a save or publish run is under way it
-/// changes nothing and says why. A preset that resets DeviantArt options says so.
+/// A successful panel date save supersedes the custom input present when it started.
+/// While a save or publish run is under way this changes nothing and says why.
 pub(super) fn date_task(app: &mut App, uuid: String, edit: DateEdit) -> Task<Message> {
     if let Some(wait) = super::calendar::moves_blocked(app) {
         app.result = Some(wait.into());
         return Task::none();
     }
-    app.custom_dates.remove(&uuid);
+    let input = app.custom_dates.get(&uuid).cloned();
     let profile = match &edit {
         DateEdit::Preset(name) => name.clone(),
         _ => String::new(),
     };
+    let dirty_options = app.dirty_option_ids();
     let application = app.application.clone();
     app.busy = true;
-    Task::perform(edit_off_thread(application, uuid, edit), move |result| {
-        Message::WorkflowFinished {
+    Task::perform(
+        edit_off_thread(application, uuid.clone(), edit, dirty_options),
+        move |result| Message::WorkflowFinished {
+            date_input: input.map(|input| (uuid, input)),
             message: match result {
                 Ok(true) => format!("Tiers and price now follow {profile}"),
                 Ok(false) => "Saved schedule date".into(),
                 Err(_) => "Could not save the date".into(),
             },
             result: result.map(|_reset| ()),
-        }
-    })
+        },
+    )
 }
 
 pub(super) fn custom_task(app: &mut App, uuid: String) -> Task<Message> {
@@ -72,6 +72,10 @@ pub(super) fn custom_task(app: &mut App, uuid: String) -> Task<Message> {
 }
 
 pub(super) fn delete_task(app: &mut App) -> Task<Message> {
+    if app.busy {
+        app.result = Some("Wait for the current save to finish before deleting".into());
+        return Task::none();
+    }
     let Some(uuid) = app.pending_publication_delete.take() else {
         return Task::none();
     };
@@ -108,7 +112,9 @@ pub(super) fn delete_banner(state: &App) -> Option<Element<'_, Message>> {
         .filter(|title| !title.is_empty())
         .unwrap_or("Untitled");
     Some(style::confirmation(
-        format!("Delete publication {title} ({uuid})? Its artwork returns to Pick."),
+        format!(
+            "Delete publication {title} ({uuid})? Its artwork returns to Pick. Unsaved edits for this publication will be discarded."
+        ),
         Message::ConfirmDeletePublication,
         Message::CancelDeletePublication,
     ))
