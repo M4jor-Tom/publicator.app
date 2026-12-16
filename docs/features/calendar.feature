@@ -68,6 +68,14 @@ Feature: Schedule and publish artwork from Calendar
     And something sent has a solid frame
     And a past card with every delivery sent is dimmed without a frame
 
+  Scenario: Frame the selected card
+    When the user opens a card's panel from the board or the Unscheduled strip
+    Then the card has a solid 3-pixel white (#f0f0f0) frame instead of its delivery frame
+    And the frame follows the panel when it switches cards, and goes away when it closes
+    And a store reload keeps the panel and frame on the same publication while it still exists
+    And drag target, hovered target and refused outlines win over keyboard focus, which wins over selection, then moved, then ordinary delivery styling
+    And a plain drag look does not override the frame, and the moved caption and delivery badges stay visible
+
   Scenario: Fit the board to the window
     When Calendar shows the board
     Then it spans the window width, or the width left of an open panel when there is room for readable day columns

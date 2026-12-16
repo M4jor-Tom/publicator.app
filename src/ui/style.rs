@@ -21,6 +21,7 @@ pub const ERROR: Color = color!(0xff9090);
 pub const MUTED: Color = color!(0x888888);
 pub const TODAY: Color = color!(0x4caf50);
 pub(super) const EVENT_OUTLINE: Color = color!(0x2196f3);
+pub(super) const SELECTED: Color = color!(0xf0f0f0);
 /// The outline of a Calendar card whose placement the last move changed, and its caption.
 pub const MOVED: Color = color!(0xc06cff);
 /// An unlocked Calendar card's lock toggle: neither the lock badge's grey nor a state's colour.
@@ -387,8 +388,7 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 
 /// Confirmed Calendar cards are outlined when upcoming and dimmed when past. Pending frames
-/// are drawn separately over the button; an `outline` (focus, drop or move) replaces the frame
-/// and a `fill` the background.
+/// are drawn separately over the button; an `outline` replaces the frame and a `fill` the background.
 pub fn event(
     upcoming: bool,
     dashed: bool,
@@ -410,7 +410,10 @@ pub fn event(
             color!(0x777777)
         },
         border: match outline {
-            Some(color) => Border::default().rounded(3).width(2).color(color),
+            Some(color) => Border::default()
+                .rounded(3)
+                .width(if color == SELECTED { 3 } else { 2 })
+                .color(color),
             None => Border::default()
                 .rounded(3)
                 .width(if upcoming && !dashed { 2 } else { 0 })
