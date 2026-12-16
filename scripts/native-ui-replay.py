@@ -1194,9 +1194,16 @@ def publish_platform_selection_is_not_submission(ctx):
     app.look(lambda img: not panel(img), "close panel")
 
     def bulk(index, checked):
+        app.park()
+
         def header(img):
             boxes = checkboxes(img, publish_area(img))
-            return boxes[index][0] if len(boxes) == 2 and boxes[index][1] == checked else None
+            if len(boxes) == 2 and boxes[index][1] == checked:
+                box = boxes[index][0]
+                # With the pointer parked, an unchecked enabled box is hollow. A save
+                # also draws unchecked boxes, but with a disabled fill until it lands.
+                if checked or img.px(*center(box)) == PAGE:
+                    return box
         app.click(center(app.look(header, "editable toolbar bulk control")))
 
     bulk(0, True)
