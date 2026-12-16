@@ -395,6 +395,16 @@ pub fn event(
     outline: Option<Color>,
     fill: Option<Color>,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let border = match outline {
+        Some(color) => Border::default()
+            .rounded(3)
+            .width(if color == SELECTED { 3 } else { 2 })
+            .color(color),
+        None => Border::default()
+            .rounded(3)
+            .width(if upcoming && !dashed { 2 } else { 0 })
+            .color(EVENT_OUTLINE),
+    };
     move |_, status| button::Style {
         background: Some(
             fill.unwrap_or(if status == button::Status::Hovered {
@@ -409,16 +419,7 @@ pub fn event(
         } else {
             color!(0x777777)
         },
-        border: match outline {
-            Some(color) => Border::default()
-                .rounded(3)
-                .width(if color == SELECTED { 3 } else { 2 })
-                .color(color),
-            None => Border::default()
-                .rounded(3)
-                .width(if upcoming && !dashed { 2 } else { 0 })
-                .color(EVENT_OUTLINE),
-        },
+        border,
         ..button::Style::default()
     }
 }
