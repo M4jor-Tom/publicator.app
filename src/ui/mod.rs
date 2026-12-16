@@ -866,8 +866,14 @@ impl App {
     fn reload_invalidating(&mut self, archive: Option<Arc<PromptArchive>>) -> Task<Message> {
         self.next_search_request();
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.calendar_previews
-            .retain(|_, preview| matches!(preview, Some(Ok(_))));
+        self.calendar_previews.retain(|uuid, preview| {
+            // Finished previews no longer have a viewport sensor. If replaced, their
+            // new placeholder reports whether the card is still near the viewport.
+            if preview.is_some() {
+                self.shown_previews.remove(&calendar::preview_key(uuid));
+            }
+            matches!(preview, Some(Ok(_)))
+        });
         let candidates = self.candidates.iter().map(|c| c.path.clone()).collect();
         Self::load_task(
             self.application.clone(),
@@ -4269,8 +4275,8 @@ done
             assert!(matches!(app.calendar_previews.get(id), Some(Some(Ok(_)))));
         }
         let before = app.calendar_previews.clone();
-        let _ = app.update(visibility(&moved, false));
-        let _ = app.update(visibility(&edited, false));
+        // Finished thumbnails have no hide sensor when their cards scroll out of view.
+        assert!(app.shown_previews.contains(&calendar::preview_key(&edited)));
 
         let relocated = dir.join("moved/1.png");
         std::fs::create_dir(relocated.parent().unwrap()).unwrap();
@@ -4295,6 +4301,9 @@ done
             prepared.extend(run_task(app.update(message)).await);
         }
         assert_eq!(app.calendar_previews, before);
+        for id in [&missing, &removed] {
+            assert!(run_task(app.update(visibility(id, true))).await.is_empty());
+        }
         assert_eq!(
             app.calendar_art(&moved),
             Some((original.as_path(), path_hash.as_str()))
