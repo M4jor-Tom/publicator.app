@@ -1491,6 +1491,11 @@ def gated_publish_survives_every_close_route(ctx):
     check(app.wait_exit(60) == 0, "cancelled close did not exit")
     check(len(app.lines("worker-calls.jsonl")) == 1, "cancel after current still sent later cells")
 
+    def cancel_control(img):
+        action = publish_button(img, enabled=False)
+        return action and next((box for box in buttons(img, publish_area(img))
+                                if abs(box[1] - action[1]) <= 1 and box[0] > action[0]), None)
+
     # Exercise the Calendar toolbar rather than the close dialog. Keep an unrelated pending
     # card gripped while the worker is held: the board must refuse to start dragging it.
     app = ctx.launch("publish", fixture="toolbar-cancel", settings=settings, size=(1440, 1000))
@@ -1501,7 +1506,8 @@ def gated_publish_survives_every_close_route(ctx):
     sent = app.lines("worker-calls.jsonl")[0]
     later = next(row for row in app.rows() if da(row)["state"] == "unpublished" and row["uuid"] != sent["uuid"])
     store = app.digest()
-    img = app.shot()
+    # The worker's start marker can appear before the native window paints the held state.
+    img = app.look(lambda img: cancel_control(img) and img, "the held Calendar toolbar to paint")
     check(not publish_button(img) and len(buttons(img, (0, content(img)[3], img.w, img.h))) == 3,
           "the held Calendar must disable Publish and Refresh")
     app.click(center(publish_button(img, enabled=False)))
@@ -1523,11 +1529,6 @@ def gated_publish_survives_every_close_route(ctx):
         app.x("mouseup", 1)
     check(app.digest() == store and len(app.lines("worker-calls.jsonl")) == 1,
           "Refresh, dragging or duplicate Publish changed the held run")
-
-    def cancel_control(img):
-        action = publish_button(img, enabled=False)
-        return action and next((box for box in buttons(img, publish_area(img))
-                                if abs(box[1] - action[1]) <= 1 and box[0] > action[0]), None)
 
     cancel = app.look(cancel_control, "Cancel after current in Calendar's toolbar")
     app.x("mousemove", "--window", app.wid, *center(cancel))
@@ -1855,14 +1856,15 @@ def board_loaded(app, palette):
                     "every board card's thumbnail, without a click")
 
 
-# ponytail: read just the seeded receipt's monospace glyphs, not arbitrary text (see READY_DIGITS).
+# ponytail: match only the seeded receipt's monospace glyphs in the rasterizations seen in
+# replay. Use OCR if stories need arbitrary labels.
 RECOVERY_GLYPHS = {
     "0": ((28, 50, 35, 35, 43, 35, 35, 50, 28), (14, 19, 17, 49, 53, 49, 17, 19, 14),
           (14, 19, 49, 33, 37, 33, 49, 19, 14), (30, 50, 35, 33, 45, 33, 35, 50, 30)),
-    "4": ((4, 12, 20, 20, 36, 68, 127, 4, 4),),
+    "4": ((4, 12, 20, 20, 36, 68, 127, 4, 4), (2, 6, 10, 10, 18, 34, 63, 2, 2)),
     "6": ((14, 16, 32, 46, 51, 33, 33, 51, 30),),
-    "8": ((28, 50, 34, 34, 28, 34, 35, 35, 30),),
-    "9": ((30, 51, 33, 33, 51, 29, 1, 2, 28),),
+    "8": ((28, 50, 34, 34, 28, 34, 35, 35, 30), (30, 51, 49, 19, 30, 49, 33, 49, 30)),
+    "9": ((30, 51, 33, 33, 51, 29, 1, 2, 28), (14, 19, 49, 49, 17, 15, 1, 19, 30)),
     "-": ((7,), (15,)),
 }
 
