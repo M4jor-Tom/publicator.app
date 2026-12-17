@@ -7,7 +7,7 @@ use executable_fixture::write_executable_observed;
 mod git_fixture;
 use git_fixture::{git, git_command};
 
-use chrono::{Datelike, TimeZone};
+use chrono::{Datelike, TimeZone, Timelike};
 use publicator::{
     application::Application,
     config::{Config, Paths, PromptConfig, PromptGrammar, SubscribeStarConfig},
@@ -98,7 +98,7 @@ fn arg(name: &str) -> PathBuf {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-slots|calendar-drag|calendar-drag-dated|prompt-search|prompt-search-missing-archive|gallery"
+        "usage: ui_acceptance --fixture-dir DIR --scenario empty|history|mixed|reopen|publish|publish-selection|publish-start-date|calendar|calendar-plans|calendar-board|calendar-frame-comparison|calendar-slots|calendar-drag|calendar-drag-dated|prompt-search|prompt-search-missing-archive|gallery"
     );
     std::process::exit(2)
 }
@@ -594,8 +594,7 @@ const BOARD_UNKNOWN: u64 = 6;
 /// Every Calendar badge state on today's date, one card each, in this order: a row SubscribeStar
 /// is not owed (no SS badge), then ready (SS off), sent (DA, SS ready, Pixiv), incomplete without
 /// a lock, failed, unknown, and missing artwork. The first two are the day's side-by-side pair.
-fn calendar_board_fixture(art: &Path) -> (Vec<Value>, Config) {
-    let zone = chrono_tz::Pacific::Kiritimati;
+fn calendar_board_fixture(art: &Path, zone: chrono_tz::Tz) -> (Vec<Value>, Config) {
     let today = chrono::Utc::now().with_timezone(&zone).date_naive();
     let pending =
         || json!({"platformName":"deviantart","state":"unpublished","tiers":[],"galleries":[]});
@@ -659,6 +658,26 @@ fn calendar_board_fixture(art: &Path) -> (Vec<Value>, Config) {
     config
         .schedule
         .insert("timezone".into(), toml::Value::String(zone.to_string()));
+    (rows, config)
+}
+
+/// Two ordinary frames and a pair for the selected/moved comparison after a real drag.
+fn calendar_frame_comparison_fixture(art: &Path) -> (Vec<Value>, Config) {
+    let now = chrono::Utc::now();
+    // Keep 23:00 today a valid drop time regardless of when the replay starts.
+    let zone = if now.hour() < 12 {
+        chrono_tz::UTC
+    } else {
+        chrono_tz::Pacific::Kiritimati
+    };
+    let tomorrow = now.with_timezone(&zone).date_naive().succ_opt().unwrap();
+    let (mut rows, mut config) = calendar_board_fixture(art, zone);
+    rows.truncate(4);
+    rows[1]["apparitionTimestampIfDifferentThanSubmission"] =
+        fixture_timestamp(zone, tomorrow, 23, 0).into();
+    rows[3]["scheduleIsManual"] = true.into();
+    let slot_day = tomorrow.format("%A").to_string();
+    config.schedule.insert("day".into(), slot_day.into());
     (rows, config)
 }
 
@@ -1435,7 +1454,7 @@ mod tests {
         let art = dir.path().join("art");
         fs::create_dir_all(&art).unwrap();
         fs::write(dir.path().join("tags.txt"), "fixture-tag\n").unwrap();
-        let (rows, mut config) = calendar_board_fixture(&art);
+        let (rows, mut config) = calendar_board_fixture(&art, chrono_tz::Pacific::Kiritimati);
         config.tags = Some("tags.txt".into());
         let paths = Paths::resolve(Some(dir.path())).unwrap();
         initialize_publications_if_absent(&paths.json, &rows).unwrap();
@@ -2152,7 +2171,8 @@ fn fixture_store(paths: Paths, config: Config, rows: &[Value], scenario: &str) -
 fn calendar_art_fixture(scenario: &str, art: &Path) -> (Vec<Value>, Config) {
     match scenario {
         "calendar-plans" => calendar_plans_fixture(art),
-        "calendar-board" => calendar_board_fixture(art),
+        "calendar-board" => calendar_board_fixture(art, chrono_tz::Pacific::Kiritimati),
+        "calendar-frame-comparison" => calendar_frame_comparison_fixture(art),
         "calendar-slots" => calendar_slots_fixture(art),
         "calendar-drag" => calendar_drag_fixture(art),
         "calendar-drag-dated" => calendar_drag_dated_fixture(art),

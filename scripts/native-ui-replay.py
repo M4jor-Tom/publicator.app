@@ -15,6 +15,7 @@ first: an unoptimized build spends seconds rasterizing each new glyph on the UI 
 leaves the window unresponsive to input for tens of seconds.
 """
 import argparse
+import base64
 import ctypes
 import datetime
 import fcntl
@@ -53,6 +54,7 @@ DAY = (0x22, 0x22, 0x22)
 TODAY = (0x4C, 0xAF, 0x50)  # the current month's heading; today's outline
 CARD_HOVER = (0x33, 0x33, 0x33)  # a hovered Calendar card
 FRAME = (0x21, 0x96, 0xF3)  # a Calendar card's sent (solid) or pending (dashed) frame
+SELECTED = (0xF0,) * 3
 PANEL = (0x24, 0x24, 0x24)  # the Calendar's side panel
 MOVED = (0xC0, 0x6C, 0xFF)  # the outline of a Calendar card the last move placed differently
 DROP_FILL = (0x20, 0x3C, 0x40)  # during a drag: a day or free place the card can drop on
@@ -1726,6 +1728,23 @@ def card_frame(img, card):
     return "partial"
 
 
+def card_edge_area(img, thumb, timed=True):
+    """Inset the top-edge probe from the card's rounded corners and neighbouring cards."""
+    if thumb and (top := card_top(img, thumb) if timed else thumb):
+        x, _, w, _ = thumb
+        y = top[1]
+        return x + 6, y - 4, x + w - 6, y + 1
+    return None
+
+
+def selected_frame(img, thumb, timed=True):
+    if not (edge := card_edge_area(img, thumb, timed)):
+        return False
+    x0, y0, x1, y1 = edge
+    return (any(img.runs(SELECTED, y, x0, x1) == [(x0, x1)] for y in range(y0, y1))
+            and not any(img.runs(FRAME, y, x0, x1) for y in range(y0, y1)))
+
+
 def focus_edge(img):
     """The top edge of the keyboard focus's accent outline (badge outlines are narrower). At a
     fractional y only one of its rows is the exact accent."""
@@ -1973,6 +1992,10 @@ def calendar_board_layout_and_badges(ctx):
     app.click(center(thumbs(img, palette)[BOARD[1]]))
     img = app.look(lambda img: preview_in_panel(img, palette, BOARD[1]) and paired(img, palette, 64) and img,
                    "the panel's preview, with the day's thumbnails still paired ≥ 64 px beside it")
+    found = thumbs(img, palette)
+    selected = [name for name, thumb in found.items() if selected_frame(img, thumb)]
+    check(selected == [BOARD[1]] and not focus_edge(img), f"selected board frames: {selected}")
+    check(card_frame(img, card_top(img, found[BOARD[0]])) == "dashed", "the other card lost its dashes")
     img.save(ctx.root / "panel-1440x900.png")
     app.resize(600, 650)
 
@@ -2023,6 +2046,8 @@ def calendar_panel_url_viewer_and_keyboard(ctx):
     navigate(app, "Calendar")
     board_loaded(app, palette)
     img, side, preview = select_card(app, palette, BOARD[2])
+    check(selected_frame(img, thumbs(img, palette).get(BOARD[2])) and not focus_edge(img),
+          "the sent card must show the selection frame instead of its blue delivery frame")
     actions = buttons(img, area(side), 40)
     check(len(actions) == 2, f"the sent card's panel shows {len(actions)} buttons: Close and Open actual URL")
     status = header_status(img)
@@ -2378,6 +2403,49 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
     close_and_wait(other)
 
 
+@story
+def calendar_selected_frame_follows_panel(ctx):
+    """Click from board to strip, retain the unfocused frame through Refresh, then Close it."""
+    app = ctx.launch("calendar-slots", size=(1440, 900))
+    palette = Palette.files(app.fixture.glob("art/slots-*.png"))
+    navigate(app, "Calendar")
+    board_name, strip_name = SLOTS["custom"], STRIP[0]
+    reveal(app, palette, WEEK, "week W's cards")
+    img, _, _ = select_card(app, palette, board_name)
+    check(selected_frame(img, thumbs(img, palette).get(board_name)), "board card is not framed")
+    img, side, _ = strip_card(app, palette, strip_name)
+    check(selected_frame(img, thumbs(img, palette).get(strip_name), timed=False) and not focus_edge(img),
+          "the strip card did not take the unfocused selection frame")
+    edge = card_edge_area(img, thumbs(img, palette).get(board_name))
+    check(edge and dashed_edges(img, edge), "the previous board card did not get its dashes back")
+
+    # An external title change proves the reload landed; a pre-Refresh capture cannot pass.
+    x, y, w, h = panel_fields(img, side)[0]
+    title_tail = (x + 65, y + 5, w - 75, h - 10)
+    check(not clear(img, title_tail, WHITE), "the old title does not reach the reload probe")
+    uuid = by_name(app)[strip_name]["uuid"]
+
+    def blank_title(rows):
+        next(row for row in rows if row["uuid"] == uuid)["title"] = ""
+
+    app.edit_rows(blank_title)
+    external = app.digest()
+    press_footer(app, 0)
+    img = app.look(lambda img: preview_in_panel(img, palette, strip_name) and clear(img, title_tail, WHITE)
+                   and selected_frame(img, thumbs(img, palette).get(strip_name), timed=False) and img,
+                   "the reloaded panel and white strip frame")
+    app.click(center(panel_buttons(img, panel(img))[0]))
+
+    def closed(img):
+        edge = card_edge_area(img, thumbs(img, palette).get(strip_name), timed=False)
+        return (not panel(img) and edge and dashed_edges(img, edge)
+                and not img.boxes(SELECTED, board(img), 50, 1))
+
+    app.look(closed, "Close to restore the strip card's dashed delivery frame")
+    check(app.digest() == external, "inspecting the frames changed publications.json")
+    close_and_wait(app)
+
+
 # The `calendar-drag` images by role (see `calendar_drag_fixture`), in stored order.
 DRAG = {name: f"drag-{index}-{name}.png" for index, name in enumerate(
     ("first-1", "first-2", "thursday-first", "queue-1", "queue-2", "locked", "queue-3", "queue-4",
@@ -2538,6 +2606,45 @@ def free_below(img, card, what):
 def saved(app, uuid, what, changed):
     """Wait until the stored row `uuid` satisfies `changed`; return it."""
     return wait_until(lambda: changed(row := app.row(uuid)) and row, what)
+
+
+@story
+def calendar_selected_and_moved_frames_today(ctx):
+    """Capture the selected and moved cards side by side, with ordinary frames on today's date."""
+    app = ctx.launch("calendar-frame-comparison", size=(1440, 900))
+    palette = Palette.files(app.fixture.glob("art/board-*.png"))
+    navigate(app, "Calendar")
+    img = app.look(lambda img: all(n in thumbs(img, palette) for n in BOARD[:4]) and img,
+                   "today's three cards and tomorrow's source card")
+    shown = thumbs(img, palette)
+    normal, source, sent, selected = BOARD[:4]
+    row = by_name(app)[source]
+    cell = day_cell(img, shown[selected])
+    # The third card has an empty place to its right, below the first row's sent card.
+    target = center(shown[sent])[0], center(shown[selected])[1]
+    check(within((*target, 0, 0), area(cell)), "no day drop target beside the third card")
+    drag(app, center(shown[source]), target, file_color(app.fixture / "art" / source))
+    saved(app, row["uuid"], "the source moved to today", lambda after: schedule_of(after) == schedule_of(row) - 86400)
+    app.look(lambda img: source in moved(img, palette), "the moved outline after the glide")
+    img, _, _ = select_card(app, palette, selected)
+    shown = thumbs(img, palette)
+    check(paired(img, palette, 64, [selected, source]), "the selected and moved cards are not paired")
+    check(selected_frame(img, shown[selected]) and source in moved(img, palette),
+          "selection and move must have distinct frames")
+    check(any(all(within(shown[name], area(day)) for name in BOARD[:4])
+              for day in img.boxes(TODAY, board(img), 60, 60)), "the comparison is not inside today's green border")
+    check([card_frame(img, card_top(img, shown[name])) for name in (normal, sent)] == ["dashed", "solid"],
+          "the ordinary blue frames did not survive the move and selection")
+    png = ctx.root / "calendar-frame-comparison.png"
+    img.save(png)
+    close_and_wait(app)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The workflow uploads files only on failure. Keep this fake-fixture capture on success too.
+        encoded = base64.b64encode(png.read_bytes()).decode("ascii")
+        print("::group::Calendar frame comparison PNG")
+        for start in range(0, len(encoded), 3000):
+            print("calendar-frame-png: " + encoded[start:start + 3000])
+        print("::endgroup::", flush=True)
 
 
 @story
