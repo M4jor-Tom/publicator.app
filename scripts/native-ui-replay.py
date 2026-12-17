@@ -1139,12 +1139,11 @@ def publish_platform_selection_is_not_submission(ctx):
         if not visible or not publish_button(img):
             return None
         boxes = publishing_panel_checks(img, visible[1])
-        # Lock, DeviantArt, four option checks if selected, then SubscribeStar. Wait for
-        # the saved layout and the full preview; during reload the placeholder shifts them.
+        # Lock, DeviantArt, four option checks if selected, then SubscribeStar.
         if len(boxes) == (7 if options else 3) and boxes[index][1] == checked:
             return boxes[index][0]
 
-    def activate_cell(locate, reverse=False):
+    def activate_cell(locate, reverse=False, *, focus_only=False):
         side = app.look(panel, "an open panel")
         # Start without a focused widget; its outline can cover an unchecked box's border.
         app.click((side[0] + 30, side[1] + 22))
@@ -1158,12 +1157,31 @@ def publish_platform_selection_is_not_submission(ctx):
         x, y = center(box)
         app.look(lambda img: img.boxes(ACCENT, (x - 12, y - 23, img.w - 24, y + 23), 60, 1),
                  "visible focus on the intended platform checkbox")
-        app.key("space")
+        if not focus_only:
+            app.key("space")
 
     activate_cell(lambda img: panel_cell(img, 1, True, options=True))
     wait_until(lambda: not da(app.row(first)), "clear just this DeviantArt target by keyboard")
-    activate_cell(lambda img: panel_cell(img, 1, False, options=False))
-    wait_until(lambda: da(app.row(first)), "retick just this DeviantArt target by keyboard")
+    activate_cell(lambda img: panel_cell(img, 1, False, options=False), focus_only=True)
+    before_retick = app.last
+    visible = thumbs(before_retick, palette).keys()
+    check(len(visible) > 1 and preview_in_panel(before_retick, palette, "20.png"),
+          "the board thumbnails and open panel preview must be visible before reticking")
+    before_retick.save(ctx.root / "da-retick-before.png")
+    app.x("key", "--delay", 0, "space")
+    img = immediate = app.shot()
+    # Check every capture before looking at the checkbox. Waiting for the images would hide a flash.
+    deadline = time.monotonic() + WAIT
+    while True:
+        check(visible <= thumbs(img, palette).keys() and preview_in_panel(img, palette, "20.png"),
+              "reticking DeviantArt hid a visible board thumbnail or the panel preview")
+        if panel_cell(img, 1, True, options=True):
+            break
+        check(time.monotonic() < deadline, "the DeviantArt retick did not show in the open panel")
+        img = app.shot()
+    immediate.save(ctx.root / "da-retick-immediate.png")
+    img.save(ctx.root / "da-retick-updated.png")
+    check(da(app.row(first)), "retick just this DeviantArt target by keyboard")
     for checked in (True, False, True):
         activate_cell(lambda img: panel_cell(img, -1, checked, options=True), reverse=True)
         wait_until(lambda: selected_platform(app.row(first), "subscribestar") != checked,
@@ -1176,9 +1194,16 @@ def publish_platform_selection_is_not_submission(ctx):
     app.look(lambda img: not panel(img), "close panel")
 
     def bulk(index, checked):
+        app.park()
+
         def header(img):
             boxes = checkboxes(img, publish_area(img))
-            return boxes[index][0] if len(boxes) == 2 and boxes[index][1] == checked else None
+            if len(boxes) == 2 and boxes[index][1] == checked:
+                box = boxes[index][0]
+                # With the pointer parked, an unchecked enabled box is hollow. A save
+                # also draws unchecked boxes, but with a disabled fill until it lands.
+                if checked or img.px(*center(box)) == PAGE:
+                    return box
         app.click(center(app.look(header, "editable toolbar bulk control")))
 
     bulk(0, True)
@@ -2950,8 +2975,7 @@ def loading(img, palette=None):
 
 def reads(app, palette, name, lock, what):
     """Wait until `name`'s lock toggle reads lock (`lock`) or unlocked, every card in view shows
-    its thumbnail, and the toggle stays put for three captures in a row: after a save, the
-    thumbnails reload, which shifts the board. Return its box."""
+    its thumbnail, and the toggle stays put for three captures in a row. Return its box."""
     shown = []
 
     def steady(img):
