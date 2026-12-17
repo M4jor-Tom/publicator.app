@@ -866,6 +866,14 @@ impl App {
     fn reload_invalidating(&mut self, archive: Option<Arc<PromptArchive>>) -> Task<Message> {
         self.next_search_request();
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.calendar_previews.retain(|uuid, preview| {
+            // Finished previews no longer have a viewport sensor. If replaced, their
+            // new placeholder reports whether the card is still near the viewport.
+            if preview.is_some() {
+                self.shown_previews.remove(&calendar::preview_key(uuid));
+            }
+            matches!(preview, Some(Ok(_)))
+        });
         let candidates = self.candidates.iter().map(|c| c.path.clone()).collect();
         Self::load_task(
             self.application.clone(),
@@ -877,8 +885,8 @@ impl App {
 
     /// The one guard for reload and calendar replies: a completion stamped before the latest
     /// `reload_task` describes an older snapshot and must not replace newer rows or artwork.
-    /// A calendar preparation or thumbnail carries the generation of the rows it read, so one
-    /// started while a reload is pending is dropped and that reload's own request stands.
+    /// A calendar preparation or thumbnail carries the generation of the rows it read.
+    /// A stale preparation cannot end preparation for newer rows.
     fn stale_load(&mut self, message: &Message) -> bool {
         let (Message::LoadFinished(generation, _)
         | Message::CalendarPrepared(generation, _)
@@ -889,7 +897,7 @@ impl App {
         if *generation == self.load_generation {
             return false;
         }
-        if matches!(message, Message::CalendarPrepared(..)) {
+        if *generation == self.rows_generation && matches!(message, Message::CalendarPrepared(..)) {
             self.calendar_preparing = false;
         }
         true
@@ -1071,11 +1079,9 @@ impl App {
     }
 
     fn update_load(&mut self, message: Message) -> Task<Message> {
-        if let Message::LoadFinished(generation, _) = message {
-            self.rows_generation = generation;
-        }
         match message {
-            Message::LoadFinished(_, Ok(loaded)) => {
+            Message::LoadFinished(generation, Ok(loaded)) => {
+                self.rows_generation = generation;
                 let task = self.on_load_finished_loaded(loaded);
                 calendar::mark_moved(self);
                 return task;
@@ -1569,6 +1575,10 @@ impl App {
                 self.calendar_preparing = false;
                 self.calendar_prepared = true;
                 self.calendar_error = None;
+                self.calendar_previews.retain(|uuid, _| {
+                    let old = self.calendar_artwork.get(uuid);
+                    matches!(old, Some(Ok(_))) && old == prepared.artwork.get(uuid)
+                });
                 self.calendar_artwork = prepared.artwork;
                 self.prompt_matches.extend(prepared.prompts);
                 return calendar::preview_tasks(self);
@@ -1577,6 +1587,8 @@ impl App {
                 self.calendar_preparing = false;
                 self.calendar_prepared = true;
                 self.calendar_error = Some(error);
+                self.calendar_artwork.clear();
+                self.calendar_previews.clear();
             }
             Message::CalendarPreviewFinished { uuid, result, .. } => {
                 self.calendar_previews.insert(uuid, Some(result));
@@ -1823,8 +1835,6 @@ impl App {
         self.calendar_preparing = false;
         self.calendar_prepared = false;
         self.calendar_error = None;
-        self.calendar_artwork.clear();
-        self.calendar_previews.clear();
         self.artwork_index = Default::default();
         let shown = match self.active_tab {
             Tab::Calendar => calendar::prepare_task(self),
@@ -4175,6 +4185,196 @@ done
         assert!(app.pick_prompts_open.is_empty());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_reload_keeps_loaded_previews_after_deviantart_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let rows = [1, 2].map(|n| art_row(root.path(), n));
+        let [panel, card] = [1, 2].map(uuid);
+        let mut app = loaded_offline_app(root.path(), &rows).await;
+        send(&mut app, Message::Navigate(Tab::Calendar)).await;
+        send(&mut app, Message::SelectCalendarCard(Some(panel.clone()))).await;
+        send(
+            &mut app,
+            Message::PreviewShown {
+                key: calendar::preview_key(&card),
+                shown: true,
+            },
+        )
+        .await;
+        let previews = app.calendar_previews.clone();
+        let artwork = app.calendar_artwork.clone();
+        for id in [&panel, &card] {
+            assert!(matches!(previews.get(id), Some(Some(Ok(_)))));
+            assert!(app.calendar_art(id).is_some());
+        }
+        let unchanged = |app: &App| {
+            assert_eq!(app.calendar_selected.as_ref(), Some(&panel));
+            assert_eq!(app.calendar_previews, previews);
+            assert_eq!(app.calendar_artwork, artwork);
+        };
+
+        assert_eq!(
+            app.publication(&panel).unwrap()["apparitions"],
+            serde_json::json!([])
+        );
+        let tick = app.update(Message::SelectCell {
+            key: format!("{panel}:deviantart"),
+            selected: true,
+        });
+        unchanged(&app);
+        let mut saved = run_task(tick).await;
+        assert!(matches!(
+            saved.as_slice(),
+            [Message::WorkflowFinished { result: Ok(()), .. }]
+        ));
+        let reload = app.update(saved.pop().unwrap());
+        unchanged(&app);
+
+        let mut prepared = Vec::new();
+        for message in run_task(reload).await {
+            let next = app.update(message);
+            unchanged(&app);
+            prepared.extend(run_task(next).await);
+        }
+        assert_eq!(
+            app.publication(&panel).unwrap()["apparitions"][0]["platformName"],
+            "deviantart",
+            "the tick landed in the loaded rows"
+        );
+        assert!(matches!(
+            prepared.as_slice(),
+            [Message::CalendarPrepared(_, Ok(_))]
+        ));
+        let thumbnails = app.update(prepared.pop().unwrap());
+        unchanged(&app);
+        assert!(
+            run_task(thumbnails).await.is_empty(),
+            "no previews requeued"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_reload_replaces_changed_previews() {
+        use crate::images::{file_sha512, thumb_name};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut rows = (1..=6).map(|n| art_row(dir, n)).collect::<Vec<_>>();
+        let original = dir.join("1.png");
+        crate::image_fixture::solid_image(&original, "red", 4, 3);
+        let path_hash = file_sha512(&original).unwrap();
+        rows[0]["files"][0]["sha512sum"] = path_hash.clone().into();
+        let [moved, edited, unchanged, missing, removed, unshown] = [1, 2, 3, 4, 5, 6].map(uuid);
+        let mut app = loaded_offline_app(dir, &rows).await;
+        send(&mut app, Message::Navigate(Tab::Calendar)).await;
+        let visibility = |id: &str, shown| Message::PreviewShown {
+            key: calendar::preview_key(id),
+            shown,
+        };
+        for id in [&moved, &edited, &unchanged, &missing, &removed] {
+            send(&mut app, visibility(id, true)).await;
+            assert!(matches!(app.calendar_previews.get(id), Some(Some(Ok(_)))));
+        }
+        let before = app.calendar_previews.clone();
+        // Finished thumbnails have no hide sensor when their cards scroll out of view.
+        assert!(app.shown_previews.contains(&calendar::preview_key(&edited)));
+
+        let relocated = dir.join("moved/1.png");
+        std::fs::create_dir(relocated.parent().unwrap()).unwrap();
+        std::fs::rename(&original, &relocated).unwrap();
+        let edited_path = dir.join("2.png");
+        crate::image_fixture::solid_image(&edited_path, "blue", 4, 3);
+        let new_hash = file_sha512(&edited_path).unwrap();
+        rows[1]["files"][0]["sha512sum"] = new_hash.clone().into();
+        std::fs::remove_file(dir.join("4.png")).unwrap();
+        rows.remove(4);
+        replace_rows(&app, rows);
+
+        let reload = app.update(Message::Refresh);
+        assert!(
+            run_task(app.update(visibility(&unshown, true)))
+                .await
+                .is_empty()
+        );
+        let _ = app.update(visibility(&unshown, false));
+        let mut prepared = Vec::new();
+        for message in run_task(reload).await {
+            prepared.extend(run_task(app.update(message)).await);
+        }
+        assert_eq!(app.calendar_previews, before);
+        for id in [&missing, &removed] {
+            assert!(run_task(app.update(visibility(id, true))).await.is_empty());
+        }
+        assert_eq!(
+            app.calendar_art(&moved),
+            Some((original.as_path(), path_hash.as_str()))
+        );
+        for id in [&unshown, &moved] {
+            let select = app.update(Message::SelectCalendarCard(Some(id.clone())));
+            assert!(run_task(select).await.is_empty());
+            assert_eq!(
+                app.calendar_previews, before,
+                "no scheduling before preparation"
+            );
+        }
+
+        // Force a cache miss so this path-only replacement must read the relocated file.
+        let old_moved = before[&moved].as_ref().unwrap().as_ref().unwrap();
+        std::fs::remove_file(old_moved).unwrap();
+        assert!(matches!(
+            prepared.as_slice(),
+            [Message::CalendarPrepared(_, Ok(_))]
+        ));
+        let replacement = app.update(prepared.pop().unwrap());
+        assert_eq!(
+            app.calendar_art(&moved),
+            Some((relocated.as_path(), path_hash.as_str()))
+        );
+        assert_eq!(
+            app.calendar_art(&edited),
+            Some((edited_path.as_path(), new_hash.as_str()))
+        );
+        assert_eq!(app.calendar_previews.len(), 2);
+        assert_eq!(app.calendar_previews.get(&moved), Some(&None));
+        assert_eq!(app.calendar_previews[&unchanged], before[&unchanged]);
+        assert!(matches!(app.calendar_artwork.get(&missing), Some(Err(_))));
+        assert!(!app.calendar_artwork.contains_key(&removed));
+        let mut replaced = run_task(replacement).await;
+        assert!(matches!(replaced.as_slice(),
+            [Message::CalendarPreviewFinished { uuid, result: Ok(path), .. }]
+            if uuid == &moved && path == old_moved));
+        assert!(
+            run_task(app.update(replaced.pop().unwrap()))
+                .await
+                .is_empty()
+        );
+
+        let replaced = send(&mut app, visibility(&edited, true)).await;
+        let new_thumb = dir
+            .join(".thumbs")
+            .join(thumb_name(&edited_path, &new_hash).unwrap());
+        assert!(matches!(replaced.as_slice(),
+            [Message::CalendarPreviewFinished { uuid, result: Ok(path), .. }]
+            if uuid == &edited && path == &new_thumb));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn calendar_reload_discards_retained_previews_if_preparation_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = loaded_offline_app(root.path(), &[art_row(root.path(), 1)]).await;
+        send(&mut app, Message::Navigate(Tab::Calendar)).await;
+        send(&mut app, Message::SelectCalendarCard(Some(uuid(1)))).await;
+        assert!(matches!(app.calendar_previews[&uuid(1)], Some(Ok(_))));
+        let reload = app.update(Message::Refresh);
+        for message in run_task(reload).await {
+            let _ = app.update(message);
+        }
+        assert!(matches!(app.calendar_previews[&uuid(1)], Some(Ok(_))));
+        let failed = Message::CalendarPrepared(app.load_generation, Err("index failed".into()));
+        assert!(send(&mut app, failed).await.is_empty());
+        assert!(app.calendar_previews.is_empty() && app.calendar_artwork.is_empty());
+        assert_eq!(app.calendar_error.as_deref(), Some("index failed"));
+    }
+
     /// A Calendar thumbnail requested before a Refresh cannot fill the reloaded Calendar's slot,
     /// which the reload's own preparation then requests again.
     #[tokio::test(flavor = "current_thread")]
@@ -4198,13 +4398,14 @@ done
             [Message::CalendarPreviewFinished { .. }]
         ));
 
+        let reload = app.update(Message::Refresh);
+        assert!(app.calendar_previews.is_empty(), "the reload cleared it");
         let mut reloaded = Vec::new();
-        for message in run_task(app.update(Message::Refresh)).await {
+        for message in run_task(reload).await {
             reloaded.extend(run_task(app.update(message)).await);
         }
-        assert!(app.calendar_previews.is_empty(), "the reload cleared it");
-        for message in old_preview {
-            let _ = app.update(message);
+        for message in &old_preview {
+            assert!(run_task(app.update(message.clone())).await.is_empty());
         }
         assert!(
             app.calendar_previews.is_empty(),
@@ -4212,6 +4413,9 @@ done
         );
         for message in reloaded {
             let _ = app.update(message);
+        }
+        for message in old_preview {
+            assert!(run_task(app.update(message)).await.is_empty());
         }
         assert_eq!(app.calendar_previews.get(&uuid(1)), Some(&None));
     }
@@ -4225,12 +4429,20 @@ done
         replace_rows(&app, vec![calendar_row(2, "new.png")]);
         let reload = run_task(app.update(Message::Refresh)).await;
         let old_prepared = run_task(app.update(Message::Navigate(Tab::Calendar))).await;
+        let mut prepared = Vec::new();
         for message in reload {
-            let task = app.update(message);
-            dispatch(&mut app, task).await;
+            prepared.extend(run_task(app.update(message)).await);
         }
+        assert!(app.calendar_preparing);
         for message in old_prepared {
             assert!(iced_runtime::task::into_stream(app.update(message)).is_none());
+        }
+        assert!(
+            app.calendar_preparing,
+            "the current preparation is still out"
+        );
+        for message in prepared {
+            send(&mut app, message).await;
         }
         assert_eq!(app.calendar_artwork.keys().collect::<Vec<_>>(), [&uuid(2)]);
         assert!(app.calendar_prepared && !app.calendar_preparing);
@@ -4572,6 +4784,7 @@ done
             app.calendar_artwork.insert(uuid(n), Ok(art));
         }
         app.active_tab = Tab::Calendar;
+        app.calendar_prepared = true;
         for n in 1..=6 {
             let key = calendar::preview_key(&uuid(n));
             let _ = app.update(Message::PreviewShown { key, shown: true });

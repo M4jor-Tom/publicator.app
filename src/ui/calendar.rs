@@ -2275,6 +2275,10 @@ pub(super) fn prepare_task(state: &mut App) -> Task<Message> {
 /// Thumbnails for the cards reported near the viewport and the selected one, at most 4 in
 /// flight; each finished one starts the next.
 pub(super) fn preview_tasks(state: &mut App) -> Task<Message> {
+    // During reload the old sources are only for display, not for new requests.
+    if !state.calendar_prepared || state.rows_generation != state.load_generation {
+        return Task::none();
+    }
     let Some(rows) = state.publications.as_deref() else {
         return Task::none();
     };

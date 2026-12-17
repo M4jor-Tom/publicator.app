@@ -378,6 +378,10 @@ Feature: Schedule and publish artwork from Calendar
     When cards, Unscheduled strip cards included, come within one thumbnail of the viewport
     Then at most four Calendar thumbnails load at once and more load as places free up
     And other tabs' loaders never load a Calendar card
+    When Calendar reloads after a save, including DeviantArt selection, Lock or options, a move or Refresh
+    Then unchanged card thumbnails and the open panel's preview stay visible without reloading
+    And artwork whose resolved path or recorded hash changed loads again only near the viewport or in the open panel
+    And artwork that can no longer be resolved shows Artwork unavailable instead of its previous preview
 
   Scenario: Place a picked plan near midnight
     Given a platformless publication with a saved date override on different days in UTC and the configured schedule timezone
