@@ -1614,8 +1614,9 @@ pub(super) fn card_view<'a>(
     };
     let sent = has_delivery_success(publication);
     let focused = state.calendar_focus.as_deref() == Some(uuid);
+    let selected = state.calendar_selected.as_deref() == Some(uuid);
     let moved = state.calendar_moved.get(uuid);
-    let (outline, fill) = frame(look, focused, moved.is_some());
+    let (outline, fill) = frame(look, focused, selected, moved.is_some());
     // An unsent card's lock badge is its lock toggle.
     let badges = (badges(state, publication).into_iter())
         .filter(|badge| sent || badge.text != "lock")
@@ -1704,13 +1705,19 @@ pub(super) fn lock_key(state: &mut App) -> Task<Message> {
     state.update(Message::SetLock { uuid, locked })
 }
 
-/// A card's outline and fill: how a drag sees it, else the keyboard focus, else a move marker.
-fn frame(look: Option<Look>, focused: bool, moved: bool) -> (Option<Color>, Option<Color>) {
+/// A card's outline and fill: drag, then keyboard focus, panel selection or a move marker.
+fn frame(
+    look: Option<Look>,
+    focused: bool,
+    selected: bool,
+    moved: bool,
+) -> (Option<Color>, Option<Color>) {
     match look {
         Some(Look::Over) => (Some(style::DROP), Some(style::DROP_OVER)),
         Some(Look::Target) => (Some(style::DROP), None),
         Some(Look::Refused) => (Some(style::REFUSED), None),
         _ if focused => (Some(style::ACCENT), None),
+        _ if selected => (Some(style::SELECTED), None),
         _ => (moved.then_some(style::MOVED), None),
     }
 }
@@ -2365,11 +2372,37 @@ pub(super) fn system_open_url(value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, board, local_date};
+    use super::{Item, Look, board, frame, local_date, style};
     use crate::{calendar::timeline, config::Config};
     use chrono::{NaiveDate, TimeZone, Utc};
     use chrono_tz::Europe::Paris;
     use serde_json::json;
+
+    #[test]
+    fn selected_card_frame_precedence() {
+        for (look, outline, fill) in [
+            (Look::Over, style::DROP, Some(style::DROP_OVER)),
+            (Look::Target, style::DROP, None),
+            (Look::Refused, style::REFUSED, None),
+        ] {
+            assert_eq!(
+                frame(Some(look), true, true, true),
+                (Some(outline), fill),
+                "{look:?}"
+            );
+        }
+        assert_eq!(frame(None, true, true, true), (Some(style::ACCENT), None));
+        assert_eq!(
+            frame(None, false, true, true),
+            (Some(style::SELECTED), None)
+        );
+        assert_eq!(
+            frame(Some(Look::Plain), false, true, false),
+            (Some(style::SELECTED), None)
+        );
+        assert_eq!(frame(None, false, false, true), (Some(style::MOVED), None));
+        assert_eq!(frame(None, false, false, false), (None, None));
+    }
 
     #[test]
     fn event_cell_date_uses_configured_timezone_instead_of_utc_date() {
