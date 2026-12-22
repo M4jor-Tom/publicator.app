@@ -1,0 +1,20 @@
+{
+  "base": "master",
+  "ci": "none",
+  "formatter": "rustfmt",
+  "reviewer": {
+    "focus": "publishing and the publication store, where a bug can send twice, lose a receipt or intent, write an unvalidated store or read artwork without its hash check",
+    "name": "publishing",
+    "paths": [
+      "src/publishing.rs",
+      "src/publish_journal.rs",
+      "src/store.rs",
+      "src/artwork.rs",
+      "python/publicator_da/**"
+    ]
+  },
+  "rules": [],
+  "stack": "rust",
+  "stop_hook": true,
+  "threshold": 80
+}

@@ -17,6 +17,7 @@ def test_pi_preserves_role_tools_without_model_pins():
     roles = {p.stem: p for p in (ROOT / '.harnesses/agents').glob('*.md')}
     assert {'intake', 'spec-writer', 'builder', 'approver', 'reviewer-code', 'reviewer-security',
             'reviewer-ux', 'reviewer-ui'} <= roles.keys()
+    assert overrides.keys() == roles.keys()
     for role, path in roles.items():
         fields = path.read_text().split('---', 2)[1]
         tools = re.search(r'^tools: (.+)$', fields, re.M)[1]

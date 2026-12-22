@@ -38,9 +38,14 @@ and complexity/duplication analysis. It runs every check even if an earlier chec
 Rust files under `src/`, `tests/`, and `examples/` are scanned, including inline tests;
 build output and external publication data are outside these roots.
 
-CI runs three gates, each as its own job: `nix develop -c quality`, `nix develop -c
-native-acceptance` (see [testing](testing.md)) and `nix flake check -L`. Locally, the hooks below
-run `nix flake check -L` and `quality`; `native-acceptance` runs in CI only.
+CI runs three gates, each as its own job: `nix develop -c quality`,
+`nix develop -c native-acceptance` (see [testing](testing.md)) and `nix flake check -L`.
+On pull requests it also runs `nix develop -c mutate`: cargo-mutants on the Rust changed
+since `master`, with the `desktop` feature (`.cargo/mutants.toml`). It fails under 80 % of
+mutants killed and prints each survivor as `survivor file:line`; `mutate full` mutates
+everything. Locally, the hooks below run `nix flake check -L` and `quality`, and the agents'
+end-of-turn hook runs `quality lint`, the format check and Clippy alone (see AGENTS.md);
+`native-acceptance` runs in CI only.
 
 `nix flake check -L` builds the CLI and desktop packages and runs
 `checks.x86_64-linux.package-smoke`. From an unrelated temporary directory with an empty

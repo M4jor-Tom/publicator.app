@@ -1,0 +1,1 @@
+../../.harnesses/hooks/stop-check.sh
