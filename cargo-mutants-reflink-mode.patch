@@ -1,0 +1,13 @@
+--- a/src/copy_tree.rs
++++ b/src/copy_tree.rs
+@@ -43,6 +43,10 @@
+                 // silently unlinks reflinked source files mid-run.
+                 filetime::set_file_mtime(dest, filetime::FileTime::now())
+                     .with_context(|| format!("set_file_mtime {}", dest.display()))?;
++                // reflink(2) creates dest with default permissions: keep the source's mode, as
++                // fs::copy does, so an executable script stays executable.
++                fs::set_permissions(dest, fs::metadata(src)?.permissions())
++                    .with_context(|| format!("set_permissions {}", dest.display()))?;
+                 let metadata = fs::metadata(dest)
+                     .with_context(|| format!("Failed to get metadata for {}", dest.display()))?;
+                 return Ok(metadata.len());

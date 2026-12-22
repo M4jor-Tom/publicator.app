@@ -30,6 +30,14 @@
           sourceProvenance = [ pkgs.lib.sourceTypes.binaryNativeCode ];
         };
       };
+      # cargo-mutants 27.1.0 reflinks its scratch copy on btrfs without the source's mode, so
+      # python/publicator-da-worker is no longer executable there and the baseline fails.
+      # ponytail: drop the patch once upstream keeps modes after reflink.
+      cargoMutants = pkgs.cargo-mutants.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./cargo-mutants-reflink-mode.patch ];
+        # Every CI job builds the dev shell: upstream's suite would add minutes to each.
+        doCheck = false;
+      });
       browsers = pkgs.playwright-driver.browsers;
       # Keep the worker and static skill independent of the source-tree store path.
       runtimeAssets = pkgs.runCommand "publicator-runtime-assets" { } ''
@@ -189,6 +197,8 @@
           # Unattended native-window replay of the acceptance stories on a private Xvfb display
           # (fake services only); scripts/native-ui-smoke.sh stays the supervised human tool.
           (devTool "native-acceptance" ''exec python3 scripts/native-ui-replay.py "$@"'')
+          # Mutation testing of the Rust changed since master (docs/README.md).
+          (devTool "mutate" ''BASE=master exec bash scripts/mutate.sh "$@"'')
           # The checkout's worker steps match the static skill.
           (devTool "check-steps" ''
             exec python/publicator-da-worker --check-steps \
@@ -203,7 +213,7 @@
           '')
           devPython pkgs.git pkgs.imagemagick pkgs.playwright-driver.browsers
           pkgs.ollama pkgs.llmfit pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy
-          pkgs.rust-code-analysis jscpd
+          pkgs.rust-code-analysis jscpd cargoMutants
           pkgs.pkg-config pkgs.openssl pkgs.pcre2 pkgs.jq pkgs.curl pkgs.xvfb pkgs.xvfb-run pkgs.x11vnc
           pkgs.novnc pkgs.python312Packages.websockify pkgs.xdotool pkgs.xwininfo
           pkgs.xprop pkgs.xdpyinfo pkgs.wmctrl pkgs.openbox pkgs.nodejs pkgs.playwright-test

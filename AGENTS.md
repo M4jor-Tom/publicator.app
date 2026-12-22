@@ -8,21 +8,34 @@ Publicator is a local Rust application for reviewing, scheduling and publishing 
 
 Rust owns configuration, validation, publication state, scheduling, metadata providers, publishing intent/recovery, CLI and the native Iced UI. Python is retained only for the Playwright browser worker and explicit DOM prober. The static `.claude/skills/publish-deviantart/SKILL.md` is the browser step/recovery contract, not a Claude CLI dependency.
 
+<!-- bootstrap:begin (managed block: rerun /bootstrap to update) -->
 ## Commands
 
 Use the Nix environment; no pip/venv. Python test discovery is limited to `tests/python`.
 
 ```sh
 nix run .#ui -- --data-dir DIR
+nix develop -c quality            # the gate; `quality lint`: its format check and Clippy only
+nix develop -c native-acceptance  # Xvfb replay of the UI stories
+nix develop -c mutate             # mutation testing of the Rust changed since master
 nix develop -c cargo fmt --check
 nix develop -c cargo test --all-targets --features desktop
 nix develop -c env PYTHONPATH=python pytest tests/python -q
 nix develop -c check-steps
-nix develop -c quality
 nix flake check
 ```
 
-User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, and `pre-push` starts `quality` on the pushed commit in the background without holding the push (verdict in `.git/quality-gate/`); `native-acceptance` runs in CI only. Report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
+CI runs `quality`, `native-acceptance` and `nix flake check -L`, plus `mutate` on pull requests;
+[docs/README.md](docs/README.md) describes each gate.
+<!-- bootstrap:end -->
+
+User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): besides those above, `pw-daemon` and `ui-sandbox`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, and `pre-push` starts `quality` on the pushed commit in the background without holding the push (verdict in `.git/quality-gate/`); `native-acceptance` runs in CI only. Report hook and gate results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
+
+## Agent harnesses
+
+- `.harnesses/` holds the agents, skills and hooks every harness shares; `.claude/` and `.pi/` wire them into Claude Code and pi. `CLAUDE.md` is a symlink to this file.
+- After each write, `.harnesses/hooks/format.sh FILE` runs rustfmt on a Rust file. At the end of a turn that changed Rust or Cargo files, `.harnesses/hooks/stop-check.sh` runs `quality lint` once per state of those files and hands a failure back once. Call them yourself if your harness has no such hooks.
+- Before merging a change to publishing or the store, follow `.harnesses/agents/publishing-reviewer.md`.
 
 ## Code and data
 

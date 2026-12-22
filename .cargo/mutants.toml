@@ -1,0 +1,7 @@
+# cargo-mutants (`nix develop -c mutate`). The desktop UI is behind a feature: without it, its
+# mutants would build and pass untested.
+features = ["desktop"]
+# Cargo.toml's `mutants` profile: no debug info, so each mutant links faster.
+profile = "mutants"
+# Copy only what git sees: not build output, nor a local DeviantArt session profile.
+gitignore = true

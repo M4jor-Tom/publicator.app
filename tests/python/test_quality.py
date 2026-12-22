@@ -256,31 +256,41 @@ class GitHookTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
-    def run_quality(self, spies, timeout=60):
-        """Runs quality.sh in the fixture repo with each `spies` tool (name: sh body) first on PATH."""
+    def run_quality(self, spies, *args, timeout=60):
+        """Runs quality.sh ARGS in the fixture repo with each `spies` tool (name: sh body) first on PATH.
+
+        cargo, bash and node are passing spies unless `spies` says otherwise; pytest stays real."""
         real_bash = shutil.which("bash")
         bin_dir = Path(self.env["PATH"].split(os.pathsep)[0])
-        for name, body in spies.items():
+        for name, body in {**dict.fromkeys(("cargo", "bash", "node"), "exit 0"), **spies}.items():
             (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
             (bin_dir / name).chmod(0o755)
-        return subprocess.run([real_bash, str(ROOT / "scripts/quality.sh")], cwd=self.repo,
+        return subprocess.run([real_bash, str(ROOT / "scripts/quality.sh"), *args], cwd=self.repo,
                               env=self.env, text=True, capture_output=True, timeout=timeout)
 
     def test_quality_runner_clears_git_context_before_running_tools(self):
         self.env.update(GIT_DIR=str(self.repo / ".git"), GIT_WORK_TREE=str(self.repo),
                         GIT_INDEX_FILE=str(self.repo / ".git/index"))
         no_git = 'test -z "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}"'
-        result = self.run_quality(dict.fromkeys(("pytest", "cargo", "bash"), no_git))
+        result = self.run_quality(dict.fromkeys(("pytest", "cargo", "bash", "node"), no_git))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_quality_runner_tests_headless_in_a_separate_target_dir(self):
         self.env.pop("CARGO_TARGET_DIR", None)
-        result = self.run_quality({"pytest": "exit 0", "bash": "exit 0",
+        result = self.run_quality({"pytest": "exit 0",
                                    "cargo": 'printf "%s|%s\\n" "${CARGO_TARGET_DIR:-}" "$*" >> "$CALLS"'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tests = [line for line in self.calls.read_text().splitlines() if "|test " in line]
         self.assertEqual(tests, ["|test --locked --all-targets --features desktop",
                                  "target/headless|test --locked --all-targets --no-default-features"])
+
+    def test_quality_lint_runs_only_the_format_check_and_clippy(self):
+        record = 'echo "${0##*/} $*" >> "$CALLS"'
+        result = self.run_quality(dict.fromkeys(("pytest", "cargo", "bash", "node"), record), "lint")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls_made(), [
+            "cargo fmt --all --check",
+            "cargo clippy --locked --all-targets --features desktop -- -D warnings"])
 
     def test_quality_runner_fails_when_a_python_test_fails(self):
         # Real pytest over a disposable tests/python; every other tool is a passing spy.
@@ -289,7 +299,7 @@ class GitHookTests(unittest.TestCase):
         for body, fails in (("assert True", False), ("assert False", True)):
             with self.subTest(body=body):
                 (tests / "test_fixture.py").write_text(f"def test_fixture():\n    {body}\n")
-                result = self.run_quality({"cargo": "exit 0", "bash": "exit 0"}, timeout=120)
+                result = self.run_quality({}, timeout=120)
                 self.assertEqual(result.returncode != 0, fails, result.stdout + result.stderr)
                 self.assertIn("1 failed" if fails else "1 passed", result.stdout)
 

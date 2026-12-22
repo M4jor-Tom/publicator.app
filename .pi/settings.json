@@ -8,7 +8,8 @@
       "reviewer-code": {"tools": ["read", "grep", "find", "bash", "write"]},
       "reviewer-security": {"tools": ["read", "grep", "find", "bash", "write"]},
       "reviewer-ui": {"tools": ["read", "grep", "find", "bash", "write"]},
-      "reviewer-ux": {"tools": ["read", "grep", "find", "bash", "write"]}
+      "reviewer-ux": {"tools": ["read", "grep", "find", "bash", "write"]},
+      "publishing-reviewer": {"tools": ["read", "grep", "find", "bash"]}
     }
   }
 }
