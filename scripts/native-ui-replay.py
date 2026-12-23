@@ -865,7 +865,10 @@ def launch_and_close_every_scenario(ctx):
         app = ctx.launch(scenario, fixture=scenario)
         before = app.digest()
         navigate(app, "Calendar")
-        app.look(lambda img: len(img.boxes(DAY, board(img), 40, 40)) >= 7, "Calendar month grid")
+        # A week of day cells: the empty ones and today's outlined one, which the calendar
+        # fixture's cards for today fill once the board has scrolled to today's week.
+        app.look(lambda img: len(img.boxes(DAY, board(img), 40, 40)
+                                 + img.boxes(TODAY, board(img), 40, 40)) >= 7, "Calendar month grid")
         check(app.digest() == before, f"{scenario}: rendering changed publications.json")
         close_and_wait(app)
 
