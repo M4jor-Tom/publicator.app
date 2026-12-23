@@ -1124,9 +1124,7 @@ def publish_platform_selection_is_not_submission(ctx):
         app.key("Tab")
         def outlined(img):
             thumb = thumbs(img, palette).get(name)
-            edge = focus_edge(img)
-            return (thumb and edge and edge[0] <= thumb[0] and edge[0] + edge[2] >= thumb[0] + thumb[2]
-                    and 0 < thumb[1] - edge[1] < 30)
+            return thumb and framed(focus_edge(img), thumb, 30)
         app.look(outlined, f"Tab focus on {name}")
     app.key("Tab")
     img = app.look(lambda img: img.boxes(ACCENT, publish_area(img), 90, 1) and img,
@@ -1753,6 +1751,14 @@ def focus_edge(img):
     return min(edges, key=lambda edge: edge[1]) if edges else None
 
 
+def framed(edge, box, above=40):
+    """Whether the focus outline's top `edge` frames `box` from at most `above` px over it. At a
+    fractional scroll offset the stroke's end pixels are blends, so its exact-colour edge can
+    stop a pixel or two short of the box's sides (as in moved())."""
+    return bool(edge and edge[0] <= box[0] + 2 and edge[0] + edge[2] >= box[0] + box[2] - 2
+                and 0 < box[1] - edge[1] < above)
+
+
 def viewer_open(img):
     """The full-window viewer's black backdrop."""
     return any(box[2] >= 400 for box in img.boxes((0, 0, 0), None, 400, 300))
@@ -2069,8 +2075,7 @@ def calendar_panel_url_viewer_and_keyboard(ctx):
     app.key("Tab")
     img = app.look(lambda img: focus_edge(img) and img, "Tab to outline a card")
     edge, first = focus_edge(img), thumbs(img, palette)[BOARD[0]]
-    check(edge[0] <= first[0] and edge[0] + edge[2] >= first[0] + first[2] and edge[1] < first[1],
-          f"Tab outlined {edge}, not the first card in board order {first}")
+    check(framed(edge, first), f"Tab outlined {edge}, not the first card in board order {first}")
     img.save(ctx.root / "focused.png")
     app.key("Return")
     img, side, _ = app.look(lambda img: preview_in_panel(img, palette, BOARD[0]),
@@ -2259,7 +2264,7 @@ def outlined(img, palette, name):
     top, bottom = list_view(img)[0][1::2]
     if not box or not (box[1] + box[3] < top or top + 2 < box[1] and box[1] + box[3] < bottom - 2):
         return None
-    return bool(edge and edge[0] <= box[0] and edge[0] + edge[2] >= box[0] + box[2] and 0 < box[1] - edge[1] < 40)
+    return framed(edge, box)
 
 
 @story
@@ -2357,8 +2362,7 @@ def calendar_unscheduled_strip_and_keyboard(ctx):
     app.key("Tab")
     img = app.look(lambda img: focus_edge(img) and img, "Tab to outline a card")
     edge, first = focus_edge(img), thumbs(img, palette)[STRIP[0]]
-    check(edge[0] <= first[0] and edge[0] + edge[2] >= first[0] + first[2] and edge[1] < first[1],
-          f"Tab outlined {edge}, not the first strip card {first}")
+    check(framed(edge, first), f"Tab outlined {edge}, not the first strip card {first}")
     img.save(ctx.root / "strip-focused.png")
     app.key("Return")
     app.look(lambda img: preview_in_panel(img, palette, STRIP[0]), "Enter to open the strip card's panel")
@@ -2516,9 +2520,9 @@ def drag_from_thumb(app, thumb, end, color, onto=True, release=True):
     return img
 
 
-def drag_fixture(ctx):
+def drag_fixture(ctx, size=(1440, 1500)):
     """The `calendar-drag` scenario on the Calendar; its palette and its colours by name."""
-    app = ctx.launch("calendar-drag", size=(1440, 1500))
+    app = ctx.launch("calendar-drag", size=size)
     palette = Palette.files(app.fixture.glob("art/drag-*.png"))
     navigate(app, "Calendar")
     return app, palette, {name: rgb for rgb, name in palette.name.items()}
@@ -2998,7 +3002,10 @@ def calendar_drag_scrolls_at_the_edge(ctx):
     is locked on that slot and shows the moved outline, and the list stays scrolled. Queue-4
     held at the edge and cancelled with Escape writes nothing and leaves the list where it
     scrolled to."""
-    app, palette, colors = drag_fixture(ctx)
+    # The board ends a month after the later of queue-4's month and today's (calendar.feature):
+    # when queue-4 falls late in a month, a taller list shows nearly all of it from the start
+    # and leaves no week below to scroll in.
+    app, palette, colors = drag_fixture(ctx, size=(1440, 1100))
     q1, q4 = DRAG["queue-1"], DRAG["queue-4"]
     before = by_name(app)
     img = into_view(app, palette, [q1, q4], "the queue's first and last cards")
