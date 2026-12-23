@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs quality and native-acceptance on COMMIT in a private worktree, so later edits in the checkout
-# cannot leak into the verdict, and records it as quality-gate/COMMIT: running, ok, failed N or
-# cancelled. Started by post-commit as its own process group; one gate runs at a time.
+# Runs quality on COMMIT in a private worktree, so later edits in the checkout cannot leak into the
+# verdict, and records it as quality-gate/COMMIT: running, ok, failed N or cancelled. Started by
+# pre-push as its own process group; one gate runs at a time. native-acceptance runs in CI only.
 set -uo pipefail
 # Hooks inherit Git paths for the main checkout; they would redirect the worktree's Git commands.
 # shellcheck disable=SC2046 # one variable name per line
@@ -19,8 +19,8 @@ echo running > "$result"
 trap 'echo cancelled > "$result"; exit 143' TERM INT HUP
 find "$dir" -maxdepth 1 -type f -mtime +30 ! -name lock ! -name latest ! -name pid -delete
 
-# Every gate builds from scratch and drops its worktree on exit: its target/ grows to ~60 GB, and
-# pre-push only reads the verdict file. A worktree left by a killed gate goes first.
+# Every gate builds from scratch and drops its worktree on exit: its target/ grows to tens of GB, and
+# only the verdict file outlives the gate. A worktree left by a killed gate goes first.
 wt="$dir/worktree"
 drop_worktree() { cd "$dir" && rm -rf "$wt" && git worktree prune; }
 trap drop_worktree EXIT
@@ -29,10 +29,7 @@ git worktree add -q --detach "$wt" "$sha" || { echo "failed worktree" > "$result
 cd "$wt" || exit 1
 
 status=0
-for app in quality native-acceptance; do
-    printf '\n=== nix develop -c %s ===\n' "$app"
-    nix develop -c "$app" || { code=$?; echo "quality-gate: $app failed ($code)"; ((status)) || status=$code; }
-done
+nix develop -c quality || { status=$?; echo "quality-gate: quality failed ($status)"; }
 drop_worktree  # before the verdict, so a finished gate has already freed the disk
 if ((status)); then echo "failed $status" > "$result"; else echo ok > "$result"; fi
 exit "$status"

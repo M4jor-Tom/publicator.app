@@ -194,7 +194,7 @@ class GitHookTests(unittest.TestCase):
     def test_gate_checks_the_commit_not_later_edits_and_records_the_verdict(self):
         (self.repo / "file").write_text("uncommitted\n")
         worktree = self.gates / "worktree"
-        every = [f"{worktree}|committed||develop -c quality", f"{worktree}|committed||develop -c native-acceptance"]
+        every = [f"{worktree}|committed||develop -c quality"]
         self.assertEqual(self.gate(self.head).returncode, 0)
         self.assertEqual(self.verdict(self.head), "ok")
         self.assertEqual(self.calls_made(), every)
@@ -202,8 +202,8 @@ class GitHookTests(unittest.TestCase):
         self.env["RESULT"] = "7"
         self.assertEqual(self.gate(self.head).returncode, 7)
         self.assertEqual(self.verdict(self.head), "failed 7")
-        self.assertEqual(self.calls_made(), every, "a failure skipped a later check")
-        self.assertIn("native-acceptance failed (7)", (self.gates / f"{self.head}.log").read_text())
+        self.assertEqual(self.calls_made(), every)
+        self.assertIn("quality failed (7)", (self.gates / f"{self.head}.log").read_text())
         self.assert_worktree_dropped()
 
     def assert_worktree_dropped(self):
@@ -215,55 +215,41 @@ class GitHookTests(unittest.TestCase):
         self.assertIsNone(self.verdict(self.head))
         self.assertEqual(self.calls_made(), [])
 
-    def test_post_commit_gates_in_background_and_cancels_the_earlier_commit(self):
+    def test_pre_push_gates_in_background_and_cancels_the_earlier_commit(self):
         self.slow.touch()
-        result = self.run_hook("post-commit")
+        result = self.push()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"{self.head}.log", result.stderr)
         self.wait_for(self.head, "running")
         second = self.commit("second")
-        self.assertEqual(self.run_hook("post-commit").returncode, 0)
+        self.assertEqual(self.push(second).returncode, 0)
         self.wait_for(self.head, "cancelled")
         self.slow.unlink()
         self.wait_for(second, "ok")
-        self.assertEqual([call.split("|")[1] for call in self.calls_made()], ["second", "second"])
+        self.assertEqual([call.split("|")[1] for call in self.calls_made()], ["second"])
         self.assert_worktree_dropped()
-
-    def test_pre_push_needs_a_passing_gate_for_every_pushed_commit(self):
-        self.gates.mkdir()
-        for verdict, message in ((None, "post-commit " + self.head), ("running", "still running"),
-                                 ("failed 7", "failed 7"), ("cancelled", "cancelled")):
-            with self.subTest(verdict=verdict):
-                if verdict:
-                    (self.gates / self.head).write_text(verdict + "\n")
-                result = self.push()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
-        (self.gates / self.head).write_text("ok\n")
-        self.assertEqual(self.push().returncode, 0)
-        self.assertNotEqual(self.push("1" * 40).returncode, 0, "an unknown object was pushed")
-        self.assertEqual(self.calls_made(), [], "pre-push ran a check itself")
+        self.assertNotIn("checking", self.push(second).stderr, "a passed commit was gated again")
 
     def test_factory_branches_skip_the_hooks_because_factory_checks_gate_them(self):
         self.git("checkout", "-q", "-b", "factory/001-job")
-        for hook in ("pre-commit", "post-commit"):
-            self.assertEqual(self.run_hook(hook).returncode, 0, hook)
+        self.assertEqual(self.run_hook("pre-commit").returncode, 0)
         ref = "refs/heads/factory/001-job"
         result = self.run_hook("pre-push", stdin=f"{ref} {self.head} {ref} {'0' * 40}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.gates.exists(), "post-commit started a gate")
+        self.assertFalse(self.gates.exists(), "pre-push started a gate")
         self.assertEqual(self.calls_made(), [])
-        self.assertNotEqual(self.push().returncode, 0, "a non-factory push skipped its gate")
 
-    def test_deletion_only_push_needs_no_checks(self):
-        self.assertEqual(self.push("0" * 40).returncode, 0)
-        self.assertFalse(self.calls.exists())
+    def test_pushing_no_commit_starts_no_gate(self):
+        for oid in ("0" * 40, "1" * 40):
+            with self.subTest(oid=oid):
+                self.assertEqual(self.push(oid).returncode, 0)
+        self.assertFalse(self.gates.exists())
 
     def test_fixture_git_does_not_modify_an_inherited_repository(self):
         # Only the disposable outer repo can be touched even before the fix.
         with patch.dict(os.environ, GIT_DIR=str(self.repo / ".git"),
                         GIT_WORK_TREE=str(self.repo), GIT_INDEX_FILE=str(self.repo / ".git/index")):
-            nested = GitHookTests("test_deletion_only_push_needs_no_checks")
+            nested = GitHookTests("test_pushing_no_commit_starts_no_gate")
             result = unittest.TestResult()
             nested.run(result)
         self.assertEqual(result.errors + result.failures, [])

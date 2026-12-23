@@ -22,7 +22,7 @@ nix develop -c quality
 nix flake check
 ```
 
-User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, `post-commit` gates the commit with `quality` and `native-acceptance` in the background (`.git/quality-gate/`), and `pre-push` only accepts commits whose gate passed; report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
+User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): `quality` (the full gate), `native-acceptance` (Xvfb replay of the UI stories against `examples/ui_acceptance.rs` fakes), `check-steps` (worker steps vs. the static skill), `pw-daemon` and `ui-sandbox`. CI runs `quality`, `native-acceptance` and `nix flake check -L`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, and `pre-push` starts `quality` on the pushed commit in the background without holding the push (verdict in `.git/quality-gate/`); `native-acceptance` runs in CI only. Report their results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
 
 ## Code and data
 
@@ -58,7 +58,7 @@ Each job works in its own git worktree, a full checkout of the repo at
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 A fresh worktree needs no setup: Nix provides every dependency, and the first
 build in it is cold. The `.githooks` skip `factory/*` branches, because the gate
-runs the same checks; push them without waiting for a quality-gate verdict.
+runs the same checks.
 Job commits and PR titles are Conventional Commits, `<type>[(scope)][!]: <description>`
 (`feat`, `fix`, `refactor`, `test`, `docs`, …); the squash merge keeps the PR title.
 
