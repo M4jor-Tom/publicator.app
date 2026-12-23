@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# Pushes only commits whose background gate (post-commit → quality-gate) passed. CI reruns every check.
+# Starts quality-gate on the pushed commit in the background, cancelling an earlier gate, and lets
+# the push go: CI reruns every check. The verdict lands in .git/quality-gate/COMMIT.
 set -euo pipefail
-dir=$(git rev-parse --path-format=absolute --git-common-dir)/quality-gate
-status=0
+sha=
 while read -r _local_ref local_oid remote_ref _remote_oid; do
-    [[ "$local_oid" =~ ^0+$ ]] && continue
     # Software-factory branches are gated by factory/checks.sh before review and before merge.
-    [[ "$remote_ref" == refs/heads/factory/* ]] && continue
-    if ! sha=$(git rev-parse --verify --quiet "$local_oid^{commit}"); then
-        echo "pre-push: $local_oid is not a commit; nothing can gate it." >&2
-        status=1
-        continue
-    fi
-    result=$(cat "$dir/$sha" 2>/dev/null) || result=missing
-    case "$result" in
-        ok) continue ;;
-        missing) echo "pre-push: ${sha:0:12} was never gated; run .githooks/post-commit $sha" >&2 ;;
-        running) echo "pre-push: the gate for ${sha:0:12} is still running; log: $dir/$sha.log" >&2 ;;
-        *) echo "pre-push: the gate for ${sha:0:12} ended '$result'; log: $dir/$sha.log" >&2 ;;
-    esac
-    status=1
+    [[ "$local_oid" =~ ^0+$ || "$remote_ref" == refs/heads/factory/* ]] && continue
+    # ponytail: one gate per push (the last ref's commit); gates run one at a time anyway.
+    sha=$(git rev-parse --verify --quiet "$local_oid^{commit}") || continue
 done
-exit "$status"
+[[ -n "$sha" ]] || exit 0
+dir=$(git rev-parse --path-format=absolute --git-common-dir)/quality-gate
+# Pushing the same commit again (another remote, a retry) keeps its gate.
+case $(cat "$dir/$sha" 2>/dev/null) in ok | running) exit 0 ;; esac
+mkdir -p "$dir"
+# A waiting gate checks this after taking the lock, so writing it first closes the race with the kill.
+echo "$sha" > "$dir/latest"
+pid=$(cat "$dir/pid" 2>/dev/null) || pid=
+if [[ -n "$pid" && "$(ps -o args= -p "$pid" 2>/dev/null)" == *quality-gate* ]]; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+fi
+setsid -f "${BASH_SOURCE[0]%/*}/quality-gate" "$sha" </dev/null >/dev/null 2>&1
+echo "quality-gate: checking ${sha:0:12} in the background; log: $dir/$sha.log" >&2

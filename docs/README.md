@@ -38,9 +38,9 @@ and complexity/duplication analysis. It runs every check even if an earlier chec
 Rust files under `src/`, `tests/`, and `examples/` are scanned, including inline tests;
 build output and external publication data are outside these roots.
 
-Pre-push and CI run three gates: `nix develop -c quality`, `nix develop -c native-acceptance`
-(see [testing](testing.md)) and `nix flake check -L`. The hook runs all three even after a
-failure and fails with the first failing status; CI runs each as its own job.
+CI runs three gates, each as its own job: `nix develop -c quality`, `nix develop -c
+native-acceptance` (see [testing](testing.md)) and `nix flake check -L`. Locally, the hooks below
+run `nix flake check -L` and `quality`; `native-acceptance` runs in CI only.
 
 `nix flake check -L` builds the CLI and desktop packages and runs
 `checks.x86_64-linux.package-smoke`. From an unrelated temporary directory with an empty
@@ -66,18 +66,15 @@ git config --local core.hooksPath .githooks
 ```
 
 - `pre-commit` runs `nix flake check -L` on the checkout.
-- `post-commit` starts `.githooks/quality-gate` in the background: `quality` and
-  `native-acceptance` on the new commit, in a private worktree
+- `pre-push` starts `.githooks/quality-gate` in the background and lets the push
+  go: `quality` on the pushed commit, in a private worktree
   (`.git/quality-gate/worktree`), so later edits cannot disguise failures in the
-  commit. The gate deletes that worktree when it ends (its `target/` reaches
-  ~60 GB), so every gate builds from scratch. A new commit cancels the previous commit's gate. The verdict
-  (`running`, `ok`, `failed N`, `cancelled`) and log are
+  commit. The gate deletes that worktree when it ends (its `target/` reaches tens
+  of GB), so every gate builds from scratch. A new push cancels the previous gate;
+  pushing a commit whose gate passed or is running keeps it. Nothing waits on the
+  verdict (`running`, `ok`, `failed N`, `cancelled`); it and the log are
   `.git/quality-gate/<sha>[.log]`.
-- `pre-push` runs no checks: it accepts only commits whose gate passed, so the
-  remote connection never waits on them. Deletion-only pushes pass; tags are
-  checked through the commit they point at. To gate a commit made without the
-  hook (a fast-forward merge, for example), run `.githooks/post-commit [COMMIT]`.
-- All three skip `factory/*` branches: the software factory gates them with
+- Both skip `factory/*` branches: the software factory gates them with
   `factory/checks.sh`, which runs the same checks (see AGENTS.md).
 
 Hook setup is repository-local, never global. CI does not depend on hook setup

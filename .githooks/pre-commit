@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cheap whole-flake check before each commit; post-commit gates the commit with the slow checks.
+# Cheap whole-flake check before each commit; pre-push starts the slow checks.
 set -euo pipefail
 # Software-factory jobs are gated by factory/checks.sh (the same checks) instead.
 [[ "$(git symbolic-ref -q --short HEAD)" == factory/* ]] && exit 0
