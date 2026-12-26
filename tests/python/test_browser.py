@@ -230,7 +230,7 @@ def test_steps_parser_detects_skill_drift(tmp_path):
 DEVIATION = "https://www.deviantart.com/artist/art/Title-1"
 
 
-def upload_reply(body={"status": "success", "deviationId": 1}):
+def upload_reply(body={"deviation": {"deviationId": 1}}):
     return reply(url=browser.UPLOAD_URL, body=body)
 
 

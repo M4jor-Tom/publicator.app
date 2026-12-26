@@ -10,10 +10,11 @@ log = logging.getLogger(__name__)
 # deviation/update reply to that click. No reply, or one without status "success", reports unknown.
 COMMIT_EVIDENCE_MS = 30000
 COMMIT_URL = "https://www.deviantart.com/_napi/shared_api/deviation/update"
-# The upload reply carries DeviantArt's refusal (e.g. "Unacceptable content", seen live 2026-12-02);
-# without reading it, a refused upload only shows up as the form never appearing.
+# The upload's final POST (after its claim and the PUT of the bytes): its reply carries the new draft
+# as "deviation" (seen live 2026-12-26) or DeviantArt's refusal (e.g. "Unacceptable content", shape
+# last seen 2026-12-02); without reading it, a refused upload only shows up as the form never appearing.
 UPLOAD_REPLY_MS = 120000
-UPLOAD_URL = "https://www.deviantart.com/_puppy/dashared/deviation/submit/upload/deviation"
+UPLOAD_URL = "https://www.deviantart.com/_puppy/dashared/deviation/submit/upload/commit/deviation"
 
 
 def validate_profiles(data_root: Path, source: Path, work: Path) -> tuple[Path, Path]:
@@ -203,7 +204,7 @@ def _submit_entry(page, job, before_commit):
         page.get_by_text("Upload Your Art", exact=True).click()
     with page.expect_response(_post_to(UPLOAD_URL), timeout=UPLOAD_REPLY_MS) as upload:
         fc.value.set_files(job["image_path"])
-    if (body := upload.value.json()).get("status") != "success":
+    if not (body := upload.value.json()).get("deviation"):
         raise RuntimeError(f"DeviantArt refused the upload: {body.get('errorDescription') or body}")
     page.locator('input[name="title"]').fill(job["title"])
     page.locator('[contenteditable="true"]').first.fill(job["description"])

@@ -25,7 +25,7 @@ def serve_offline(route):
     if url.hostname != "www.deviantart.com":
         route.abort()
     elif url.path == urlsplit(browser.UPLOAD_URL).path:
-        route.fulfill(json={"status": "success", "deviationId": 1})
+        route.fulfill(json={"deviation": {"deviationId": 1}})
     elif url.path == urlsplit(browser.COMMIT_URL).path:
         refused = route.request.post_data_json["outcome"] == "refused"
         route.fulfill(json={"status": "error"} if refused else {"status": "success", "url": DEVIATION})
