@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: quality-${{ github.ref }}
+  # Each master push covers its own range; branch checks cover the whole branch.
+  group: quality-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -18,6 +19,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0" # keep all three feature builds within runner disk limits
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -30,8 +32,13 @@ jobs:
             ~/.cargo/git
             target
           key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'flake.nix') }}
-      - name: Check entire Rust codebase
+      - name: Run lint, metrics, Rust, Python and agent hook tests
         run: nix develop -c quality
+      - name: Test the packaged GPU feature set and Rust doctests
+        if: ${{ !cancelled() }}
+        env:
+          WGPU_BACKEND: vulkan
+        run: nix develop -c cargo test --locked --all-features
   native-acceptance:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -66,16 +73,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
-      - name: Build packages and smoke-test the installed closures
+      - name: Run the pre-commit package builds and smoke tests
         run: nix flake check -L
   mutate:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 0 # the merge-base with master
+          fetch-depth: 0 # include the previous tip and the branch merge base
           persist-credentials: false
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -84,5 +90,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: mutate-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-      - name: Mutate the Rust changed since master
+      - name: Mutate changed Rust
+        env:
+          MUTATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
         run: nix develop -c mutate

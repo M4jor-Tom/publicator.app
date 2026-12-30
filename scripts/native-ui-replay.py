@@ -2011,10 +2011,14 @@ def calendar_board_layout_and_badges(ctx):
     def compact_board(img):
         if not (below_board(img) and preview_in_panel(img, palette, BOARD[1])):
             return None
-        cells = img.boxes(DAY, board(img), 65, 12) + img.boxes(TODAY, board(img), 65, 12)
-        thumbnails = thumbs(img, palette).values()
-        return (len({x for x, _, _, _ in cells}) >= 7
-                and any(w >= 64 and h >= 38 for _, _, w, h in thumbnails) and img)
+        # Only today's column has cards. At a month boundary some of its six neighbours
+        # are blank (PAGE); probe inside the row so they don't join the gutter below it.
+        for _, y, w, h in thumbs(img, palette).values():
+            if w >= 64 and h >= 38:
+                mid = y + h // 2
+                band = (0, mid - 6, img.w, mid + 6)
+                if sum(len(img.boxes(color, band, 65, 12)) for color in (DAY, PAGE)) == 6:
+                    return img
 
     img = app.look(compact_board, "a readable seven-day board and card above the open 600 px panel")
     img.save(ctx.root / "stacked-panel-600x650.png")

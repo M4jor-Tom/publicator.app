@@ -65,5 +65,5 @@ For the publishing step check without Nix wrappers, run `nix develop -c check-st
 - Abrupt process death (SIGKILL, power loss) mid-write beyond the injected pre/post-rename and
   fsync failures; real filesystem durability.
 - Real provider services (OpenRouter, Ollama model installs): tests use loopback fixtures only.
-- The packaged desktop UI beyond `publicator-ui --help` and the URL-opener smoke; the `gpu`
-  feature.
+- The packaged desktop UI beyond `publicator-ui --help` and the URL-opener smoke. CI runs
+  Rust tests with `gpu` enabled, but the native replay does not test hardware acceleration.

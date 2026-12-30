@@ -25,11 +25,11 @@ nix develop -c check-steps
 nix flake check
 ```
 
-CI runs `quality`, `native-acceptance` and `nix flake check -L`, plus `mutate` on pull requests;
-[docs/README.md](docs/README.md) describes each gate.
+CI runs `quality`, all-feature Rust tests, `native-acceptance`, `nix flake check -L` and
+`mutate` on pushes and pull requests; [docs/README.md](docs/README.md) describes each gate.
 <!-- bootstrap:end -->
 
-User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): besides those above, `pw-daemon` and `ui-sandbox`. Locally, `.githooks/pre-commit` runs `nix flake check -L`, and `pre-push` starts `quality` on the pushed commit in the background without holding the push (verdict in `.git/quality-gate/`); `native-acceptance` runs in CI only. Report hook and gate results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
+User apps (`nix run .#NAME`): `ui`, `login`, and the CLI subcommands `da-publish`, `generate-meta`, `vision-models`, `validate`, `echo-first` and `prompt-audit`. Developer tools are dev-shell commands only (`nix develop -c NAME`): besides those above, `pw-daemon` and `ui-sandbox`. Locally, `.githooks/pre-commit` runs `nix flake check -L`. There is no push hook. Push a branch first and wait for CI before updating `master` without bypassing required checks. Report hook and CI results, and rerun a failure in isolation before blaming the change. `login` opens real Firefox for human sign-in; `pw-daemon` is the explicit Python Playwright DOM prober. The GUI is Iced, not an HTTP server. Pick reviews artwork; Calendar schedules it, edits plans and selections in the card panel, and publishes explicitly from its toolbar. Do not run the real login/publisher for tests.
 
 ## Agent harnesses
 
@@ -70,8 +70,8 @@ Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 A fresh worktree needs no setup: Nix provides every dependency, and the first
-build in it is cold. The `.githooks` skip `factory/*` branches, because the gate
-runs the same checks.
+build in it is cold. The pre-commit hook skips `factory/*` branches because the gate
+runs the same package check.
 Job commits and PR titles are Conventional Commits, `<type>[(scope)][!]: <description>`
 (`feat`, `fix`, `refactor`, `test`, `docs`, …); the squash merge keeps the PR title.
 

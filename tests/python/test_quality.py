@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -135,18 +134,16 @@ class GitHookTests(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if key not in local_vars}
         self.git("init", "-q", "-b", "main")
         self.head = self.commit("committed")
-        self.gates = self.repo / ".git/quality-gate"
         self.calls = root / "calls"
-        self.slow = root / "slow"
         bin_dir = root / "bin"
         bin_dir.mkdir()
         # Records where it ran, the checked-out file, any leaked Git index and its arguments.
         nix = bin_dir / "nix"
-        nix.write_text('#!/bin/sh\nwhile [ -e "$SLOW" ]; do sleep 0.1; done\n'
+        nix.write_text('#!/bin/sh\n'
                        'printf "%s|%s|%s|%s\\n" "$PWD" "$(cat file)" "${GIT_INDEX_FILE:-}" "$*" >> "$CALLS"\n'
                        'exit "${RESULT:-0}"\n')
         nix.chmod(0o755)
-        self.env.update(PATH=f"{bin_dir}:{self.env['PATH']}", CALLS=str(self.calls), SLOW=str(self.slow))
+        self.env.update(PATH=f"{bin_dir}:{self.env['PATH']}", CALLS=str(self.calls))
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True)
@@ -158,98 +155,64 @@ class GitHookTests(unittest.TestCase):
                  "-c", "user.email=quality@example.invalid", "commit", "-qm", content)
         return self.git("rev-parse", "HEAD").strip()
 
-    def run_hook(self, name, *args, stdin="", env=None):
-        return subprocess.run(["bash", str(HOOKS / name), *args], cwd=self.repo, env=env or self.env,
-                              input=stdin, text=True, capture_output=True, timeout=10)
-
-    def push(self, oid=None):
-        return self.run_hook("pre-push", stdin=f"refs/heads/main {oid or self.head} refs/heads/main {'0' * 40}\n")
-
-    def gate(self, sha, latest=None):
-        self.gates.mkdir(exist_ok=True)
-        (self.gates / "latest").write_text((latest or sha) + "\n")
-        return self.run_hook("quality-gate", sha)
-
-    def verdict(self, sha):
-        path = self.gates / sha
-        return path.read_text().strip() if path.exists() else None
-
-    def wait_for(self, sha, wanted, timeout=10):
-        deadline = time.monotonic() + timeout
-        while self.verdict(sha) != wanted and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual(self.verdict(sha), wanted)
+    def pre_commit(self, env=None):
+        return subprocess.run(["bash", str(HOOKS / "pre-commit")], cwd=self.repo, env=env or self.env,
+                              text=True, capture_output=True, timeout=10)
 
     def calls_made(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def test_pre_commit_flake_checks_the_checkout_without_hook_git_paths(self):
         env = dict(self.env, GIT_INDEX_FILE=str(self.repo / ".git/index"))
-        result = self.run_hook("pre-commit", env=env)
+        result = self.pre_commit(env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls_made(), [f"{self.repo}|committed||flake check -L"])
         self.env["RESULT"] = "7"
-        self.assertEqual(self.run_hook("pre-commit").returncode, 7)
+        self.assertEqual(self.pre_commit().returncode, 7)
 
-    def test_gate_checks_the_commit_not_later_edits_and_records_the_verdict(self):
-        (self.repo / "file").write_text("uncommitted\n")
-        worktree = self.gates / "worktree"
-        every = [f"{worktree}|committed||develop -c quality"]
-        self.assertEqual(self.gate(self.head).returncode, 0)
-        self.assertEqual(self.verdict(self.head), "ok")
-        self.assertEqual(self.calls_made(), every)
-        self.calls.unlink()
-        self.env["RESULT"] = "7"
-        self.assertEqual(self.gate(self.head).returncode, 7)
-        self.assertEqual(self.verdict(self.head), "failed 7")
-        self.assertEqual(self.calls_made(), every)
-        self.assertIn("quality failed (7)", (self.gates / f"{self.head}.log").read_text())
-        self.assert_worktree_dropped()
-
-    def assert_worktree_dropped(self):
-        self.assertFalse((self.gates / "worktree").exists(), "the gate kept its worktree")
-        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "the gate left a worktree entry")
-
-    def test_superseded_gate_checks_nothing(self):
-        self.assertEqual(self.gate(self.head, latest="f" * 40).returncode, 0)
-        self.assertIsNone(self.verdict(self.head))
-        self.assertEqual(self.calls_made(), [])
-
-    def test_pre_push_gates_in_background_and_cancels_the_earlier_commit(self):
-        self.slow.touch()
-        result = self.push()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{self.head}.log", result.stderr)
-        self.wait_for(self.head, "running")
-        second = self.commit("second")
-        self.assertEqual(self.push(second).returncode, 0)
-        self.wait_for(self.head, "cancelled")
-        self.slow.unlink()
-        self.wait_for(second, "ok")
-        self.assertEqual([call.split("|")[1] for call in self.calls_made()], ["second"])
-        self.assert_worktree_dropped()
-        self.assertNotIn("checking", self.push(second).stderr, "a passed commit was gated again")
-
-    def test_factory_branches_skip_the_hooks_because_factory_checks_gate_them(self):
+    def test_factory_branches_skip_pre_commit(self):
         self.git("checkout", "-q", "-b", "factory/001-job")
-        self.assertEqual(self.run_hook("pre-commit").returncode, 0)
-        ref = "refs/heads/factory/001-job"
-        result = self.run_hook("pre-push", stdin=f"{ref} {self.head} {ref} {'0' * 40}\n")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.gates.exists(), "pre-push started a gate")
+        self.assertEqual(self.pre_commit().returncode, 0)
         self.assertEqual(self.calls_made(), [])
 
-    def test_pushing_no_commit_starts_no_gate(self):
-        for oid in ("0" * 40, "1" * 40):
-            with self.subTest(oid=oid):
-                self.assertEqual(self.push(oid).returncode, 0)
-        self.assertFalse(self.gates.exists())
+    def test_push_starts_no_local_gate(self):
+        remote = self.repo.parent / "remote.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("-c", f"core.hooksPath={HOOKS}", "push", "-q", str(remote), "HEAD")
+        self.assertFalse((self.repo / ".git/quality-gate").exists())
+
+    def check_mutation_diff(self, branch, before):
+        cargo = self.calls.parent / "bin/cargo"
+        cargo.write_text('#!/bin/sh\necho "$*" >&2\nexit 7\n')
+        cargo.chmod(0o755)
+        result = subprocess.run(["bash", str(ROOT / "scripts/mutate.sh")], cwd=self.repo,
+                                env=dict(self.env, BASE="main", MUTATION_BASE=before,
+                                         GITHUB_EVENT_NAME="push", GITHUB_REF=f"refs/heads/{branch}"),
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("--in-diff reports/mutation/in.diff", result.stderr)
+        self.assertIn("+pub fn answer()", (self.repo / "reports/mutation/in.diff").read_text())
+
+    def commit_rust(self):
+        (self.repo / "lib.rs").write_text("pub fn answer() -> u32 { 42 }\n")
+        self.git("add", "lib.rs")
+        return self.commit("pushed")
+
+    def test_mutation_uses_before_sha_when_ci_already_has_the_pushed_tip(self):
+        self.commit_rust()
+        self.check_mutation_diff("main", self.head)
+
+    def test_followup_push_still_mutates_rust_from_cancelled_branch_run(self):
+        self.git("checkout", "-qb", "feature")
+        previous = self.commit_rust()
+        self.commit("docs only")
+        self.check_mutation_diff("feature", previous)
 
     def test_fixture_git_does_not_modify_an_inherited_repository(self):
         # Only the disposable outer repo can be touched even before the fix.
         with patch.dict(os.environ, GIT_DIR=str(self.repo / ".git"),
                         GIT_WORK_TREE=str(self.repo), GIT_INDEX_FILE=str(self.repo / ".git/index")):
-            nested = GitHookTests("test_pushing_no_commit_starts_no_gate")
+            nested = GitHookTests("test_pre_commit_flake_checks_the_checkout_without_hook_git_paths")
             result = unittest.TestResult()
             nested.run(result)
         self.assertEqual(result.errors + result.failures, [])

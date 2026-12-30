@@ -38,14 +38,17 @@ and complexity/duplication analysis. It runs every check even if an earlier chec
 Rust files under `src/`, `tests/`, and `examples/` are scanned, including inline tests;
 build output and external publication data are outside these roots.
 
-CI runs three gates, each as its own job: `nix develop -c quality`,
-`nix develop -c native-acceptance` (see [testing](testing.md)) and `nix flake check -L`.
-On pull requests it also runs `nix develop -c mutate`: cargo-mutants on the Rust changed
-since `master`, with the `desktop` feature (`.cargo/mutants.toml`). It fails under 80 % of
-mutants killed and prints each survivor as `survivor file:line`; `mutate full` mutates
-everything. Locally, the hooks below run `nix flake check -L` and `quality`, and the agents'
-end-of-turn hook runs `quality lint`, the format check and Clippy alone (see AGENTS.md);
-`native-acceptance` runs in CI only.
+GitHub Actions runs four jobs on pushes, pull requests and manual runs:
+
+- `quality`: `nix develop -c quality` (including agent hook tests), plus
+  `nix develop -c cargo test --locked --all-features` for the packaged GPU feature set and doctests.
+- `native-acceptance`: `nix develop -c native-acceptance` (see [testing](testing.md)).
+- `packages`: `nix flake check -L`, the same check as the local pre-commit hook.
+- `mutate`: `nix develop -c mutate` tests changed Rust with the `desktop` feature
+  (`.cargo/mutants.toml`). Branch and local runs compare against the merge base with `master`,
+  pull requests against their base, pushes to `master` against the previous tip, and manual
+  runs on `master` against the parent. The gate fails below 80 % killed and prints each survivor as
+  `survivor file:line`. `mutate full` mutates everything.
 
 `nix flake check -L` builds the CLI and desktop packages and runs
 `checks.x86_64-linux.package-smoke`. From an unrelated temporary directory with an empty
@@ -70,20 +73,12 @@ git config --get core.hooksPath
 git config --local core.hooksPath .githooks
 ```
 
-- `pre-commit` runs `nix flake check -L` on the checkout.
-- `pre-push` starts `.githooks/quality-gate` in the background and lets the push
-  go: `quality` on the pushed commit, in a private worktree
-  (`.git/quality-gate/worktree`), so later edits cannot disguise failures in the
-  commit. The gate deletes that worktree when it ends (its `target/` reaches tens
-  of GB), so every gate builds from scratch. A new push cancels the previous gate;
-  pushing a commit whose gate passed or is running keeps it. Nothing waits on the
-  verdict (`running`, `ok`, `failed N`, `cancelled`); it and the log are
-  `.git/quality-gate/<sha>[.log]`.
-- Both skip `factory/*` branches: the software factory gates them with
-  `factory/checks.sh`, which runs the same checks (see AGENTS.md).
+`pre-commit` runs `nix flake check -L` on the checkout, except on `factory/*` branches
+where `factory/checks.sh` runs it. The agents' end-of-turn hook runs `quality lint`
+(formatting and Clippy). There is no local push hook.
 
-Hook setup is repository-local, never global. CI does not depend on hook setup
-and always runs every check.
+CI does not depend on local hook setup. Push a branch first, wait for the checks on
+that commit, then merge or fast-forward `master` without bypassing its rules.
 
 To inspect only duplication and complexity: `nix develop -c bash scripts/check-metrics.sh`.
 To test the gates: `nix develop -c python -m unittest discover -s tests/python -p test_quality.py -v`.
