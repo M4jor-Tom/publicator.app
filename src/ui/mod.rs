@@ -48,10 +48,16 @@ impl Tab {
     fn scroll_id(self) -> &'static str {
         Self::ALL[self as usize].1
     }
+
+    fn remember_scroll(self) -> Task<Message> {
+        calendar::list_metrics(self).map(move |(_, y, _)| {
+            Message::Scrolled(self, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y })
+        })
+    }
 }
 
-/// The tab's list: it reports its offset so returning to the tab resumes there. Nothing
-/// optional may precede it in its parent: `push` skips a `None`, which shifts the list's tree
+/// Iced owns scrolling; reporting every offset would rebuild the whole tab on each wheel event.
+/// Nothing optional may precede the list: `push` skips a `None`, which shifts the list's tree
 /// slot and resets its scroll. Optional lines go inside a fixed header child, or [`floating`].
 fn tab_scrollable<'a>(
     tab: Tab,
@@ -60,7 +66,6 @@ fn tab_scrollable<'a>(
     iced::widget::scrollable(content)
         .id(tab.scroll_id())
         .height(Length::Fill)
-        .on_scroll(move |viewport| Message::Scrolled(tab, viewport.absolute_offset()))
 }
 
 /// Floats `banner` over the top of `list`, in view however far it is scrolled.
@@ -232,6 +237,7 @@ const WAIT_FOR_GENERATION: &str = "Wait for this image's generation to finish";
 pub enum Message {
     /// A store snapshot, stamped with the reload generation that requested it.
     LoadFinished(u64, Result<Loaded, String>),
+    TabPressed(Tab),
     Navigate(Tab),
     Scrolled(Tab, iced::widget::scrollable::AbsoluteOffset),
     /// The window's new width.
@@ -928,7 +934,8 @@ impl App {
             Message::LoadFinished(..)
             | Message::PublishLocksFinished(..)
             | Message::PublishStatusesFinished(..) => self.update_load(message),
-            Message::Navigate(..)
+            Message::TabPressed(..)
+            | Message::Navigate(..)
             | Message::CloseRequested
             | Message::ConfirmDiscard
             | Message::KeepEditing
@@ -1039,6 +1046,7 @@ impl App {
             Message::LoadFinished(..)
             | Message::PublishLocksFinished(..)
             | Message::PublishStatusesFinished(..)
+            | Message::TabPressed(..)
             | Message::Navigate(..)
             | Message::Scrolled(..)
             | Message::WindowResized(..)
@@ -1150,7 +1158,8 @@ impl App {
 
     fn update_navigation(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Navigate(tab) => return self.navigate(tab),
+            Message::TabPressed(tab) => return self.navigate(tab, true),
+            Message::Navigate(tab) => return self.navigate(tab, false),
             Message::CloseRequested => return self.on_close_requested(),
             Message::ConfirmDiscard => {
                 self.drafts.clear();
@@ -2489,7 +2498,7 @@ impl App {
         self.previews.clear();
     }
 
-    fn navigate(&mut self, tab: Tab) -> Task<Message> {
+    fn navigate(&mut self, tab: Tab, remember_scroll: bool) -> Task<Message> {
         if tab == self.active_tab {
             return Task::none();
         }
@@ -2501,12 +2510,20 @@ impl App {
             self.pending_navigation = Some(Navigation::Tab(tab));
             return self.save_next_options();
         }
+        if remember_scroll {
+            return self.finish_navigation(Navigation::Tab(tab));
+        }
         self.activate_tab(tab)
     }
 
     fn finish_navigation(&mut self, destination: Navigation) -> Task<Message> {
         match destination {
-            Navigation::Tab(tab) => self.activate_tab(tab),
+            // Only sample when ready to leave: users can scroll during a save, and a failed
+            // save must cancel navigation. Chain so a missing list doesn't trap the user.
+            Navigation::Tab(tab) => self
+                .active_tab
+                .remember_scroll()
+                .chain(Task::done(Message::Navigate(tab))),
             Navigation::Panel(uuid) => self.show_calendar_card(uuid),
         }
     }
@@ -2525,7 +2542,7 @@ impl App {
                 scroll,
                 calendar::today_week_offset().then(|y| {
                     let offset = iced::widget::scrollable::AbsoluteOffset { x: 0.0, y };
-                    // Stored like a user scroll: programmatic scrolls report no offset.
+                    // Mark the first opening even if the user never scrolls.
                     Task::batch([
                         iced::widget::operation::scroll_to(Tab::Calendar.scroll_id(), offset),
                         Task::done(Message::Scrolled(Tab::Calendar, offset)),
@@ -3052,8 +3069,21 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let ticks = if !self.busy
+            && self
+                .drafts
+                .values()
+                .any(|draft| draft.pending_edit_ms().is_some())
+        {
+            iced::time::every(Duration::from_millis(50))
+        } else if self.active_tab == Tab::Calendar {
+            // Calendar's days, slots and past cards depend on the clock, in whole seconds.
+            iced::time::every(Duration::from_secs(1))
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
-            iced::time::every(Duration::from_millis(50)).map(|_| Message::Tick),
+            ticks.map(|_| Message::Tick),
             iced::window::close_requests().map(|_| Message::CloseRequested),
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size.width)),
             if self.viewer.is_none() && self.active_tab == Tab::Calendar {
@@ -3080,7 +3110,7 @@ impl App {
             header = header.push(if tab == self.active_tab {
                 control
             } else {
-                control.on_press(Message::Navigate(tab))
+                control.on_press(Message::TabPressed(tab))
             });
         }
         if let Some(result) = &self.result {
@@ -3344,6 +3374,72 @@ mod tests {
         for (tab, label) in Tab::ALL {
             assert_eq!(tab.scroll_id(), label);
         }
+    }
+
+    async fn headless_renderer() -> iced::Renderer {
+        <iced::Renderer as iced_runtime::core::renderer::Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wheel_scrolls_the_list_without_rebuilding_the_tab() {
+        use iced::mouse::{Cursor, Event, ScrollDelta};
+        use iced_runtime::{
+            core::{Size, clipboard},
+            user_interface::{Cache, UserInterface},
+        };
+        let mut renderer = headless_renderer().await;
+        for (tab, _) in Tab::ALL {
+            let list = tab_scrollable(tab, iced::widget::space().width(200).height(800));
+            let size = Size::new(200.0, 100.0);
+            let mut ui = UserInterface::build(list, size, Cache::new(), &mut renderer);
+            let wheel = Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            };
+            let mut messages = Vec::new();
+            let (_, status) = ui.update(
+                &[iced::Event::Mouse(wheel)],
+                Cursor::Available(iced::Point::new(20.0, 20.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(status, [iced::event::Status::Captured]);
+            assert!(messages.is_empty(), "{tab:?}: {messages:?}");
+
+            let mut actions = iced_runtime::task::into_stream(tab.remember_scroll()).unwrap();
+            while let Some(action) = actions.next().await {
+                match action {
+                    Action::Widget(mut operation) => {
+                        ui.operate(&renderer, operation.as_mut());
+                        let _ = operation.finish();
+                    }
+                    Action::Output(message) => messages.push(message),
+                    _ => {}
+                }
+            }
+            assert!(
+                matches!(&messages[..], [Message::Scrolled(id, at)] if *id == tab && at.y > 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn autosave_timer_runs_only_for_pending_edits() {
+        let (mut app, _root) = app();
+        let idle = app.subscription().units();
+        dirty_draft(&mut app);
+        assert_eq!(app.subscription().units(), idle + 1);
+        let draft = app.drafts.get_mut("id").unwrap();
+        let sent = draft.begin_save();
+        draft.failed(&sent);
+        assert!(app.any_dirty());
+        assert_eq!(app.subscription().units(), idle, "wait for explicit retry");
     }
 
     #[test]
@@ -3692,19 +3788,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phase_switch_waits_for_successful_flush() {
+    #[tokio::test]
+    async fn phase_switch_waits_for_successful_flush_and_keeps_scroll_during_save() {
         let (mut app, _root) = app();
+        app.active_tab = Tab::Calendar;
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Calendar));
-        assert_eq!(app.active_tab, Tab::Pick);
+        let _task = app.update(Message::TabPressed(Tab::Pick));
+        assert_eq!(app.active_tab, Tab::Calendar);
         assert!(app.busy);
-        let _task = app.update(Message::SaveFinished {
+        let task = app.update(Message::SaveFinished {
             uuid: "id".into(),
             sent: sent(),
             result: Ok(()),
         });
-        assert_eq!(app.active_tab, Tab::Calendar);
+        let list = iced::Rectangle::with_size(iced::Size::new(800.0, 600.0));
+        on_list(&mut app, task, list, 250.0, 900.0).await;
+        assert_eq!(app.scroll_offsets[&Tab::Calendar].y, 250.0);
+        assert_eq!(app.active_tab, Tab::Pick);
         assert!(!app.any_dirty());
         assert_eq!(
             app.drafts.get("id").unwrap().last_sent(Field::Title),
@@ -3712,16 +3812,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn failed_save_keeps_current_tab_and_draft_dirty() {
+    #[tokio::test]
+    async fn tab_press_during_a_failing_save_does_not_retry_it() {
         let (mut app, _root) = app();
         dirty_draft(&mut app);
-        let _task = app.update(Message::Navigate(Tab::Calendar));
+        let _save = app.save_next_dirty();
+        let press = app.update(Message::TabPressed(Tab::Calendar));
         let _task = app.update(Message::SaveFinished {
             uuid: "id".into(),
             sent: sent(),
             result: Err("disk full".into()),
         });
+        for message in run_task(press).await {
+            let _ = app.update(message);
+        }
+        assert!(!app.busy, "no new save after failure");
         assert_eq!(app.active_tab, Tab::Pick);
         assert!(app.any_dirty());
         assert_eq!(app.pending_navigation, None);
@@ -4492,13 +4597,7 @@ done
         let month = chrono::NaiveDate::from_ymd_opt(2023, 11, 1).unwrap();
         let mut view =
             calendar::month_view(&app, &board.days, month, None, 0, chrono_tz::UTC, None);
-        let mut renderer = <iced::Renderer as renderer::Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("tiny-skia"),
-        )
-        .await
-        .unwrap();
+        let mut renderer = headless_renderer().await;
         let mut tree = Tree::new(&view);
         let limits = Limits::new(Size::ZERO, Size::new(700.0, f32::INFINITY));
         let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -5253,7 +5352,7 @@ done
     ) -> Option<Vec<Message>> {
         use iced::advanced::widget::{Id, Operation};
         use iced_runtime::{
-            core::{Size, clipboard, renderer::Headless},
+            core::{Size, clipboard},
             user_interface::{Cache, UserInterface},
         };
         struct Toggle(Option<iced::Rectangle>);
@@ -5267,13 +5366,7 @@ done
                 }
             }
         }
-        let mut renderer = <iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("tiny-skia"),
-        )
-        .await
-        .unwrap();
+        let mut renderer = headless_renderer().await;
         let row = app.publication(&uuid(n)).unwrap();
         let card = calendar::card_view(app, &uuid(n), row, None, false, None);
         let size = Size::new(100.0, 300.0);

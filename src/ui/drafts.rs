@@ -75,18 +75,20 @@ impl Draft {
         }
     }
 
+    /// Failed edits stay dirty for manual retry but no longer need the autosave timer.
+    pub(super) fn pending_edit_ms(&self) -> Option<u64> {
+        [&self.title, &self.description]
+            .into_iter()
+            .filter(|field| field.dirty)
+            .filter_map(|field| field.last_edit_ms)
+            .max()
+    }
+
     pub fn due(&self, now_ms: u64) -> bool {
         !self.saving
-            && [
-                self.title.last_edit_ms.filter(|_| self.title.dirty),
-                self.description
-                    .last_edit_ms
-                    .filter(|_| self.description.dirty),
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .is_some_and(|edited| now_ms.saturating_sub(edited) >= DEBOUNCE_MS)
+            && self
+                .pending_edit_ms()
+                .is_some_and(|edited| now_ms.saturating_sub(edited) >= DEBOUNCE_MS)
     }
 
     pub fn begin_save(&mut self) -> SentDraft {

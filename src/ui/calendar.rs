@@ -1026,7 +1026,7 @@ fn next_offset(cursor: Point, (list, offset, end): (Rectangle, f32, f32)) -> Opt
 /// Whether the pointer, moved to `cursor`, is in an edge band of the list as laid out now, when
 /// that differs from `edge`.
 fn edge_check(cursor: Point, edge: bool) -> Task<Message> {
-    list_metrics().then(move |list| match next_offset(cursor, list).is_some() {
+    list_metrics(super::Tab::Calendar).then(move |list| match next_offset(cursor, list).is_some() {
         now if now != edge => Task::done(Message::CalendarAtEdge(now)),
         _ => Task::none(),
     })
@@ -1035,13 +1035,12 @@ fn edge_check(cursor: Point, edge: bool) -> Task<Message> {
 /// One step of the list towards the edge the dragged card is held at, measured as the list is
 /// laid out now; without one, the ticks stop. The step is relative: ticks queued behind a slow
 /// frame all measure the same offset, and absolute steps would then advance once per frame, not
-/// per tick. Where it leaves the list is stored like a user scroll: programmatic scrolls report
-/// no offset.
+/// per tick. Measure again after the step to store where the list actually landed.
 fn autoscroll_step(state: &App) -> Task<Message> {
     let Some(cursor) = state.calendar_drag.as_ref().and_then(|drag| drag.cursor) else {
         return Task::none();
     };
-    list_metrics().then(move |list| {
+    list_metrics(super::Tab::Calendar).then(move |list| {
         let Some(next) = next_offset(cursor, list) else {
             return Task::done(Message::CalendarAtEdge(false));
         };
@@ -1049,19 +1048,16 @@ fn autoscroll_step(state: &App) -> Task<Message> {
             x: 0.0,
             y: next - list.1,
         };
-        let stored = list_metrics().map(|(_, y, _)| {
-            let offset = scrollable::AbsoluteOffset { x: 0.0, y };
-            Message::Scrolled(super::Tab::Calendar, offset)
-        });
-        iced::widget::operation::scroll_by(super::Tab::Calendar.scroll_id(), step).chain(stored)
+        let tab = super::Tab::Calendar;
+        iced::widget::operation::scroll_by(tab.scroll_id(), step).chain(tab.remember_scroll())
     })
 }
 
-/// The Calendar list's laid-out bounds, its offset and how far it can scroll. The bounds start
-/// below the empty drop zone while it lies over the list's top, so the edge band stays usable.
-fn list_metrics() -> Task<(Rectangle, f32, f32)> {
-    #[derive(Default)]
+/// The tab list's bounds, offset and scroll limit. On Calendar the bounds start below any
+/// empty drop zone over the list's top, so the edge band stays usable.
+pub(super) fn list_metrics(tab: super::Tab) -> Task<(Rectangle, f32, f32)> {
     struct Find {
+        id: Id,
         list: Option<(Rectangle, f32, f32)>,
         strip: Option<Rectangle>,
     }
@@ -1082,7 +1078,7 @@ fn list_metrics() -> Task<(Rectangle, f32, f32)> {
             translation: Vector,
             _state: &mut dyn operation::Scrollable,
         ) {
-            if id == Some(&Id::new(super::Tab::Calendar.scroll_id())) {
+            if id == Some(&self.id) {
                 let end = (content_bounds.height - bounds.height).max(0.0);
                 self.list = Some((bounds, translation.y, end));
             }
@@ -1093,7 +1089,11 @@ fn list_metrics() -> Task<(Rectangle, f32, f32)> {
                 .map_or(operation::Outcome::None, operation::Outcome::Some)
         }
     }
-    iced::advanced::widget::operate(Find::default())
+    iced::advanced::widget::operate(Find {
+        id: Id::new(tab.scroll_id()),
+        list: None,
+        strip: None,
+    })
 }
 
 /// `list` below the part of its top that `strip` lies over: all of it when the strip is above it.

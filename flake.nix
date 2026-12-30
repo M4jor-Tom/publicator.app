@@ -61,7 +61,7 @@
       rustSkill = "${runtimeAssets}/skill/SKILL.md";
       rustRuntime = [ pkgs.git pkgs.imagemagick pkgs.llmfit rustWorker ];
       desktopRuntime = [
-        pkgs.libxkbcommon pkgs.wayland pkgs.libGL
+        pkgs.libxkbcommon pkgs.wayland pkgs.libGL pkgs.vulkan-loader
         pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr pkgs.libxinerama pkgs.libxext
       ];
       wrapRustProgram = { package, binary, runtime, libraries ? [ ] }:
@@ -75,7 +75,10 @@
               --prefix PATH : ${pkgs.lib.makeBinPath runtime} \
               --set PUBLICATOR_WORKER ${rustWorker}/bin/publicator-da-worker \
               --set PUBLICATOR_SKILL ${rustSkill} \
-              ${pkgs.lib.optionalString (libraries != [ ]) "--prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath libraries}"}
+              ${pkgs.lib.optionalString (libraries != [ ]) ''
+                --set-default WGPU_BACKEND vulkan \
+                --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath libraries}
+              ''}
           '';
         };
       rustCliUnwrapped = pkgs.rustPlatform.buildRustPackage {
@@ -93,7 +96,8 @@
         version = "0.1.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [ "--features" "desktop" "--bin" "publicator-ui" ];
+        # Prefer Vulkan with Iced's tiny-skia fallback. Probing EGL can panic before fallback.
+        cargoBuildFlags = [ "--features" "gpu" "--bin" "publicator-ui" ];
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.openssl ] ++ desktopRuntime;
         doCheck = false;
